@@ -1,0 +1,17 @@
+[package]
+name = "recto-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Recto Studio core publishing data model, validation, history, books, archives, and collaboration"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+regex.workspace = true
+tempfile.workspace = true
+yrs.workspace = true
+roxmltree.workspace = true

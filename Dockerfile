@@ -1,11 +1,12 @@
-FROM node:24-bookworm-slim
-WORKDIR /opt/recto
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
-COPY tsconfig.json ./
-COPY src ./src
-COPY bin ./bin
-USER node
+FROM rust:1-slim-bookworm AS builder
+WORKDIR /app
+COPY Cargo.toml ./
+COPY crates ./crates
+RUN cargo build --release -p recto-cli
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
+COPY --from=builder /app/target/release/recto /usr/local/bin/recto
 WORKDIR /workspace
-ENTRYPOINT ["node", "/opt/recto/bin/recto.js"]
+ENTRYPOINT ["recto"]
 CMD ["--help"]

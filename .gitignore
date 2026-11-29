@@ -1,29 +1,44 @@
-# Dependencies
-node_modules/
-
-# Production output
-dist/
-build/
+# Build & Rust artifacts
 target/
-/output/
-src-tauri/target/
-/native/target/
-src-tauri/gen/
-src-tauri/mcp-runtime/
+build/
+dist/
 release-artifacts/
+/output/
 
-# Local environment & config
+# Environment, secrets, keys & local signing/user data
+.env
+.env.*
+*.env
+*.key
+*.key.pub
+*.pem
+*.p12
+*.pfx
+*.jks
+*.sig
+*.secret*
+secrets/
 *.local
-.DS_Store
+.release.local/
+
+# Python caches & logs
+__pycache__/
+*.py[cod]
+*.log
+*.tmp
+*.bak
+test-results/
+
+# Generated exports
 *.pdf
 marauders-reader-edition/
-npm-debug.log*
-test-results/
-playwright-report/
-yarn-debug.log*
-yarn-error.log*
 
-# Local-only work files
+# OS & editor junk
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local planning notes
 /planning/
 /.planning/
 /STABILITY_ROADMAP.md
@@ -34,9 +49,10 @@ yarn-error.log*
 /ROADMAP.md
 /STATE.md
 /STACK.md
-/ARCHITECTURE.md
 /STRUCTURE.md
 /CONVENTIONS.md
 /TESTING.md
 /INTEGRATIONS.md
 /CONCERNS.md
+
+*.exe

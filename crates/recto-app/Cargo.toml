@@ -1,0 +1,24 @@
+[package]
+name = "recto-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust GPU-accelerated Recto Studio desktop application"
+
+[dependencies]
+recto-core = { path = "../recto-core" }
+recto-importers = { path = "../recto-importers" }
+recto-layout = { path = "../recto-layout" }
+recto-export = { path = "../recto-export" }
+serde.workspace = true
+serde_json.workspace = true
+eframe.workspace = true
+tiny-skia.workspace = true
+skrifa.workspace = true
+image.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

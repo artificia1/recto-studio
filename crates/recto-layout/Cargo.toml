@@ -1,0 +1,23 @@
+[package]
+name = "recto-layout"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust OpenType shaping, Knuth-Plass composition, math, barcodes, ICC color, and raster prepress"
+
+[dependencies]
+recto-core = { path = "../recto-core" }
+serde.workspace = true
+serde_json.workspace = true
+rustybuzz.workspace = true
+skrifa.workspace = true
+flate2.workspace = true
+unicode-linebreak.workspace = true
+unicode-segmentation.workspace = true
+moxcms.workspace = true
+image.workspace = true
+tiny-skia.workspace = true
+resvg.workspace = true
+qrcode.workspace = true
+regex.workspace = true

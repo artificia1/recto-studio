@@ -1,0 +1,50 @@
+[workspace]
+members = [
+    "crates/recto-core",
+    "crates/recto-importers",
+    "crates/recto-layout",
+    "crates/recto-export",
+    "crates/recto-cli",
+    "crates/recto-app",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.5.0"
+edition = "2021"
+authors = ["Abhinav <artificia1@users.noreply.github.com>"]
+license = "MIT"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+zip = { version = "9.1", default-features = false, features = ["deflate"] }
+flate2 = "1.1"
+regex = "1.13"
+tempfile = "3"
+cap-std = "4"
+yrs = "0.28"
+roxmltree = "0.21"
+pulldown-cmark = "0.13"
+psd = "0.3"
+rustybuzz = "0.20"
+skrifa = "0.50"
+unicode-linebreak = "0.1"
+unicode-segmentation = "1.13"
+moxcms = "0.9"
+image = "0.25"
+tiny-skia = "0.12"
+resvg = "0.50"
+qrcode = "0.15"
+subsetter = "0.2"
+hayro = "0.9"
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "default_fonts"] }
+rfd = "0.18"
+arboard = "3.7"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

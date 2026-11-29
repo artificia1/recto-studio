@@ -3,8 +3,6 @@ name: Build Linux release
 on:
   workflow_dispatch:
   push:
-    branches:
-      - 'codex/release-check-*'
     tags:
       - 'v*'
 
@@ -13,102 +11,31 @@ permissions:
 
 jobs:
   linux:
-    if: github.ref_type != 'tag' || !contains(github.ref_name, '-')
     runs-on: ubuntu-22.04
-    timeout-minutes: 45
+    timeout-minutes: 30
     env:
-      GH_TOKEN: ${{ github.token }}
+      RUSTFLAGS: "-D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - name: Verify the release tag
-        if: github.ref_type == 'tag'
-        run: test "$GITHUB_REF_NAME" = "v$(node -p "require('./package.json').version")"
-      - name: Install native dependencies
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux graphics dev packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf
-          rustup default stable
-      - run: npm ci
-      - name: Cache native build dependencies
-        id: native-cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cache/tauri
-            src-tauri/target
-          key: linux-22-rust-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'src-tauri/src/**') }}
-          restore-keys: linux-22-rust-
-      - run: npm audit --audit-level=moderate
-      - run: npm test -- --maxWorkers=2
-      - name: Prepare AppImage helpers
-        run: node scripts/prepare-bundler-tools.mjs
-      - name: Build Linux packages
-        shell: bash
-        run: node scripts/build-linux.mjs 2>&1 | tee linux-build.log
-      - name: Test native file operations
-        working-directory: src-tauri
-        run: cargo test --locked
-      - name: Package downloadable files
-        shell: bash
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+      - name: Verify and build pure-Rust binaries
         run: |
-          set -euo pipefail
-          version=$(node -p "require('./package.json').version")
-          mkdir -p release-artifacts
-          shopt -s nullglob
-          debs=(src-tauri/target/release/bundle/deb/*_"$version"_*.deb)
-          appimages=(src-tauri/target/release/bundle/appimage/*_"$version"_*.AppImage)
-          if [[ ${#debs[@]} -ne 1 || ${#appimages[@]} -ne 1 ]]; then
-            echo "Expected exactly one Debian package and AppImage for $version." >&2
-            exit 1
-          fi
-          cp -- "${debs[0]}" "release-artifacts/Recto-Studio-$version-Linux-x64.deb"
-          cp -- "${appimages[0]}" "release-artifacts/Recto-Studio-$version-Linux-x64.AppImage"
-          (cd release-artifacts && sha256sum *.deb *.AppImage > SHA256SUMS-linux.txt)
-          echo "RELEASE_VERSION=$version" >> "$GITHUB_ENV"
-      - name: Upload Linux packages to draft release
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        shell: bash
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release -p recto-app -p recto-cli --locked
+      - name: Package Linux tarball
         run: |
-          set -euo pipefail
-          tag="v$RELEASE_VERSION"
-          if ! draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft'); then
-            # Windows may have created the shared draft after our initial lookup.
-            if ! gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --title "Recto Studio $RELEASE_VERSION" --notes-file RELEASE_NOTES.md; then
-              echo 'Checking whether Windows created the draft concurrently.'
-            fi
-            draft=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
-          fi
-          if [[ "$draft" != true ]]; then
-            echo "Release $tag is already public. Bump the version before uploading a new Linux build." >&2
-            exit 1
-          fi
-          gh release upload "$tag" release-artifacts/* --repo "$GITHUB_REPOSITORY" --clobber
-      - name: Retain packages for manual testing
-        if: always()
-        uses: actions/upload-artifact@v4
+          mkdir -p release-artifacts/Recto-Studio-Linux-x64
+          cp target/release/recto-app release-artifacts/Recto-Studio-Linux-x64/recto-app
+          cp target/release/recto release-artifacts/Recto-Studio-Linux-x64/recto
+          cp LICENSE release-artifacts/Recto-Studio-Linux-x64/
+          tar -C release-artifacts -czf release-artifacts/Recto-Studio-Linux-x64.tar.gz Recto-Studio-Linux-x64
+      - uses: actions/upload-artifact@v4
         with:
-          name: recto-linux-x64-test-packages
-          if-no-files-found: error
-          path: |
-            linux-build.log
-            src-tauri/target/release/bundle/deb/*.deb
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            release-artifacts/*.deb
-            release-artifacts/*.AppImage
-            release-artifacts/SHA256SUMS-linux.txt
-      - name: Retain native cache after packaging failures
-        if: failure() && steps.native-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cache/tauri
-            src-tauri/target
-          key: linux-22-rust-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/Cargo.toml', 'src-tauri/src/**') }}
+          name: recto-linux-x64
+          path: release-artifacts/*.tar.gz

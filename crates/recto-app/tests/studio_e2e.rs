@@ -1,0 +1,397 @@
+use eframe::egui;
+use recto_app::{ModalDialog, RightTab, StudioApp, StudioSession, ToolMode};
+use recto_core::model::types::PagePreset;
+
+#[test]
+fn studio_end_to_end_editing_snapping_render_and_export() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut session = StudioSession::new(Some(tmp.path().join("recovery")));
+
+    // 1. Create elements, snap-move, edit text, undo/redo, find/replace
+    let txt_id = session
+        .add_text_frame(20.5, 21.0, 80.0, 40.0, "Hello Chromium-Free World")
+        .unwrap();
+    session
+        .add_shape_element("rect", 110.0, 30.0, 50.0, 35.0, "#2563eb")
+        .unwrap();
+    session.add_table_element(25.0, 80.0, 3, 2).unwrap();
+    session
+        .insert_equation_element(r"E = mc^2", 25.0, 120.0)
+        .unwrap();
+    session
+        .insert_barcode_element("https://recto.press", true, 120.0, 120.0)
+        .unwrap();
+
+    session.select_single(Some(&txt_id));
+    assert!(session.move_selected_mm(0.2, -0.3, true));
+    session
+        .edit_element_text(&txt_id, "Alpha draft paragraph")
+        .unwrap();
+    assert_eq!(session.find_and_replace("draft", "final", false), 1);
+    assert!(session.undo());
+    assert!(session.redo());
+
+    // 2. Render pure-Rust offscreen PNG spread canvas proof with loaded system typography
+    #[cfg(windows)]
+    {
+        assert!(session.fonts.get_font("Georgia").is_some());
+        assert!(session
+            .fonts
+            .get_font("Playfair Display, Georgia, serif")
+            .is_some());
+    }
+    let live_t0 = std::time::Instant::now();
+    for step in 0..120 {
+        assert!(session.move_selected_live_mm(22.0 + f64::from(step) * 0.1, 22.0, true));
+    }
+    assert!(
+        live_t0.elapsed().as_millis() < 250,
+        "120 live drag frames took {} ms",
+        live_t0.elapsed().as_millis()
+    );
+    assert!(session.resize_selected_live_mm(20.0, 20.0, 92.0, 48.0));
+
+    let (w, h, png) = session.render_active_spread_png(96.0).unwrap();
+    assert!(w > 200 && h > 200);
+    assert_eq!(&png[0..8], b"\x89PNG\r\n\x1a\n");
+
+    // 3. Render true-PDF proof raster via recto-export + hayro
+    let (pw, ph, rgba) = session.render_active_spread_proof_rgba(1.0).unwrap();
+    assert!(pw > 100 && ph > 100);
+    assert_eq!(rgba.len(), (pw * ph * 4) as usize);
+
+    // 4. Crash recovery checkpoint save + list
+    session.save_recovery_checkpoint().unwrap();
+
+    // 5. Save & reopen .recto and .rectoarchive
+    let proj_path = tmp.path().join("studio.recto");
+    let arc_path = tmp.path().join("studio.rectoarchive");
+    session.save_project_path(&proj_path).unwrap();
+    session.save_project_path(&arc_path).unwrap();
+    session.open_project_path(&arc_path).unwrap();
+
+    // 6. Export PDF, EPUB (reflow & fixed), Flipbook, IDML, Print Package ZIP
+    let pdf_out = tmp.path().join("studio.pdf");
+    let epub_out = tmp.path().join("studio.epub");
+    let fxl_out = tmp.path().join("studio-fxl.epub");
+    let html_out = tmp.path().join("studio.html");
+    let idml_out = tmp.path().join("studio.idml");
+    let pkg_out = tmp.path().join("studio.zip");
+    assert!(session.export_pdf_path(&pdf_out, "press").unwrap() >= 1);
+    session.export_epub_path(&epub_out, false).unwrap();
+    session.export_epub_path(&fxl_out, true).unwrap();
+    session.export_flipbook_path(&html_out).unwrap();
+    session.export_idml_path(&idml_out).unwrap();
+    session.export_package_path(&pkg_out).unwrap();
+    for f in [
+        &pdf_out, &epub_out, &fxl_out, &html_out, &idml_out, &pkg_out,
+    ] {
+        assert!(f.is_file() && std::fs::metadata(f).unwrap().len() > 200);
+    }
+
+    // 7. Data merge & XLIFF roundtrip inside StudioSession
+    assert!(session.parse_and_preview_merge().unwrap() >= 2);
+    assert!(session.generate_merged_spreads().unwrap() >= 2);
+    let xliff = session.export_xliff_string().unwrap();
+    assert!(xliff.contains("<xliff"));
+
+    // 8. Execute user script + new publication presets
+    assert_eq!(session.apply_script().unwrap(), 1);
+    session.new_publication("Novel", PagePreset::BookTrade6x9, true);
+    assert_eq!(session.state.settings.title, "Novel");
+}
+
+#[test]
+fn headless_egui_frame_renders_all_panels_and_modals_without_panic() {
+    let ctx = egui::Context::default();
+    let mut app = StudioApp::new_headless();
+    let modals = [
+        None,
+        Some(ModalDialog::FindChange),
+        Some(ModalDialog::QuickApply),
+        Some(ModalDialog::NewProject),
+        Some(ModalDialog::StoryEditor),
+        Some(ModalDialog::CoverSpine),
+        Some(ModalDialog::BookletImposition),
+        Some(ModalDialog::EquationEditor),
+        Some(ModalDialog::BarcodeQr),
+        Some(ModalDialog::Appearance),
+        Some(ModalDialog::Recovery),
+    ];
+
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+
+    for (idx, tab) in RightTab::ALL.into_iter().enumerate() {
+        app.session.right_tab = tab;
+        app.session.tool = ToolMode::Select;
+        app.session.modal = modals[idx % modals.len()];
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            app.render_ui_frame(ui);
+        });
+        assert!(out.shapes.len() > 20, "expected full IDE + spread shapes");
+        out.textures_delta.clear();
+    }
+    assert!(app
+        .session
+        .font_defs
+        .families
+        .contains_key(&egui::FontFamily::Name("serif".into())));
+}
+
+#[test]
+fn image_decoder_supports_files_data_uris_svgs_and_live_color_wheel() {
+    use recto_app::canvas::decode_image_source_rgba;
+    use recto_app::color_wheel::{hsv_to_srgb, srgb_to_hsv, ColorTarget};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let svg_markup = r##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#e07a5f"/></svg>"##;
+
+    // 1. SVG file path & file:// URI
+    let svg_path = tmp.path().join("swatch.svg");
+    std::fs::write(&svg_path, svg_markup).unwrap();
+    let (w, h, rgba) =
+        decode_image_source_rgba(svg_path.to_str().unwrap(), Some(32), Some(32)).unwrap();
+    assert_eq!((w, h, rgba.len()), (32, 32, 32 * 32 * 4));
+
+    let file_uri = format!("file:///{}", svg_path.to_str().unwrap().replace('\\', "/"));
+    assert!(decode_image_source_rgba(&file_uri, Some(24), Some(24)).is_some());
+
+    // 2. Percent-encoded SVG data URI & raw inline SVG
+    let pct_uri = "data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Ccircle%20cx%3D%2212%22%20cy%3D%2212%22%20r%3D%2210%22%20fill%3D%22%230d99ff%22/%3E%3C/svg%3E";
+    let (pw, ph, _) = decode_image_source_rgba(pct_uri, Some(24), Some(24)).unwrap();
+    assert_eq!((pw, ph), (24, 24));
+    assert!(decode_image_source_rgba(svg_markup, Some(16), Some(16)).is_some());
+
+    // 3. Local raster PNG file path
+    let png_path = tmp.path().join("tile.png");
+    let png_bytes = recto_layout::color::encode_rgba_png(4, 4, &[200u8; 64]).unwrap();
+    std::fs::write(&png_path, png_bytes).unwrap();
+    let (rw, rh, rbytes) =
+        decode_image_source_rgba(png_path.to_str().unwrap(), Some(12), Some(12)).unwrap();
+    assert_eq!((rw, rh, rbytes.len()), (12, 12, 12 * 12 * 4));
+
+    // 4. HSV <-> sRGB roundtrip & live Color Wheel application
+    let (h_v, s_v, v_v) = srgb_to_hsv(224, 122, 95);
+    let [r, g, b] = hsv_to_srgb(h_v, s_v, v_v);
+    assert!((i16::from(r) - 224).abs() <= 1);
+    assert!((i16::from(g) - 122).abs() <= 1);
+    assert!((i16::from(b) - 95).abs() <= 1);
+
+    let mut app = StudioApp::new_headless();
+    let shape_id = app
+        .session
+        .add_shape_element("rect", 15.0, 15.0, 40.0, 25.0, "#111111")
+        .unwrap();
+    app.session.select_single(Some(&shape_id));
+    app.session.apply_live_color(ColorTarget::Fill, "#e07a5f");
+    app.session.apply_live_color(ColorTarget::Stroke, "#f4a261");
+    assert_eq!(app.session.fill_color_swatch, "#e07a5f");
+    assert_eq!(app.session.stroke_color_swatch, "#f4a261");
+}
+
+#[test]
+fn native_manuscript_import_paginates_styles_and_keeps_linked_text_editable() {
+    use recto_core::model::types::CanvasElement;
+    use recto_core::story::story_text;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("sample.md");
+    let body =
+        "A sentence for the printing workflow, with enough words to fill many composed lines.";
+    let manuscript = format!("# Opening chapter\n\n{}", format!("{body}\n\n").repeat(52));
+    std::fs::write(&path, manuscript).unwrap();
+    let mut studio = StudioSession::new(Some(tmp.path().join("recovery")));
+    studio.import_path(&path).unwrap();
+    assert!(studio.state.spreads.len() > 1);
+    let first = |project: &StudioSession| match &project.state.spreads[0].elements[0] {
+        CanvasElement::Text(frame) => frame.id.clone(),
+        _ => panic!("manuscript should be a text frame"),
+    };
+    let id = first(&studio);
+    let CanvasElement::Text(frame) = &studio.state.spreads[0].elements[0] else {
+        panic!("manuscript should be a text frame");
+    };
+    let story = frame.story_content.as_ref().unwrap();
+    assert_eq!(
+        story.paragraphs[0].style_id.as_deref(),
+        Some("style-chapter")
+    );
+    let original = story_text(story);
+    assert!(frame.next_frame_id.is_some());
+    let changed = frame.text.replacen("Opening chapter", "Edited chapter", 1);
+    studio.edit_element_text(&id, &changed).unwrap();
+    let CanvasElement::Text(frame) = &studio.state.spreads[0].elements[0] else {
+        panic!("manuscript should be a text frame");
+    };
+    assert_eq!(
+        story_text(frame.story_content.as_ref().unwrap()),
+        original.replacen("Opening chapter", "Edited chapter", 1)
+    );
+    assert!(studio.undo());
+}
+
+#[test]
+fn native_xml_and_pdf_placement_and_cmyk_export() {
+    use recto_app::color_wheel::ColorTarget;
+    use recto_core::model::types::CanvasElement;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let source = tmp.path().join("issue.xml");
+    std::fs::write(
+        &source,
+        "<article><title>Press proof</title><p>One native proof.</p></article>",
+    )
+    .unwrap();
+    let mut studio = StudioSession::new(Some(tmp.path().join("recovery")));
+    studio.import_path(&source).unwrap();
+    assert_eq!(studio.state.settings.title, "Press proof");
+    let id = studio
+        .add_shape_element("rect", 20.0, 20.0, 20.0, 20.0, "#ffffff")
+        .unwrap();
+    studio.select_single(Some(&id));
+    studio.apply_live_color(ColorTarget::Fill, "cmyk(100%, 0%, 0%, 0%)");
+    let path = tmp.path().join("screen.pdf");
+    assert!(studio.export_pdf_path(&path, "screen").unwrap() > 0);
+    studio.import_path(&path).unwrap();
+    assert!(
+        matches!(&studio.state.spreads[0].elements[0], CanvasElement::Image(image)
+            if image.src.starts_with("data:image/png;base64,")
+        )
+    );
+    assert_eq!(
+        recto_app::theme_icons::parse_color32("cmyk(100%, 0%, 0%, 0%)", 1.0),
+        Some(egui::Color32::CYAN)
+    );
+}
+
+#[test]
+fn all_spreads_workflows_multi_exports_and_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut app = StudioApp::new_headless();
+    let base_spreads = app.session.state.spreads.len();
+
+    // 1. Spread operations: duplicate, reorder, delete
+    let start_idx = app.session.state.active_spread_index;
+    let dup_idx = app.session.duplicate_active_spread().unwrap();
+    assert_eq!(dup_idx, start_idx + 1);
+    assert_eq!(app.session.state.spreads.len(), base_spreads + 1);
+    assert_eq!(app.session.move_active_spread(-1).unwrap(), start_idx);
+    app.session.delete_active_spread().unwrap();
+    assert_eq!(app.session.state.spreads.len(), base_spreads);
+
+    // 2. Multi-format exports: proof, screen, press, saddle-stitch booklet, cover wrap, PNG, IDML kit, styles, layout
+    let proof_pdf = tmp.path().join("proof.pdf");
+    let booklet_pdf = tmp.path().join("booklet.pdf");
+    let cover_pdf = tmp.path().join("cover-wrap.pdf");
+    let spread_png = tmp.path().join("spread.png");
+    let idml_kit = tmp.path().join("idml-kit.zip");
+    let styles_path = tmp.path().join("styles.rectostyles");
+    let layout_path = tmp.path().join("snippet.rectolayout");
+
+    assert!(app.session.export_pdf_path(&proof_pdf, "proof").unwrap() >= 1);
+    assert!(
+        app.session
+            .export_booklet_pdf_path(&booklet_pdf, "saddle-stitch")
+            .unwrap()
+            >= 1
+    );
+    assert_eq!(
+        app.session.export_cover_wrap_pdf_path(&cover_pdf).unwrap(),
+        1
+    );
+    app.session
+        .export_spread_png_path(&spread_png, 96.0)
+        .unwrap();
+    app.session
+        .export_idml_validation_kit_path(&idml_kit)
+        .unwrap();
+    app.session.export_styles_path(&styles_path).unwrap();
+    app.session.export_spread_layout_path(&layout_path).unwrap();
+
+    for p in [
+        &proof_pdf,
+        &booklet_pdf,
+        &cover_pdf,
+        &spread_png,
+        &idml_kit,
+        &styles_path,
+        &layout_path,
+    ] {
+        assert!(
+            p.is_file() && std::fs::metadata(p).unwrap().len() > 150,
+            "missing export {}",
+            p.display()
+        );
+    }
+
+    // 3. Multi-format imports: styles, layout snippet, CSV dataset, raster PNG artwork
+    assert!(app.session.import_styles_path(&styles_path).unwrap() >= 1);
+    let added_idx = app.session.import_spread_layout_path(&layout_path).unwrap();
+    assert_eq!(added_idx, app.session.state.spreads.len() - 1);
+
+    let csv_path = tmp.path().join("catalog.csv");
+    std::fs::write(&csv_path, "name,city\nAsha Rao,Pune\nLeo Cruz,Madrid\n").unwrap();
+    app.session.import_path(&csv_path).unwrap();
+    assert_eq!(app.session.dataset_records.len(), 2);
+
+    let art_path = tmp.path().join("art.png");
+    std::fs::write(&art_path, std::fs::read(&spread_png).unwrap()).unwrap();
+    app.session.import_path(&art_path).unwrap();
+    assert!(app.session.first_selected_id().is_some());
+}
+
+#[test]
+fn panning_reuses_and_translates_the_canvas_meshes() {
+    use recto_app::gpu_canvas::{paint_spread_gpu, GpuRenderCache};
+
+    let mut session = StudioSession::default();
+    let mut spread = session.active_spread().unwrap().clone();
+    // This check isolates panning from legitimate invalidations on image decode.
+    spread
+        .elements
+        .retain(|element| !matches!(element, recto_core::model::types::CanvasElement::Image(_)));
+    let mut cache = GpuRenderCache::default();
+    let ctx = egui::Context::default();
+    let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::new(1100.0, 700.0));
+    let raw = egui::RawInput {
+        screen_rect: Some(canvas),
+        ..Default::default()
+    };
+    let mut paint = |session: &StudioSession| {
+        let mut output = ctx.run_ui(raw.clone(), |ui| {
+            paint_spread_gpu(
+                ui.painter(),
+                canvas,
+                session,
+                &mut cache,
+                &spread,
+                None,
+                false,
+            );
+        });
+        output.textures_delta.clear();
+        output.shapes
+    };
+    let before = paint(&session);
+    let delta = egui::Vec2::new(20.0, 10.0);
+    session.pan_px = [delta.x, delta.y];
+    let after = paint(&session);
+    assert!(
+        after.iter().any(|shape| {
+            let egui::Shape::Mesh(mesh) = &shape.shape else {
+                return false;
+            };
+            shape.transform_after_tessellation.translation == delta
+                && before.iter().any(|previous| {
+                    matches!(&previous.shape, egui::Shape::Mesh(original) if std::sync::Arc::ptr_eq(original, mesh))
+                })
+        }),
+        "panning should translate a shared canvas mesh"
+    );
+}

@@ -1,0 +1,29 @@
+[package]
+name = "recto-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust CLI publishing compiler and stdio MCP server for Recto Studio"
+
+[[bin]]
+name = "recto"
+path = "src/main.rs"
+
+[dependencies]
+recto-core = { path = "../recto-core" }
+recto-importers = { path = "../recto-importers" }
+recto-layout = { path = "../recto-layout" }
+recto-export = { path = "../recto-export" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+cap-std.workspace = true
+hayro.workspace = true
+image.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

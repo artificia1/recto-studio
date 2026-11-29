@@ -1,0 +1,19 @@
+[package]
+name = "recto-importers"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust importers for IDML, Scribus, INDD recovery, DOCX, Markdown, PSD, and CSV/JSON"
+
+[dependencies]
+recto-core = { path = "../recto-core" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+flate2.workspace = true
+roxmltree.workspace = true
+pulldown-cmark.workspace = true
+psd.workspace = true
+regex.workspace = true

@@ -11,13 +11,13 @@ outputs:
 runs:
   using: composite
   steps:
-    - uses: actions/setup-node@v4
-      with:
-        node-version: 24
-    - name: Install Recto
+    - name: Ensure native Recto CLI binary is available
       shell: bash
       working-directory: ${{ github.action_path }}
-      run: npm ci --omit=dev
+      run: |
+        if [ ! -f target/release/recto ] && [ ! -f target/release/recto.exe ]; then
+          cargo build --release -p recto-cli
+        fi
     - name: Compile the publication
       id: compile
       shell: bash
@@ -27,11 +27,11 @@ runs:
       run: |
         report="$(mktemp)"
         trap 'rm -f "$report"' EXIT
-        node bin/recto.js compile "$RECTO_RECIPE" --workspace "$GITHUB_WORKSPACE" > "$report"
+        BIN="target/release/recto"
+        if [ -f "target/release/recto.exe" ]; then
+          BIN="target/release/recto.exe"
+        fi
+        "$BIN" compile "$RECTO_RECIPE" --workspace "$GITHUB_WORKSPACE" > "$report"
         cat "$report"
-        node --input-type=module - "$report" <<'JS'
-        import { appendFileSync, readFileSync } from 'node:fs';
-        import { posix } from 'node:path';
-        const result = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-        appendFileSync(process.env.GITHUB_OUTPUT, 'directory=' + posix.dirname(result.outputs[0].path) + '\n');
-        JS
+        dir="$(grep -o '"path": *"[^"]*"' "$report" | head -n 1 | sed -E 's/"path": *"([^"]+)"/\1/' | xargs dirname 2>/dev/null || echo ".")"
+        echo "directory=${dir:-.}" >> "$GITHUB_OUTPUT"

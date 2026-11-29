@@ -1,14 +1,18 @@
-name: Check Windows desktop
+name: Check Windows desktop & CLI
 
 on:
   pull_request:
     paths:
-      - 'src-tauri/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/windows-native-check.yml'
   push:
     branches: [main]
     paths:
-      - 'src-tauri/**'
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - '.github/workflows/windows-native-check.yml'
   workflow_dispatch:
 
@@ -23,26 +27,24 @@ jobs:
   native:
     runs-on: windows-2022
     timeout-minutes: 30
+    env:
+      RUSTFLAGS: "-D warnings -D dead_code -D unused_imports -D unused_variables -D unused_mut"
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 24
-          cache: npm
-      - run: npm ci
-      - name: Build editor assets for Tauri
-        run: npm run build
       - name: Set up Rust
         run: rustup default stable
-      - name: Cache Rust dependencies and build outputs
+      - name: Cache Rust dependencies and target
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            src-tauri/target
-          key: windows-native-${{ hashFiles('src-tauri/Cargo.lock', 'src-tauri/src/**', 'src-tauri/tauri.conf.json') }}
+            target
+          key: windows-native-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**') }}
           restore-keys: windows-native-
-      - name: Test native file operations and proposal review
-        working-directory: src-tauri
-        run: cargo test --locked
+      - name: Verify formatting, clippy, and pure-Rust tests
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+          cargo build --release -p recto-app -p recto-cli --locked

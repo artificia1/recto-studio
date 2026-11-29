@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="public/logo.svg" alt="Recto Studio" width="96" />
+  <strong>100% Pure Rust Desktop Studio & Publishing Engine</strong>
 </p>
 
 <h1 align="center">Recto Studio</h1>
@@ -9,17 +9,16 @@
 </p>
 
 <p align="center">
-  Open-source desktop publishing for books, magazines, zines, and print.
+  Open-source pure-Rust desktop publishing for books, magazines, zines, and print.
 </p>
 
 <p align="center">
-  <a href="https://artificia1.github.io/recto-studio/"><strong>Open Studio</strong></a> ·
   <a href="https://github.com/artificia1/recto-studio/releases/latest"><strong>Download desktop builds</strong></a> ·
   <a href="PUBLISHING.md">Publishing guide</a> ·
   <a href="PUBLISHING_AUTOMATION.md"><strong>MCP setup</strong></a>
 </p>
 
-[![Build and deployment](https://github.com/artificia1/recto-studio/actions/workflows/deploy.yml/badge.svg?branch=main)](https://github.com/artificia1/recto-studio/actions/workflows/deploy.yml)
+[![Verify Pure Rust Workspace & Validators](https://github.com/artificia1/recto-studio/actions/workflows/deploy.yml/badge.svg?branch=main)](.github/workflows/deploy.yml)
 [![MIT license](https://img.shields.io/badge/License-MIT-2a9d8f)](LICENSE)
 
 Recto Studio is a local-first page layout editor. Set a manuscript in linked
@@ -59,20 +58,11 @@ Keep a `.recto` project as your editable source. Use **Export → Save Editable
 Project Archive** to back up all editions, including nonprinting material,
 in one file. [Project archive and print package guide](PUBLISHING.md#project-archives-and-print-packages)
 
-The browser editor opens without an account. Choose **File → Install or use
-offline** for app installation and offline setup. On macOS Sonoma 14 or later,
-open Recto in Safari and choose **File → Add to Dock**. The [desktop guide](DESKTOP.md)
-covers Windows, Linux, and the downloadable macOS preview.
+The native GPU desktop application (`recto-app`) runs completely locally with zero Chromium, WebView2, or Node.js runtime dependencies. The standalone CLI and stdio MCP server (`recto`) share the exact same pure-Rust typography, imposition, preflight, and export engines. See the [architecture overview](ARCHITECTURE.md) and [desktop guide](DESKTOP.md) for build and packaging details.
 
 Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
-Use the toolbar’s **Appearance** button to open the workspace popup. Choose
-Dark, Light, Midnight, OLED, or System, set a preset or custom accent color, and
-pick Classic, Minimal, or Glass controls. Recto saves these preferences on this
-device. Quick Apply (`Ctrl+/`) can switch themes from the keyboard.
-
-The hosted editor supports optional aggregate visit and unique-browser counts.
-See the [visit counter setup](visit-counter/README.md) for the data and deployment details.
+Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Quick Apply (`Ctrl+K`) and Find/Change (`Ctrl+F`) work across stories and frames.
 
 Use **Links → Bulk relink images** to match replacement files by filename and
 review them before applying. Use **Templates → Saved layouts** to reuse
@@ -108,59 +98,45 @@ over, which checks run automatically, and what needs review before production.
 - [Local publishing automation](PUBLISHING_AUTOMATION.md)
 - [Source provenance](SOURCE_PROVENANCE.md)
 
-## Upcoming work
+## Architecture & Crates
 
-- **Rust migration in progress.** Recto uses bounded Rust WebAssembly kernels
-  for raster processing, paragraph break selection, line placement around
-  artwork and baseline grids, linked-table pagination, footnote flow, and
-  classic and compressed PDF cross-references and object streams.
-  Desktop raster commands also probe image dimensions before allocating pixel
-  surfaces. Supported embedded OpenType fonts use Rust shaping for measurement
-  and PDF glyph positioning. The editor, PDF object graph, and production
-  publishing commands continue to use the existing TypeScript stack. A
-  standalone Rust command is available for read-only project inspection.
+Recto Studio is a single unified 6-crate pure-Rust Cargo workspace:
 
-- **Editorial interchange.** Expand IDML and Scribus coverage for compound
-  paths, complex groups, linked images, and advanced typography. Run a broader
-  handoff corpus through licensed InDesign installations.
-- **Print verification.** Exercise real press and RIP workflows with the Ghent
-  Output Suite, add checks against printer-supplied preflight profiles, and
-  extend coverage of trapping and colour effects.
-- **Artwork and typography.** Add linked symbols, editable patterns and mesh
-  fills, non-destructive image adjustments, and broader font and script coverage.
-- **Production automation.** Expand MCP coverage for styles and artwork, add
-  more data-source adapters, and extend repeatable book and batch delivery.
+- **`crates/recto-core`**: Document schema, strict validation, undo/redo history, books, archives, crash-recovery journals, CRDT (`yrs`), XLIFF 2.0 translation, data merge, preflight, and bounded scripting.
+- **`crates/recto-importers`**: Native IDML, Scribus (`.sla`/`.sla.gz`), INDD carving, DOCX/Markdown manuscript ingestion, and PSD parsers.
+- **`crates/recto-layout`**: OpenType shaping (`rustybuzz`), SFNT/WOFF1/outlines (`skrifa`), `moxcms` ICC color transforms, FreeTone spot inks, Knuth-Plass composition, Liang hyphenation, wrap geometry, EAN-13/QR, and LaTeX math SVG rendering.
+- **`crates/recto-export`**: Pure-Rust PDF/X-1a:2003, PDF/X-4, PDF/UA-1 (with `subsetter` + `hayro` transparency flattening), EPUB 3 (reflowable & fixed-layout), HTML5 flipbook, IDML interchange, and print handoff ZIP compiler.
+- **`crates/recto-cli`**: Standalone CLI (`build`, `render`, `compile`, `book`, `preflight`, `inspect`, `mcp`) and sandboxed stdio MCP server (`cap-std`).
+- **`crates/recto-app`**: GPU-accelerated desktop studio (`eframe`/`wgpu` + `tiny-skia` + `rfd` + `arboard`).
 
 ## Develop
 
-CI uses Node.js 24. The web editor uses TypeScript, Preact, and Vite. The desktop
-shell uses Tauri.
-
 ```sh
-npm ci
-npm run dev
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace
+cargo run -p recto-app --release
 ```
 
-```sh
-npm test
-npm run build
-npm run analyze:bundle
-npm exec -- vite optimize --force
-npx playwright install chromium
-npm run test:e2e
-```
+Run independent format validators against generated outputs:
 
-The [deployment workflow](.github/workflows/deploy.yml) runs regression and
-browser tests plus independent checks on generated publication files.
+```sh
+python scripts/validate-exports.py --render
+python scripts/validate-idml.py
+python scripts/validate-epub.py
+python scripts/validate-accessible-pdf.py
+python scripts/validate-production.py --render
+```
 
 ## Project and support
 
 Recto Studio is released under the [MIT License](LICENSE).
 
 Thanks to [shega2901](https://github.com/shega2901) for testing real InDesign
-exports and reporting IDML import and development startup bugs.
+exports and reporting IDML import and startup issues.
 
-- **UPI** · `artificiaisme@okhdfcbank` · [Payment QR](public/upi-qr.png)
+- **UPI** · `artificiaisme@okhdfcbank`
 - **Solana (SOL or USDC)** · `26Z52ETXSHwQWLZX6BdgVFyDaTPSeKMbxJeY9S7SVmE6` · [Address on Solscan](https://solscan.io/account/26Z52ETXSHwQWLZX6BdgVFyDaTPSeKMbxJeY9S7SVmE6)
 
 <details>

@@ -1,0 +1,530 @@
+use crate::model::types::{
+    CanvasElement, CharacterStyle, MasterSpread, Page, ParagraphStyle, SectionSettings,
+    StoryContent, StoryParagraph, StoryRevision, StoryRun, TableCell, TextElement, TextFormatting,
+};
+use std::collections::{HashMap, HashSet};
+
+pub fn plain_story(text: &str, style_id: Option<&str>) -> StoryContent {
+    let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+    let paragraphs = clean
+        .split('\n')
+        .map(|line| StoryParagraph {
+            style_id: style_id.map(str::to_string),
+            runs: vec![StoryRun {
+                text: line.to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .collect();
+    StoryContent {
+        version: 1,
+        paragraphs,
+    }
+}
+
+pub fn story_text(content: &StoryContent) -> String {
+    content
+        .paragraphs
+        .iter()
+        .map(|p| {
+            p.runs
+                .iter()
+                .map(|r| r.text.as_str())
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn compact_runs(runs: Vec<StoryRun>) -> Vec<StoryRun> {
+    let mut out: Vec<StoryRun> = Vec::new();
+    for run in runs {
+        if run.text.is_empty() {
+            continue;
+        }
+        if let Some(prev) = out.last_mut() {
+            let same_style = prev.character_style_id == run.character_style_id
+                && prev.bold == run.bold
+                && prev.italic == run.italic
+                && prev.underline == run.underline
+                && prev.font_family == run.font_family
+                && prev.font_size_pt == run.font_size_pt
+                && prev.color == run.color
+                && prev.note_id.is_none()
+                && run.note_id.is_none()
+                && prev.reference.is_none()
+                && run.reference.is_none()
+                && prev.index_id.is_none()
+                && run.index_id.is_none();
+            if same_style {
+                prev.text.push_str(&run.text);
+                continue;
+            }
+        }
+        out.push(run);
+    }
+    if out.is_empty() {
+        out.push(StoryRun::default());
+    }
+    out
+}
+
+/// Applies plain-text replacement across a formatted StoryContent while keeping paragraph styles & run styling where intact.
+pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
+    let prev = story_text(content);
+    let normalized = next_text.replace("\r\n", "\n").replace('\r', "\n");
+    if prev == normalized {
+        return content.clone();
+    }
+    let old_chars: Vec<char> = prev.chars().collect();
+    let new_chars: Vec<char> = normalized.chars().collect();
+    let mut prefix = 0usize;
+    while prefix < old_chars.len()
+        && prefix < new_chars.len()
+        && old_chars[prefix] == new_chars[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_chars.len() - prefix
+        && suffix < new_chars.len() - prefix
+        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let insert_slice: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
+    let del_start = prefix;
+    let del_end = old_chars.len() - suffix;
+
+    let mut paragraphs = content.paragraphs.clone();
+    if paragraphs.is_empty() {
+        return plain_story(&normalized, None);
+    }
+
+    // Flatten with paragraph break tracking at char indices
+    let mut rebuilt = String::new();
+    let _ = &mut rebuilt;
+    let mut char_cursor = 0usize;
+    let mut result_paras: Vec<StoryParagraph> = Vec::new();
+    let mut current_runs: Vec<StoryRun> = Vec::new();
+    let mut current_meta = paragraphs[0].clone();
+    let mut inserted = false;
+
+    for (p_idx, para) in paragraphs.iter_mut().enumerate() {
+        if p_idx > 0 {
+            let br_pos = char_cursor;
+            char_cursor += 1;
+            let keep_break = br_pos < del_start || br_pos >= del_end;
+            if !inserted && br_pos >= del_start {
+                inserted = true;
+                push_inserted_text(
+                    &mut current_runs,
+                    &mut result_paras,
+                    &mut current_meta,
+                    &insert_slice,
+                    None,
+                );
+            }
+            if keep_break {
+                current_meta.runs = compact_runs(std::mem::take(&mut current_runs));
+                result_paras.push(current_meta);
+                current_meta = para.clone();
+            }
+        }
+        for run in &para.runs {
+            let run_chars: Vec<char> = run.text.chars().collect();
+            let r_start = char_cursor;
+            let r_end = char_cursor + run_chars.len();
+            char_cursor = r_end;
+
+            if !inserted && del_start <= r_end && del_start >= r_start {
+                let before_len = del_start - r_start;
+                if before_len > 0 {
+                    let mut r = run.clone();
+                    r.text = run_chars[..before_len].iter().collect();
+                    current_runs.push(r);
+                }
+                inserted = true;
+                let template_run = if del_start < r_end || before_len > 0 {
+                    Some(run)
+                } else {
+                    None
+                };
+                push_inserted_text(
+                    &mut current_runs,
+                    &mut result_paras,
+                    &mut current_meta,
+                    &insert_slice,
+                    template_run,
+                );
+                if del_end < r_end {
+                    let after_idx = del_end - r_start;
+                    let mut r = run.clone();
+                    r.text = run_chars[after_idx..].iter().collect();
+                    current_runs.push(r);
+                }
+            } else if r_end <= del_start || r_start >= del_end {
+                current_runs.push(run.clone());
+            } else if r_start < del_start && r_end > del_start {
+                let mut r = run.clone();
+                r.text = run_chars[..(del_start - r_start)].iter().collect();
+                current_runs.push(r);
+            } else if r_start < del_end && r_end > del_end {
+                let mut r = run.clone();
+                r.text = run_chars[(del_end - r_start)..].iter().collect();
+                current_runs.push(r);
+            }
+        }
+    }
+    if !inserted {
+        push_inserted_text(
+            &mut current_runs,
+            &mut result_paras,
+            &mut current_meta,
+            &insert_slice,
+            None,
+        );
+    }
+    current_meta.runs = compact_runs(current_runs);
+    result_paras.push(current_meta);
+    StoryContent {
+        version: 1,
+        paragraphs: result_paras,
+    }
+}
+
+fn push_inserted_text(
+    current_runs: &mut Vec<StoryRun>,
+    result_paras: &mut Vec<StoryParagraph>,
+    current_meta: &mut StoryParagraph,
+    inserted: &str,
+    template: Option<&StoryRun>,
+) {
+    if inserted.is_empty() {
+        return;
+    }
+    let parts: Vec<&str> = inserted.split('\n').collect();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            let mut finished = current_meta.clone();
+            finished.runs = compact_runs(std::mem::take(current_runs));
+            result_paras.push(finished);
+            current_meta.id = None;
+        }
+        if !part.is_empty() {
+            let mut r = template.cloned().unwrap_or_default();
+            r.text = (*part).to_string();
+            r.note_id = None;
+            r.reference = None;
+            r.index_id = None;
+            current_runs.push(r);
+        }
+    }
+}
+
+pub fn resolve_paragraph_style(
+    styles: &[ParagraphStyle],
+    style_id: Option<&str>,
+) -> Option<ParagraphStyle> {
+    let target_id = style_id?;
+    let by_id: HashMap<&str, &ParagraphStyle> = styles.iter().map(|s| (s.id.as_str(), s)).collect();
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = Some(target_id);
+    while let Some(id) = cursor {
+        if !seen.insert(id) || chain.len() >= 32 {
+            break;
+        }
+        let Some(style) = by_id.get(id).copied() else {
+            break;
+        };
+        chain.push(style);
+        cursor = style.based_on_id.as_deref();
+    }
+    let first = chain.pop()?;
+    let mut resolved = first.clone();
+    for child in chain.into_iter().rev() {
+        resolved = child.clone();
+        resolved.based_on_id = child.based_on_id.clone();
+    }
+    Some(resolved)
+}
+
+pub fn resolve_character_formatting(
+    styles: &[CharacterStyle],
+    style_id: Option<&str>,
+) -> TextFormatting {
+    let Some(target_id) = style_id else {
+        return TextFormatting::default();
+    };
+    let Some(st) = styles.iter().find(|s| s.id == target_id) else {
+        return TextFormatting::default();
+    };
+    TextFormatting {
+        bold: st.bold,
+        italic: st.italic,
+        underline: st.underline,
+        font_family: st.font_family.clone(),
+        font_size_pt: st.font_size_pt,
+        color: st.color.clone(),
+    }
+}
+
+pub fn resolve_master_spread(
+    masters: &[MasterSpread],
+    master_id: Option<&str>,
+    page_sides: &[String],
+) -> Vec<CanvasElement> {
+    let Some(start_id) = master_id else {
+        return Vec::new();
+    };
+    let by_id: HashMap<&str, &MasterSpread> = masters.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut chain = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cursor = Some(start_id);
+    while let Some(id) = cursor {
+        if !seen.insert(id) || chain.len() >= 32 {
+            break;
+        }
+        let Some(m) = by_id.get(id).copied() else {
+            break;
+        };
+        chain.push(m);
+        cursor = m.parent_master_id.as_deref();
+    }
+    let mut out = Vec::new();
+    for m in chain.into_iter().rev() {
+        for el in &m.elements {
+            let side_matches = m
+                .pages
+                .iter()
+                .find(|p| p.id == el.page_id())
+                .is_none_or(|mp| {
+                    page_sides
+                        .iter()
+                        .any(|s| s == &mp.side || mp.side == "single")
+                });
+            if side_matches {
+                out.push(el.clone());
+            }
+        }
+    }
+    out
+}
+
+pub fn master_dependencies(
+    masters: &[MasterSpread],
+    used_ids: &[Option<String>],
+) -> HashSet<String> {
+    let by_id: HashMap<&str, &MasterSpread> = masters.iter().map(|m| (m.id.as_str(), m)).collect();
+    let mut out = HashSet::new();
+    for mid in used_ids.iter().flatten() {
+        let mut cursor = Some(mid.as_str());
+        while let Some(id) = cursor {
+            if !out.insert(id.to_string()) {
+                break;
+            }
+            cursor = by_id.get(id).and_then(|m| m.parent_master_id.as_deref());
+        }
+    }
+    out
+}
+
+pub fn format_page_number(number: u32, numbering: &str) -> String {
+    match numbering {
+        "lower-alpha" | "lowerAlpha" => alpha_number(number, false),
+        "upper-alpha" | "upperAlpha" => alpha_number(number, true),
+        "lower-roman" | "lowerRoman" => roman_number(number).to_lowercase(),
+        "upper-roman" | "upperRoman" => roman_number(number),
+        _ => number.to_string(),
+    }
+}
+
+fn alpha_number(mut n: u32, upper: bool) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    let base = if upper { b'A' } else { b'a' };
+    let mut chars = Vec::new();
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn roman_number(mut n: u32) -> String {
+    if n == 0 {
+        return "0".to_string();
+    }
+    const TABLE: [(u32, &str); 13] = [
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    let mut out = String::new();
+    for (val, sym) in TABLE {
+        while n >= val {
+            out.push_str(sym);
+            n -= val;
+        }
+    }
+    out
+}
+
+pub fn format_page_label(page: &Page, fallback_number: u32) -> String {
+    match &page.section {
+        Some(SectionSettings {
+            numbering,
+            prefix,
+            start_number,
+            ..
+        }) => format!("{prefix}{}", format_page_number(*start_number, numbering)),
+        None => fallback_number.to_string(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct GridCell<'a> {
+    pub row: usize,
+    pub column: usize,
+    pub col_span: usize,
+    pub row_span: usize,
+    pub cell: &'a TableCell,
+}
+
+pub fn table_grid(cells: &[Vec<TableCell>]) -> Vec<Vec<GridCell<'_>>> {
+    let rows = cells.len();
+    let cols = cells.first().map_or(0, Vec::len);
+    let mut covered = vec![vec![false; cols]; rows];
+    let mut grid: Vec<Vec<GridCell<'_>>> = Vec::with_capacity(rows);
+
+    for (r, row_cells) in cells.iter().enumerate() {
+        let mut grid_row = Vec::new();
+        for (c, cell) in row_cells.iter().enumerate() {
+            if covered[r][c] {
+                continue;
+            }
+            let cs = (cell.col_span.unwrap_or(1) as usize).max(1).min(cols - c);
+            let rs = (cell.row_span.unwrap_or(1) as usize).max(1).min(rows - r);
+            for cov_r in &mut covered[r..r + rs] {
+                for slot in &mut cov_r[c..c + cs] {
+                    *slot = true;
+                }
+            }
+            grid_row.push(GridCell {
+                row: r,
+                column: c,
+                col_span: cs,
+                row_span: rs,
+                cell,
+            });
+        }
+        grid.push(grid_row);
+    }
+    grid
+}
+
+pub fn record_story_revision(
+    revisions: &mut Vec<StoryRevision>,
+    story_id: &str,
+    before: &StoryContent,
+    replacement: &str,
+    author: &str,
+    note: &str,
+) {
+    let rev = StoryRevision {
+        id: format!("rev-{story_id}-{}", revisions.len() + 1),
+        story_id: story_id.to_string(),
+        author: author.to_string(),
+        note: note.to_string(),
+        created_at: 0.0,
+        resolved_at: None,
+        status: "pending".to_string(),
+        before: before.clone(),
+        start: 0,
+        end: 0,
+        replacement: replacement.to_string(),
+    };
+    revisions.push(rev);
+}
+
+pub fn story_frames<'a>(
+    spreads: &'a [crate::model::types::Spread],
+    head_id: &str,
+) -> Vec<&'a TextElement> {
+    let mut frames = Vec::new();
+    let by_id: HashMap<&str, &TextElement> = spreads
+        .iter()
+        .flat_map(|s| s.elements.iter())
+        .filter_map(|el| match el {
+            CanvasElement::Text(t) => Some((t.id.as_str(), t.as_ref())),
+            _ => None,
+        })
+        .collect();
+    let mut cursor = Some(head_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = cursor {
+        if !seen.insert(id) {
+            break;
+        }
+        let Some(frame) = by_id.get(id).copied() else {
+            break;
+        };
+        frames.push(frame);
+        cursor = frame.next_frame_id.as_deref();
+    }
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_story_keeping_formatting_runs() {
+        let content = StoryContent {
+            version: 1,
+            paragraphs: vec![StoryParagraph {
+                id: Some("p1".into()),
+                style_id: Some("style-body".into()),
+                runs: vec![
+                    StoryRun {
+                        text: "Hello ".into(),
+                        bold: Some(true),
+                        ..Default::default()
+                    },
+                    StoryRun {
+                        text: "world".into(),
+                        italic: Some(true),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        let edited = edit_story(&content, "Hello rust world");
+        assert_eq!(story_text(&edited), "Hello rust world");
+        assert_eq!(edited.paragraphs[0].style_id.as_deref(), Some("style-body"));
+    }
+
+    #[test]
+    fn formats_roman_and_alpha_page_numbers() {
+        assert_eq!(format_page_number(4, "lower-roman"), "iv");
+        assert_eq!(format_page_number(27, "upper-alpha"), "AA");
+        assert_eq!(format_page_number(1999, "upper-roman"), "MCMXCIX");
+    }
+}

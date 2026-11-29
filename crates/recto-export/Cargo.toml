@@ -1,0 +1,21 @@
+[package]
+name = "recto-export"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-Rust PDF/X, PDF/UA-1, EPUB 3, HTML5 flipbook, IDML, and print package compilers"
+
+[dependencies]
+recto-core = { path = "../recto-core" }
+recto-layout = { path = "../recto-layout" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+zip.workspace = true
+flate2.workspace = true
+image.workspace = true
+skrifa.workspace = true
+subsetter.workspace = true
+hayro.workspace = true
+regex.workspace = true
