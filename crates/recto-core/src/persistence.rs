@@ -86,9 +86,24 @@ pub fn persist_file(
     bytes: &[u8],
     expected: Option<Fingerprint>,
 ) -> Result<(), String> {
+    persist_file_with(path, expected, |file| {
+        file.write_all(bytes).map_err(|error| error.to_string())
+    })
+}
+
+pub fn persist_file_with(
+    path: &Path,
+    expected: Option<Fingerprint>,
+    write: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
     let parent = path.parent().ok_or("Invalid save location.")?;
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
     let mut temporary = NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
-    temporary.write_all(bytes).map_err(|e| e.to_string())?;
+    write(temporary.as_file_mut())?;
     temporary.as_file().sync_all().map_err(|e| e.to_string())?;
     if let Some(expected) = expected {
         if fingerprint(path)? != expected {
@@ -648,6 +663,19 @@ impl RecoveryJournal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_streaming_write_preserves_the_saved_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("project.recto");
+        persist_file(&path, b"original", None).unwrap();
+        let result = persist_file_with(&path, None, |output| {
+            output.write_all(b"partial").unwrap();
+            Err("Write interrupted".into())
+        });
+        assert_eq!(result.unwrap_err(), "Write interrupted");
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+    }
 
     #[test]
     fn roundtrips_project_archive_with_checksum_verification() {

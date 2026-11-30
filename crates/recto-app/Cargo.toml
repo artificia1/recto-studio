@@ -13,12 +13,29 @@ recto-layout = { path = "../recto-layout" }
 recto-export = { path = "../recto-export" }
 serde.workspace = true
 serde_json.workspace = true
-eframe.workspace = true
+egui = { version = "0.37.0", default-features = false, features = ["bytemuck", "default_fonts"] }
 tiny-skia.workspace = true
 skrifa.workspace = true
 image.workspace = true
 rfd.workspace = true
 arboard.workspace = true
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+eframe.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+bytemuck = "1"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+egui-winit = { version = "0.37.0", default-features = false }
+raw-window-handle = "0.6.2"
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

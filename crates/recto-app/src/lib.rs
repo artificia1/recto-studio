@@ -1,5 +1,7 @@
 pub mod canvas;
 pub mod color_wheel;
+#[cfg(target_os = "windows")]
+pub mod d3d11_host;
 pub mod font_bridge;
 pub mod gpu_canvas;
 pub mod snap;

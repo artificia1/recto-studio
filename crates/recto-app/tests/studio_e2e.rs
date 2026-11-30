@@ -1,4 +1,3 @@
-use eframe::egui;
 use recto_app::{ModalDialog, RightTab, StudioApp, StudioSession, ToolMode};
 use recto_core::model::types::PagePreset;
 
@@ -59,6 +58,9 @@ fn studio_end_to_end_editing_snapping_render_and_export() {
     let (pw, ph, rgba) = session.render_active_spread_proof_rgba(1.0).unwrap();
     assert!(pw > 100 && ph > 100);
     assert_eq!(rgba.len(), (pw * ph * 4) as usize);
+    let pages = session.active_spread().unwrap().pages.len() as f64;
+    let expected = session.state.settings.width_mm * pages / session.state.settings.height_mm;
+    assert!((f64::from(pw) / f64::from(ph) - expected).abs() < 0.02);
 
     // 4. Crash recovery checkpoint save + list
     session.save_recovery_checkpoint().unwrap();
@@ -347,8 +349,8 @@ fn all_spreads_workflows_multi_exports_and_imports() {
 }
 
 #[test]
-fn panning_reuses_and_translates_the_canvas_meshes() {
-    use recto_app::gpu_canvas::{paint_spread_gpu, GpuRenderCache};
+fn pan_and_frame_drag_reuse_the_canvas_meshes() {
+    use recto_app::gpu_canvas::{paint_spread_gpu, CanvasMotion, GpuRenderCache};
 
     let mut session = StudioSession::default();
     let mut spread = session.active_spread().unwrap().clone();
@@ -363,35 +365,65 @@ fn panning_reuses_and_translates_the_canvas_meshes() {
         screen_rect: Some(canvas),
         ..Default::default()
     };
-    let mut paint = |session: &StudioSession| {
+    let mut paint = |session: &StudioSession, spread: &recto_core::model::types::Spread, motion| {
         let mut output = ctx.run_ui(raw.clone(), |ui| {
             paint_spread_gpu(
                 ui.painter(),
                 canvas,
                 session,
                 &mut cache,
-                &spread,
+                spread,
                 None,
-                false,
+                motion,
             );
         });
         output.textures_delta.clear();
         output.shapes
     };
-    let before = paint(&session);
+    let before = paint(&session, &spread, CanvasMotion::Idle);
     let delta = egui::Vec2::new(20.0, 10.0);
     session.pan_px = [delta.x, delta.y];
-    let after = paint(&session);
-    assert!(
+    let after = paint(&session, &spread, CanvasMotion::Idle);
+    let reused_with_translation = |before: &[egui::epaint::ClippedShape],
+                                   after: &[egui::epaint::ClippedShape],
+                                   expected: egui::Vec2| {
         after.iter().any(|shape| {
             let egui::Shape::Mesh(mesh) = &shape.shape else {
                 return false;
             };
-            shape.transform_after_tessellation.translation == delta
+            (shape.transform_after_tessellation.translation - expected).length() < 0.001
                 && before.iter().any(|previous| {
                     matches!(&previous.shape, egui::Shape::Mesh(original) if std::sync::Arc::ptr_eq(original, mesh))
                 })
-        }),
+        })
+    };
+    assert!(
+        reused_with_translation(&before, &after, delta),
         "panning should translate a shared canvas mesh"
+    );
+
+    let selected = spread.elements.last().unwrap();
+    let id = selected.id().to_owned();
+    let (x, y) = (selected.x(), selected.y());
+    *session.active_spread_mut().unwrap() = spread;
+    session.select_single(Some(&id));
+    let spread = session.active_spread().unwrap();
+    let (_, scale, _) = recto_app::gpu_canvas::spread_transform(
+        canvas,
+        &session.state,
+        spread,
+        session.zoom,
+        session.pan_px,
+    );
+    let before = paint(&session, spread, CanvasMotion::Move);
+    assert!(session.move_selected_live_mm(x + 6.0, y + 3.0, false));
+    let after = paint(
+        &session,
+        session.active_spread().unwrap(),
+        CanvasMotion::Move,
+    );
+    assert!(
+        reused_with_translation(&before, &after, egui::vec2(6.0, 3.0) * scale),
+        "dragging should translate the frame's existing mesh"
     );
 }

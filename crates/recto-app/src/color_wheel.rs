@@ -1,4 +1,4 @@
-use eframe::egui::{
+use egui::{
     self, Color32, ColorImage, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind,
     TextureHandle, TextureOptions, Vec2,
 };

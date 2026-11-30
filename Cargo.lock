@@ -2968,8 +2968,12 @@ name = "recto-app"
 version = "1.5.0"
 dependencies = [
  "arboard",
+ "bytemuck",
  "eframe",
+ "egui",
+ "egui-winit",
  "image",
+ "raw-window-handle",
  "recto-core",
  "recto-export",
  "recto-importers",
@@ -2980,6 +2984,8 @@ dependencies = [
  "skrifa 0.50.0",
  "tempfile",
  "tiny-skia",
+ "windows",
+ "winit",
 ]
 
 [[package]]

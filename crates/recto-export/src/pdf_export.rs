@@ -12,8 +12,8 @@ use recto_layout::fonts::{decode_base64, FontManager};
 use recto_layout::knuth_plass::{format_open_type_text, segment_text_with_grep};
 use recto_layout::story_layout::{
     compose_footnotes, layout_content_tables, layout_story_paragraphs, reflow_story_frames,
-    resolve_paragraph_style, slice_story_content, NoteContinuation, StoryCompositionResult,
-    StoryLayoutOptions, StorySegment,
+    resolve_paragraph_style, NoteContinuation, StoryCompositionResult, StoryLayoutOptions,
+    StoryParagraphIndex, StorySegment,
 };
 use recto_layout::wrap_geometry::calculate_image_fitting;
 
@@ -1504,6 +1504,16 @@ pub fn export_document_to_pdf_bytes(
     options: &PdfExportOptions,
     fonts: &FontManager,
 ) -> Result<PdfExportResult, String> {
+    export_document_to_pdf_from_spreads(state, &state.spreads, options, fonts)
+}
+
+/// Exports with shared or owned spread storage and metadata from the same snapshot.
+pub fn export_document_to_pdf_from_spreads(
+    state: &ProjectState,
+    spreads: &[impl std::borrow::Borrow<Spread>],
+    options: &PdfExportOptions,
+    fonts: &FontManager,
+) -> Result<PdfExportResult, String> {
     let is_pdfx1a = options.press_standard.as_deref() == Some("pdfx1a-2003");
     let is_pdfx4 = options.press_standard.as_deref() == Some("pdfx4");
     if let Some(ref std) = options.press_standard {
@@ -1557,9 +1567,8 @@ pub fn export_document_to_pdf_bytes(
         }
     }
 
-    let mut used_families = collect_font_families(state);
+    let mut used_families = collect_font_families(state, spreads);
     used_families.sort();
-    used_families.dedup();
     let mut pdf_fonts = PdfFontRegistry::new();
     let mut warnings = pdf_fonts.register_manager_fonts(fonts, &used_families, strict_fonts)?;
     if accessible {
@@ -1596,11 +1605,11 @@ pub fn export_document_to_pdf_bytes(
     let spread_indices: Vec<usize> = options
         .spread_range
         .clone()
-        .unwrap_or_else(|| (0..state.spreads.len()).collect());
+        .unwrap_or_else(|| (0..spreads.len()).collect());
 
     let mut pages_data: Vec<PageElements> = Vec::new();
     for &si in &spread_indices {
-        let Some(spread) = state.spreads.get(si) else {
+        let Some(spread) = spreads.get(si).map(std::borrow::Borrow::borrow) else {
             continue;
         };
         for page in &spread.pages {
@@ -1647,11 +1656,26 @@ pub fn export_document_to_pdf_bytes(
         position_text: true,
         baseline_grid: Some(&state.settings.baseline_grid),
     };
-    for sp in &state.spreads {
+    let frame_index = recto_core::story::index_story_frames(spreads);
+    let requested_frames: HashSet<_> = pages_data
+        .iter()
+        .flat_map(|(_, _, elements)| elements)
+        .filter_map(|(element, _)| match element {
+            CanvasElement::Text(frame) => Some(frame.id.as_str()),
+            _ => None,
+        })
+        .collect();
+    for sp in spreads.iter().map(std::borrow::Borrow::borrow) {
         for el in &sp.elements {
             if let CanvasElement::Text(head) = el {
                 if head.prev_frame_id.is_none() && head.next_frame_id.is_some() {
-                    let chain = recto_core::story::story_frames(&state.spreads, &head.id);
+                    let chain = recto_core::story::story_frames_from_index(&frame_index, &head.id);
+                    let Some(last) = chain
+                        .iter()
+                        .rposition(|frame| requested_frames.contains(frame.id.as_str()))
+                    else {
+                        continue;
+                    };
                     if chain.len() > 1
                         && chain[1..].iter().any(|f| {
                             f.text.is_empty()
@@ -1660,23 +1684,22 @@ pub fn export_document_to_pdf_bytes(
                         })
                     {
                         let head_content = recto_core::references::content_of(head);
-                        let owned_chain: Vec<TextElement> = chain.into_iter().cloned().collect();
                         let flowed = reflow_story_frames(
-                            &owned_chain,
+                            &chain[..=last],
                             &head_content,
                             &state.paragraph_styles,
                             char_styles_global,
                             fonts,
                             &thread_opts,
                         );
-                        for fl in flowed {
+                        let paragraphs = StoryParagraphIndex::new(&head_content);
+                        for fl in flowed
+                            .into_iter()
+                            .filter(|layout| requested_frames.contains(layout.frame_id.as_str()))
+                        {
                             let sliced = StoryContent {
                                 version: head_content.version,
-                                paragraphs: slice_story_content(
-                                    &head_content,
-                                    fl.start,
-                                    Some(fl.end),
-                                ),
+                                paragraphs: paragraphs.slice(fl.start, fl.end),
                             };
                             let comp = StoryCompositionResult {
                                 lines: fl.lines,
@@ -2195,15 +2218,17 @@ fn validate_heading_hierarchy(tags: &[StructTag]) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_font_families(state: &ProjectState) -> Vec<String> {
-    let mut out = Vec::new();
+fn collect_font_families(
+    state: &ProjectState,
+    spreads: &[impl std::borrow::Borrow<Spread>],
+) -> Vec<String> {
+    let mut out = HashSet::new();
     for asset in state.embedded_fonts.as_deref().unwrap_or(&[]) {
-        out.push(asset.family.clone());
+        out.insert(asset.family.as_str());
     }
-    let used_masters: HashSet<&str> = state
-        .spreads
+    let used_masters: HashSet<&str> = spreads
         .iter()
-        .filter_map(|s| s.master_spread_id.as_deref())
+        .filter_map(|s| s.borrow().master_spread_id.as_deref())
         .collect();
     let pstyles: HashMap<&str, &str> = state
         .paragraph_styles
@@ -2222,28 +2247,32 @@ fn collect_font_families(state: &ProjectState) -> Vec<String> {
         })
         .collect();
 
-    for el in state.spreads.iter().flat_map(|s| s.elements.iter()).chain(
-        state
-            .master_spreads
-            .iter()
-            .filter(|m| used_masters.contains(m.id.as_str()))
-            .flat_map(|m| m.elements.iter()),
-    ) {
+    for el in spreads
+        .iter()
+        .flat_map(|s| s.borrow().elements.iter())
+        .chain(
+            state
+                .master_spreads
+                .iter()
+                .filter(|m| used_masters.contains(m.id.as_str()))
+                .flat_map(|m| m.elements.iter()),
+        )
+    {
         match el {
             CanvasElement::Text(t)
                 if !t.pasteboard.unwrap_or(false) && !t.editorial_only.unwrap_or(false) =>
             {
-                out.push(primary_family(&t.font_family).to_string());
+                out.insert(primary_family(&t.font_family));
                 if let Some(ref pid) = t.paragraph_style_id {
                     if let Some(&fam) = pstyles.get(pid.as_str()) {
-                        out.push(fam.to_string());
+                        out.insert(fam);
                     }
                 }
                 if let Some(sc) = t.text_content.as_ref().or(t.story_content.as_ref()) {
                     for p in &sc.paragraphs {
                         if let Some(ref pid) = p.style_id {
                             if let Some(&fam) = pstyles.get(pid.as_str()) {
-                                out.push(fam.to_string());
+                                out.insert(fam);
                             }
                         }
                         if let Some(pf) = p
@@ -2252,16 +2281,16 @@ fn collect_font_families(state: &ProjectState) -> Vec<String> {
                             .and_then(|f| f.get("fontFamily"))
                             .and_then(|v| v.as_str())
                         {
-                            out.push(primary_family(pf).to_string());
+                            out.insert(primary_family(pf));
                         }
                         for r in &p.runs {
                             if let Some(ref cid) = r.character_style_id {
                                 if let Some(&fam) = cstyles.get(cid.as_str()) {
-                                    out.push(fam.to_string());
+                                    out.insert(fam);
                                 }
                             }
                             if let Some(ref rf) = r.font_family {
-                                out.push(primary_family(rf).to_string());
+                                out.insert(primary_family(rf));
                             }
                         }
                     }
@@ -2270,12 +2299,12 @@ fn collect_font_families(state: &ProjectState) -> Vec<String> {
             CanvasElement::Table(tbl)
                 if !tbl.pasteboard.unwrap_or(false) && !tbl.editorial_only.unwrap_or(false) =>
             {
-                out.push(primary_family(&tbl.font_family).to_string());
+                out.insert(primary_family(&tbl.font_family));
             }
             _ => {}
         }
     }
-    out
+    out.into_iter().map(str::to_owned).collect()
 }
 
 pub fn escape_xml(str_val: &str) -> String {

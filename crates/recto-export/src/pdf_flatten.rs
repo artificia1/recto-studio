@@ -236,6 +236,15 @@ fn render_loaded_page_rgba(
 pub fn visit_pdf_page_previews(
     bytes: Vec<u8>,
     page_limit: usize,
+    visit: impl FnMut(usize, [f64; 2], u32, u32, &[u8]) -> Result<(), String>,
+) -> Result<(), String> {
+    visit_pdf_page_previews_at_scale(bytes, page_limit, 2.0, visit)
+}
+
+pub fn visit_pdf_page_previews_at_scale(
+    bytes: Vec<u8>,
+    page_limit: usize,
+    preferred_scale: f32,
     mut visit: impl FnMut(usize, [f64; 2], u32, u32, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
     let pdf =
@@ -248,7 +257,7 @@ pub fn visit_pdf_page_previews(
         if width_pt <= 0.0 || height_pt <= 0.0 || !width_pt.is_finite() || !height_pt.is_finite() {
             return Err(format!("Invalid dimensions for PDF page {}.", index + 1));
         }
-        let scale = (2048.0 / width_pt.max(height_pt)).min(2.0);
+        let scale = (2048.0 / width_pt.max(height_pt)).min(preferred_scale.clamp(0.5, 4.0));
         let (width, height, rgba) = render_loaded_page_rgba(page, scale);
         visit(
             index,

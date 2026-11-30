@@ -37,6 +37,57 @@ fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+#[test]
+fn ranged_pdf_keeps_text_flow_from_the_previous_spread() {
+    let mut state = initial_editorial_state();
+    let text = "Text flows from the first frame into the second. ".repeat(30);
+    for (index, spread) in state.spreads.iter_mut().enumerate() {
+        let mut frame = TextElement {
+            id: format!("thread-{index}"),
+            page_id: spread.pages[0].id.clone(),
+            x: 24.0,
+            y: 20.0,
+            width: 80.0,
+            height: 26.0,
+            opacity: 1.0,
+            font_family: "Times".into(),
+            font_size_pt: 11.0,
+            line_height: 1.2,
+            color: "#111111".into(),
+            ..Default::default()
+        };
+        if index == 0 {
+            frame.text.clone_from(&text);
+            frame.story_content = Some(recto_core::story::plain_story(&text, None));
+            frame.next_frame_id = Some("thread-1".into());
+        } else {
+            frame.prev_frame_id = Some("thread-0".into());
+        }
+        spread.elements = vec![CanvasElement::from(frame)];
+    }
+    let fonts = FontManager::new();
+    let whole = export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &fonts).unwrap();
+    let partial = export_document_to_pdf_bytes(
+        &state,
+        &PdfExportOptions {
+            spread_range: Some(vec![1]),
+            ..Default::default()
+        },
+        &fonts,
+    )
+    .unwrap();
+    use recto_export::pdf_flatten::render_pdf_page_rgba;
+    let expected = render_pdf_page_rgba(whole.bytes, state.spreads[0].pages.len(), 1.0).unwrap();
+    let actual = render_pdf_page_rgba(partial.bytes, 0, 1.0).unwrap();
+    assert!(actual
+        .2
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|pixel| pixel[0] < 100));
+    assert_eq!(actual, expected);
+}
+
 fn make_rich_state() -> recto_core::model::types::ProjectState {
     let mut state = initial_editorial_state();
     let p1 = state.spreads[0].pages[0].id.clone();

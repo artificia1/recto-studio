@@ -466,15 +466,27 @@ pub fn story_frames<'a>(
     spreads: &'a [crate::model::types::Spread],
     head_id: &str,
 ) -> Vec<&'a TextElement> {
-    let mut frames = Vec::new();
-    let by_id: HashMap<&str, &TextElement> = spreads
+    story_frames_from_index(&index_story_frames(spreads), head_id)
+}
+
+pub fn index_story_frames(
+    spreads: &[impl std::borrow::Borrow<crate::model::types::Spread>],
+) -> HashMap<&str, &TextElement> {
+    spreads
         .iter()
-        .flat_map(|s| s.elements.iter())
+        .flat_map(|s| s.borrow().elements.iter())
         .filter_map(|el| match el {
             CanvasElement::Text(t) => Some((t.id.as_str(), t.as_ref())),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+pub fn story_frames_from_index<'a>(
+    by_id: &HashMap<&str, &'a TextElement>,
+    head_id: &str,
+) -> Vec<&'a TextElement> {
+    let mut frames = Vec::new();
     let mut cursor = Some(head_id);
     let mut seen = HashSet::new();
     while let Some(id) = cursor {

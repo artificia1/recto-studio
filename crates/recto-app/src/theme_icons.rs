@@ -1,4 +1,4 @@
-use eframe::egui::{
+use egui::{
     self,
     style::{Selection, Widgets},
     Color32, CornerRadius, Margin, Painter, Pos2, Rect, Stroke, StrokeKind, Vec2, Visuals,

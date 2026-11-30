@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use eframe::egui::{FontData, FontDefinitions, FontFamily, FontId};
+use egui::{FontData, FontDefinitions, FontFamily, FontId};
 use recto_core::model::types::FontAsset;
 use recto_layout::fonts::{decode_base64, unpack_woff1_to_sfnt, FontManager};
 

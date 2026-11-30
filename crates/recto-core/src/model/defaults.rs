@@ -385,8 +385,6 @@ pub fn initial_editorial_state() -> ProjectState {
                         z_index: 5,
                         src: r##"data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="600" height="440" viewBox="0 0 600 440"><rect width="100%" height="100%" fill="%23242424"/><line x1="0" y1="0" x2="600" y2="440" stroke="%233a3a3a" stroke-width="2"/><line x1="600" y1="0" x2="0" y2="440" stroke="%233a3a3a" stroke-width="2"/><circle cx="300" cy="220" r="80" fill="%231a1a1a" stroke="%230d99ff" stroke-width="3"/><text x="300" y="226" font-family="sans-serif" font-size="16" fill="%23e0e0e0" text-anchor="middle" letter-spacing="2">COVER VISUAL FRAME</text></svg>"##.into(),
                         fit_mode: "fill".into(),
-                        border_color: "#cccccc".into(),
-                        border_width_mm: 0.5,
                         caption: Some("Cover Visual Frame (Click to replace with photo)".into()),
                         alt_text: Some("Cover visual frame with geometric publisher symbol".into()),
                         ..Default::default()
@@ -452,8 +450,6 @@ pub fn initial_editorial_state() -> ProjectState {
                         z_index: 5,
                         src: r##"data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="696" height="720" viewBox="0 0 696 720"><rect width="100%" height="100%" fill="%231f1f1f"/><circle cx="348" cy="360" r="140" fill="%23141414" stroke="%23d82676" stroke-width="3"/><text x="348" y="365" font-family="Georgia,serif" font-size="18" fill="%23f0f0f0" text-anchor="middle" font-style="italic">Plate 1: The Modern Printing Press</text><line x1="50" y1="50" x2="646" y2="670" stroke="%232c2c2c" stroke-width="1.5"/><line x1="646" y1="50" x2="50" y2="670" stroke="%232c2c2c" stroke-width="1.5"/></svg>"##.into(),
                         fit_mode: "fill".into(),
-                        border_color: "#111111".into(),
-                        border_width_mm: 0.3,
                         caption: Some("Plate 1: The Modern Printing Press".into()),
                         alt_text: Some("Archival plate illustration depicting the modern printing press in workshop".into()),
                         ..Default::default()
@@ -473,8 +469,6 @@ pub fn initial_editorial_state() -> ProjectState {
                         color: "#1a1a1a".into(),
                         alignment: "left".into(),
                         background_color: "#fafafa".into(),
-                        border_color: "#e5e5e5".into(),
-                        border_width_mm: 0.5,
                         padding_mm: 5.0,
                         ..Default::default()
                     }),

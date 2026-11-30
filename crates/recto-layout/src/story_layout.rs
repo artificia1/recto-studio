@@ -317,8 +317,44 @@ struct ComposeEnv<'a> {
     options: &'a StoryLayoutOptions<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct ParagraphSource<'a> {
+    first: Option<&'a StoryParagraph>,
+    rest: &'a [StoryParagraph],
+}
+
+impl<'a> ParagraphSource<'a> {
+    fn borrowed(rest: &'a [StoryParagraph]) -> Self {
+        Self { first: None, rest }
+    }
+
+    fn len(self) -> usize {
+        usize::from(self.first.is_some()) + self.rest.len()
+    }
+
+    fn iter(self) -> impl Iterator<Item = &'a StoryParagraph> {
+        self.first.into_iter().chain(self.rest)
+    }
+
+    fn first(self) -> Option<&'a StoryParagraph> {
+        self.first.or_else(|| self.rest.first())
+    }
+}
+
+impl std::ops::Index<usize> for ParagraphSource<'_> {
+    type Output = StoryParagraph;
+
+    fn index(&self, index: usize) -> &Self::Output {
+        match self.first {
+            Some(first) if index == 0 => first,
+            Some(_) => &self.rest[index - 1],
+            None => &self.rest[index],
+        }
+    }
+}
+
 fn compose_story_with_breaks(
-    paragraphs: &[StoryParagraph],
+    paragraphs: ParagraphSource<'_>,
     frame: &TextElement,
     env: &ComposeEnv<'_>,
     reserve_bottom: f64,
@@ -1004,6 +1040,26 @@ pub fn layout_story_paragraphs(
     reserve_bottom: f64,
     options: &StoryLayoutOptions<'_>,
 ) -> StoryCompositionResult {
+    layout_paragraph_source(
+        ParagraphSource::borrowed(source),
+        frame,
+        styles,
+        characters,
+        fonts,
+        reserve_bottom,
+        options,
+    )
+}
+
+fn layout_paragraph_source(
+    source: ParagraphSource<'_>,
+    frame: &TextElement,
+    styles: &[ParagraphStyle],
+    characters: &[CharacterStyle],
+    fonts: &FontManager,
+    reserve_bottom: f64,
+    options: &StoryLayoutOptions<'_>,
+) -> StoryCompositionResult {
     let mut breaks = HashSet::new();
     let padding = frame.padding_mm.max(0.0);
     let capacity = frame.height - padding * 2.0 - reserve_bottom;
@@ -1093,7 +1149,7 @@ pub fn layout_story_paragraphs(
                     options: &probe_opts,
                 };
                 let out = compose_story_with_breaks(
-                    &source[p_idx..=p_idx],
+                    ParagraphSource::borrowed(std::slice::from_ref(&source[p_idx])),
                     &probe,
                     &probe_env,
                     0.0,
@@ -1200,26 +1256,7 @@ pub fn slice_story_content(
         let plen: usize = para.runs.iter().map(|r| r.text.chars().count()).sum();
         let p_end = offset + plen;
         if p_end >= start && offset < total_end {
-            let mut new_runs = Vec::new();
-            let mut r_off = offset;
-            for run in &para.runs {
-                let rlen = run.text.chars().count();
-                let r_end = r_off + rlen;
-                let s = start.saturating_sub(r_off).min(rlen);
-                let e = total_end.saturating_sub(r_off).min(rlen);
-                if e > s || (start <= r_end && r_end <= total_end && rlen == 0) {
-                    let mut nr = run.clone();
-                    nr.text = run.text.chars().skip(s).take(e - s).collect();
-                    new_runs.push(nr);
-                }
-                r_off = r_end;
-            }
-            if new_runs.is_empty() {
-                new_runs.push(StoryRun::default());
-            }
-            let mut np = para.clone();
-            np.runs = new_runs;
-            out.push(np);
+            out.push(clip_paragraph(para, offset, start, total_end));
         }
         offset = p_end + usize::from(pi + 1 < content.paragraphs.len());
         if offset >= total_end {
@@ -1227,6 +1264,110 @@ pub fn slice_story_content(
         }
     }
     out
+}
+
+fn clip_paragraph(
+    para: &StoryParagraph,
+    offset: usize,
+    start: usize,
+    end: usize,
+) -> StoryParagraph {
+    let mut clipped = para.clone();
+    let mut run_start = offset;
+    clipped.runs.retain_mut(|run| {
+        let length = run.text.chars().count();
+        let first = start.saturating_sub(run_start).min(length);
+        let last = end.saturating_sub(run_start).min(length);
+        run_start += length;
+        if last > first {
+            if first != 0 || last != length {
+                run.text = run.text.chars().skip(first).take(last - first).collect();
+            }
+            true
+        } else {
+            length == 0 && (start..=end).contains(&run_start)
+        }
+    });
+    if clipped.runs.is_empty() {
+        clipped.runs.push(StoryRun::default());
+    }
+    clipped
+}
+
+/// Character offsets for repeated composition and slicing of the same story.
+pub struct StoryParagraphIndex<'a> {
+    paragraphs: &'a [StoryParagraph],
+    ranges: Vec<(usize, usize)>,
+    length: usize,
+}
+
+impl<'a> StoryParagraphIndex<'a> {
+    pub fn new(content: &'a StoryContent) -> Self {
+        let mut length = 0;
+        let ranges = content
+            .paragraphs
+            .iter()
+            .map(|paragraph| {
+                let start = length;
+                let count: usize = paragraph
+                    .runs
+                    .iter()
+                    .map(|run| run.text.chars().count())
+                    .sum();
+                length += count + 1;
+                (start, start + count)
+            })
+            .collect();
+        Self {
+            paragraphs: &content.paragraphs,
+            ranges,
+            length: length.saturating_sub(1),
+        }
+    }
+
+    fn paragraph_range(&self, start: usize, end: usize) -> std::ops::Range<usize> {
+        let first = self.ranges.partition_point(|&(_, finish)| finish < start);
+        let stop = self.ranges.partition_point(|&(begin, _)| begin < end);
+        first.min(stop)..stop
+    }
+
+    pub fn slice(&self, start: usize, end: usize) -> Vec<StoryParagraph> {
+        self.paragraph_range(start, end)
+            .map(|index| clip_paragraph(&self.paragraphs[index], self.ranges[index].0, start, end))
+            .collect()
+    }
+
+    fn compose_from(
+        &self,
+        start: usize,
+        end: usize,
+        frame: &TextElement,
+        env: &ComposeEnv<'_>,
+    ) -> StoryCompositionResult {
+        let range = self.paragraph_range(start, end);
+        let first = range.start;
+        let mut rest = &self.paragraphs[range];
+        let mut clipped_first = None;
+        if let Some(paragraph) = rest.first() {
+            let (begin, _) = self.ranges[first];
+            if begin < start {
+                clipped_first = Some(clip_paragraph(paragraph, begin, start, end));
+                rest = &rest[1..];
+            }
+        }
+        layout_paragraph_source(
+            ParagraphSource {
+                first: clipped_first.as_ref(),
+                rest,
+            },
+            frame,
+            env.styles,
+            env.characters,
+            env.fonts,
+            0.0,
+            env.options,
+        )
+    }
 }
 
 /// Adds paginated, editable manuscript frames to an empty publication.
@@ -1246,7 +1387,8 @@ pub fn paginate_manuscript(
     let box_w = state.settings.width_mm - margins.inside_mm - margins.outside_mm;
     let box_h = state.settings.height_mm - margins.top_mm - margins.bottom_mm;
     // Paginate paragraphs into sequential facing-page spreads using the exact story composer.
-    let story_len = story_text(content).chars().count();
+    let indexed = StoryParagraphIndex::new(content);
+    let story_len = indexed.length;
     let mut offset = 0usize;
     let mut page_num = 1u32;
     let char_styles = state.character_styles.as_deref().unwrap_or(&[]);
@@ -1281,17 +1423,17 @@ pub fn paginate_manuscript(
             padding_mm: 0.0,
             ..Default::default()
         };
-        let remaining_paras = slice_story_content(content, offset, Some(story_len));
-        let opts = StoryLayoutOptions::default();
-        let comp = layout_story_paragraphs(
-            &remaining_paras,
-            &frame,
-            &state.paragraph_styles,
-            char_styles,
+        let opts = StoryLayoutOptions {
+            position_text: false,
+            ..StoryLayoutOptions::default()
+        };
+        let env = ComposeEnv {
+            styles: &state.paragraph_styles,
+            characters: char_styles,
             fonts,
-            0.0,
-            &opts,
-        );
+            options: &opts,
+        };
+        let comp = indexed.compose_from(offset, story_len, &frame, &env);
         let step = comp.consumed;
         if comp.overset && step == 0 {
             return Err(format!(
@@ -1303,7 +1445,7 @@ pub fn paginate_manuscript(
         } else {
             story_len
         };
-        let slice_paras = slice_story_content(content, offset, Some(next_offset));
+        let slice_paras = indexed.slice(offset, next_offset);
         let slice = StoryContent {
             version: content.version,
             paragraphs: slice_paras,
@@ -1361,22 +1503,28 @@ pub struct FrameStoryLayout {
 }
 
 pub fn reflow_story_frames(
-    thread: &[TextElement],
+    thread: &[impl std::borrow::Borrow<TextElement>],
     content: &StoryContent,
     styles: &[ParagraphStyle],
     characters: &[CharacterStyle],
     fonts: &FontManager,
     options: &StoryLayoutOptions<'_>,
 ) -> Vec<FrameStoryLayout> {
+    let indexed = StoryParagraphIndex::new(content);
+    let env = ComposeEnv {
+        styles,
+        characters,
+        fonts,
+        options,
+    };
     let full_chars: Vec<char> = recto_core::story::story_text(content).chars().collect();
     let full_len = full_chars.len();
     let mut cursor = 0usize;
     let mut out = Vec::with_capacity(thread.len());
 
     for (idx, frame) in thread.iter().enumerate() {
-        let slice = slice_story_content(content, cursor, None);
-        let composed =
-            layout_story_paragraphs(&slice, frame, styles, characters, fonts, 0.0, options);
+        let frame = frame.borrow();
+        let composed = indexed.compose_from(cursor, usize::MAX, frame, &env);
         let end = if composed.overset {
             (cursor + composed.consumed).min(full_len)
         } else {
@@ -1880,6 +2028,52 @@ pub fn layout_content_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_story_ranges_match_existing_slices_and_composition() {
+        let mut content = recto_core::story::plain_story("Épreuve 📖\n\nРусский текст\n猫\n", None);
+        content.paragraphs[1].runs.clear();
+        let index = StoryParagraphIndex::new(&content);
+        let frame = TextElement {
+            width: 48.0,
+            height: 18.0,
+            ..Default::default()
+        };
+        let fonts = FontManager::new();
+        let options = StoryLayoutOptions::default();
+        let env = ComposeEnv {
+            styles: &[],
+            characters: &[],
+            fonts: &fonts,
+            options: &options,
+        };
+        for start in 0..=index.length {
+            for end in start..=index.length {
+                assert_eq!(
+                    index.slice(start, end),
+                    slice_story_content(&content, start, Some(end))
+                );
+            }
+            for end in [index.length, usize::MAX] {
+                let expected = layout_story_paragraphs(
+                    &slice_story_content(&content, start, Some(end)),
+                    &frame,
+                    &[],
+                    &[],
+                    &fonts,
+                    0.0,
+                    &options,
+                );
+                let actual = index.compose_from(start, end, &frame, &env);
+                assert_eq!(actual.consumed, expected.consumed);
+                assert_eq!(actual.overset, expected.overset);
+                assert_eq!(
+                    serde_json::to_value(actual.lines).unwrap(),
+                    serde_json::to_value(expected.lines).unwrap()
+                );
+            }
+        }
+    }
 
     #[test]
     fn story_tokens_preserve_unicode_whitespace_and_line_breaks() {

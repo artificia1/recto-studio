@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use flate2::read::ZlibDecoder;
-use rustybuzz::{BufferFlags, Direction, Face, UnicodeBuffer};
+use rustybuzz::{
+    BufferFlags, Direction, Face, GlyphBuffer, Language, Script, ShapePlan, UnicodeBuffer,
+};
 use serde::{Deserialize, Serialize};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::types::F2Dot14;
@@ -128,7 +130,46 @@ pub struct LoadedFont {
     pub has_cff2: bool,
     pub has_glyf: bool,
     pub is_variable: bool,
-    measured_advances: RwLock<HashMap<String, (i32, u16)>>,
+    measured_advances: RwLock<HashMap<String, i32>>,
+    shape_plans: ShapePlans,
+}
+
+type ShapeProperties = (Direction, Script, Option<Language>);
+
+#[derive(Default)]
+struct ShapePlans(RwLock<HashMap<ShapeProperties, Arc<ShapePlan>>>);
+
+impl std::fmt::Debug for ShapePlans {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("ShapePlans").finish_non_exhaustive()
+    }
+}
+
+impl ShapePlans {
+    fn shape(&self, face: &Face<'_>, mut buffer: UnicodeBuffer) -> GlyphBuffer {
+        buffer.guess_segment_properties();
+        let script = buffer.script();
+        if script == rustybuzz::script::UNKNOWN {
+            return rustybuzz::shape(face, &[], buffer);
+        }
+        let key = (buffer.direction(), script, buffer.language());
+        let cached = self.0.read().unwrap().get(&key).cloned();
+        let plan = cached.unwrap_or_else(|| {
+            let plan = Arc::new(ShapePlan::new(
+                face,
+                key.0,
+                Some(key.1),
+                key.2.as_ref(),
+                &[],
+            ));
+            let mut cache = self.0.write().unwrap();
+            if cache.len() < 32 {
+                cache.entry(key).or_insert_with(|| Arc::clone(&plan));
+            }
+            plan
+        });
+        rustybuzz::shape_with_plan(face, &plan, buffer)
+    }
 }
 
 fn read_u16_be(b: &[u8], off: usize) -> Option<u16> {
@@ -361,17 +402,12 @@ impl LoadedFont {
             has_glyf,
             is_variable,
             measured_advances: Default::default(),
+            shape_plans: ShapePlans::default(),
         })
     }
 
-    pub fn shape(&self, text: &str) -> ShapedRun {
-        let Some(mut face) = Face::from_slice(&self.sfnt_bytes, 0) else {
-            return ShapedRun {
-                glyphs: Vec::new(),
-                advance_width: 0,
-                units_per_em: self.units_per_em,
-            };
-        };
+    fn shape_buffer(&self, text: &str) -> Option<GlyphBuffer> {
+        let mut face = Face::from_slice(&self.sfnt_bytes, 0)?;
 
         if !self.variations.is_empty() {
             let vars: Vec<rustybuzz::Variation> = self
@@ -406,7 +442,17 @@ impl LoadedFont {
             buffer.set_direction(Direction::RightToLeft);
         }
 
-        let glyph_buf = rustybuzz::shape(&face, &[], buffer);
+        Some(self.shape_plans.shape(&face, buffer))
+    }
+
+    pub fn shape(&self, text: &str) -> ShapedRun {
+        let Some(glyph_buf) = self.shape_buffer(text) else {
+            return ShapedRun {
+                glyphs: Vec::new(),
+                advance_width: 0,
+                units_per_em: self.units_per_em,
+            };
+        };
         let infos = glyph_buf.glyph_infos();
         let positions = glyph_buf.glyph_positions();
 
@@ -432,14 +478,22 @@ impl LoadedFont {
     }
 
     pub fn measure_mm(&self, text: &str, font_size_pt: f64) -> f64 {
+        let measure = || {
+            self.shape_buffer(text).map_or(0, |buffer| {
+                buffer
+                    .glyph_positions()
+                    .iter()
+                    .map(|glyph| glyph.x_advance)
+                    .sum()
+            })
+        };
         // The font's design advance is independent of point size and tracking.
-        let (advance, units) = if text.len() <= 128 {
+        let advance = if text.len() <= 128 {
             let cached = self.measured_advances.read().unwrap().get(text).copied();
             if let Some(value) = cached {
                 value
             } else {
-                let shaped = self.shape(text);
-                let value = (shaped.advance_width, shaped.units_per_em);
+                let value = measure();
                 let mut cache = self.measured_advances.write().unwrap();
                 if cache.len() >= 4096 {
                     cache.clear();
@@ -448,13 +502,12 @@ impl LoadedFont {
                 value
             }
         } else {
-            let shaped = self.shape(text);
-            (shaped.advance_width, shaped.units_per_em)
+            measure()
         };
-        if units == 0 {
+        if self.units_per_em == 0 {
             return fallback_measure_mm(text, font_size_pt);
         }
-        (f64::from(advance) / f64::from(units)) * font_size_pt * PT_TO_MM
+        (f64::from(advance) / f64::from(self.units_per_em)) * font_size_pt * PT_TO_MM
     }
 
     pub fn glyph_svg_path(&self, glyph_id: u16, size_px: Option<f32>) -> Option<String> {
@@ -658,6 +711,14 @@ fn cached_system_fonts() -> &'static Vec<(String, Arc<LoadedFont>)> {
 }
 
 impl FontManager {
+    /// Captures the currently registered faces for a background document operation.
+    pub fn snapshot(&self) -> Self {
+        Self {
+            fonts: RwLock::new(self.fonts.read().unwrap().clone()),
+            generation: RwLock::new(self.generation()),
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -812,6 +873,59 @@ impl FontManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reused_shape_plans_preserve_glyphs_and_measurements() {
+        let bytes = include_bytes!("../../recto-export/tests/fixtures/fonts/OpenSans-Regular.ttf");
+        let font =
+            LoadedFont::from_bytes("Open Sans".into(), bytes.to_vec(), HashMap::new()).unwrap();
+        let face = Face::from_slice(bytes, 0).unwrap();
+        for _ in 0..2 {
+            for (text, rtl) in [
+                ("office AV", false),
+                ("Русский", false),
+                ("سلام", true),
+                ("123", false),
+            ] {
+                let mut input = UnicodeBuffer::new();
+                input.set_flags(BufferFlags::BEGINNING_OF_TEXT | BufferFlags::END_OF_TEXT);
+                input.push_str(text);
+                if rtl {
+                    input.set_direction(Direction::RightToLeft);
+                }
+                let expected = rustybuzz::shape(&face, &[], input);
+                let actual = font.shape(text);
+                assert_eq!(actual.glyphs.len(), expected.len());
+                for ((glyph, info), position) in actual
+                    .glyphs
+                    .iter()
+                    .zip(expected.glyph_infos())
+                    .zip(expected.glyph_positions())
+                {
+                    assert_eq!(u32::from(glyph.glyph_id), info.glyph_id);
+                    assert_eq!(glyph.cluster, info.cluster);
+                    assert_eq!(
+                        (
+                            glyph.x_advance,
+                            glyph.y_advance,
+                            glyph.x_offset,
+                            glyph.y_offset
+                        ),
+                        (
+                            position.x_advance,
+                            position.y_advance,
+                            position.x_offset,
+                            position.y_offset
+                        )
+                    );
+                }
+                let expected_mm = f64::from(actual.advance_width) / f64::from(font.units_per_em)
+                    * 12.0
+                    * PT_TO_MM;
+                assert_eq!(font.measure_mm(text, 12.0), expected_mm);
+            }
+        }
+    }
 
     #[test]
     fn fallback_metrics_scale_linearly_with_point_size() {

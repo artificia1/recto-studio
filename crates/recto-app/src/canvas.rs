@@ -5,8 +5,8 @@ use recto_core::model::types::{
     CanvasElement, ImageElement, ProjectState, ShapeElement, Spread, TableElement, TextElement,
     VectorPathElement,
 };
-use recto_export::pdf_export::{export_document_to_pdf_bytes, PdfExportOptions};
-use recto_export::pdf_flatten::render_pdf_page_rgba;
+use recto_export::pdf_export::{export_document_to_pdf_from_spreads, PdfExportOptions};
+use recto_export::pdf_flatten::visit_pdf_page_previews_at_scale;
 use recto_layout::color::{encode_rgba_png, render_svg_to_rgba};
 use recto_layout::fonts::{decode_base64, FontManager};
 use recto_layout::story_layout::{layout_story_paragraphs, StoryLayoutOptions};
@@ -850,8 +850,19 @@ pub fn render_spread_pdf_proof_rgba(
     fonts: &FontManager,
     scale: f32,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let pdf = export_document_to_pdf_bytes(
+    render_spread_pdf_proof_from_spreads(state, &state.spreads, spread_idx, fonts, scale)
+}
+
+pub(crate) fn render_spread_pdf_proof_from_spreads(
+    state: &ProjectState,
+    spreads: &[impl std::borrow::Borrow<Spread>],
+    spread_idx: usize,
+    fonts: &FontManager,
+    scale: f32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let pdf = export_document_to_pdf_from_spreads(
         state,
+        spreads,
         &PdfExportOptions {
             spread_range: Some(vec![spread_idx]),
             visual_proof: true,
@@ -859,5 +870,39 @@ pub fn render_spread_pdf_proof_rgba(
         },
         fonts,
     )?;
-    render_pdf_page_rgba(pdf.bytes, 0, scale.clamp(0.5, 4.0))
+    let page_count = spreads
+        .get(spread_idx)
+        .ok_or("Missing spread")?
+        .borrow()
+        .pages
+        .len();
+    let mut pages = Vec::new();
+    let mut pixels = 0u64;
+    visit_pdf_page_previews_at_scale(pdf.bytes, page_count, scale, |_, _, width, height, rgba| {
+        pixels += u64::from(width) * u64::from(height);
+        if pixels > 16 * 1024 * 1024 {
+            return Err("The spread is too large for a PDF preview.".into());
+        }
+        pages.push((width, height, rgba.to_vec()));
+        Ok(())
+    })?;
+    if pages.len() == 1 {
+        return Ok(pages.pop().expect("one page"));
+    }
+    let width: u32 = pages.iter().map(|page| page.0).sum();
+    let height = pages.iter().map(|page| page.1).max().unwrap_or(0);
+    if u64::from(width) * u64::from(height) > 16 * 1024 * 1024 {
+        return Err("The spread is too large for a PDF preview.".into());
+    }
+    let mut spread = vec![255; width as usize * height as usize * 4];
+    let mut x = 0usize;
+    for (page_width, _, rgba) in pages {
+        let stride = page_width as usize * 4;
+        for (row, pixels) in rgba.chunks_exact(stride).enumerate() {
+            let offset = (row * width as usize + x) * 4;
+            spread[offset..offset + stride].copy_from_slice(pixels);
+        }
+        x += page_width as usize;
+    }
+    Ok((width, height, spread))
 }

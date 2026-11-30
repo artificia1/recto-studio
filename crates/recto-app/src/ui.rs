@@ -1,4 +1,4 @@
-use eframe::egui::{
+use egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
 };
@@ -12,7 +12,8 @@ use rfd::FileDialog;
 use crate::canvas::page_offset_mm;
 use crate::color_wheel::{ColorTarget, ColorWheelState};
 use crate::gpu_canvas::{
-    hit_test_resize_handle, paint_spread_gpu, spread_transform, GpuRenderCache, ResizeHandle,
+    canvas_content_rect, hit_test_resize_handle, paint_spread_gpu, spread_transform, CanvasMotion,
+    GpuRenderCache, ResizeHandle,
 };
 use crate::snap::hit_test_element;
 use crate::studio::{ModalDialog, RightTab, StudioSession, ToolMode};
@@ -42,9 +43,23 @@ struct CanvasTextEdit {
 }
 
 struct ProjectLoad {
-    path: std::path::PathBuf,
     revision: u64,
-    result: std::sync::mpsc::Receiver<Result<recto_core::model::types::ProjectState, String>>,
+    result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
+}
+
+struct LoadedProject {
+    state: recto_core::model::types::ProjectState,
+    save_path: Option<std::path::PathBuf>,
+    message: String,
+}
+
+struct ProjectSave {
+    path: std::path::PathBuf,
+    document: u64,
+    revision: u64,
+    close_after_save: bool,
+    exporting_pdf: bool,
+    result: std::sync::mpsc::Receiver<Result<u64, String>>,
 }
 
 pub struct StudioApp {
@@ -63,13 +78,19 @@ pub struct StudioApp {
     process_ink_percent: [u8; 4],
     title_edited: bool,
     project_load: Option<ProjectLoad>,
+    project_save: Option<ProjectSave>,
     thread_source: Option<String>,
 }
 
 impl StudioApp {
+    #[cfg(not(target_os = "windows"))]
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_with_context(&cc.egui_ctx)
+    }
+
+    pub fn new_with_context(ctx: &egui::Context) -> Self {
         let mut app = Self::new_headless();
-        app.gpu_cache.start_story_worker(&cc.egui_ctx);
+        app.gpu_cache.start_story_worker(ctx);
         app
     }
 
@@ -90,6 +111,7 @@ impl StudioApp {
             process_ink_percent: [0, 0, 0, 100],
             title_edited: false,
             project_load: None,
+            project_save: None,
             thread_source: None,
         }
     }
@@ -157,18 +179,13 @@ impl StudioApp {
             self.session.redo();
         }
         if save {
-            self.finish_canvas_text_edit();
-            if let Some(ref p) = self.session.current_file.clone() {
-                if let Err(e) = self.session.save_project_path(p) {
-                    self.session.status_message = e;
-                }
+            if let Some(path) = self.session.current_file.clone() {
+                self.start_project_save(ctx, path);
             } else if let Some(p) = FileDialog::new()
                 .add_filter("Recto Publication", &["recto", "rectoarchive"])
                 .save_file()
             {
-                if let Err(e) = self.session.save_project_path(&p) {
-                    self.session.status_message = e;
-                }
+                self.start_project_save(ctx, p);
             }
         }
         if find {
@@ -267,9 +284,7 @@ impl StudioApp {
                                 .add_filter("Recto Project", &["recto", "rectoarchive"])
                                 .save_file()
                             {
-                                if let Err(e) = self.session.save_project_path(&path) {
-                                    self.session.status_message = e;
-                                }
+                                self.start_project_save(ui.ctx(), path);
                             }
                             ui.close();
                         }
@@ -309,9 +324,7 @@ impl StudioApp {
                                     )
                                     .pick_file()
                                 {
-                                    if let Err(e) = self.session.import_path(&path) {
-                                        self.session.status_message = e;
-                                    }
+                                    self.import_publication_file(ui.ctx(), path);
                                 }
                                 ui.close();
                             }
@@ -371,7 +384,10 @@ impl StudioApp {
                                                 .session
                                                 .import_spread_layout_path(&path)
                                                 .map(|_| ()),
-                                            _ => self.session.import_path(&path),
+                                            _ => {
+                                                self.import_publication_file(ui.ctx(), path);
+                                                Ok(())
+                                            }
                                         };
                                         if let Err(e) = res {
                                             self.session.status_message = e;
@@ -455,9 +471,7 @@ impl StudioApp {
                                 if let Some(p) =
                                     FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
                                 {
-                                    if let Err(e) = self.session.export_pdf_path(&p, preset) {
-                                        self.session.status_message = e;
-                                    }
+                                    self.start_pdf_export(ui.ctx(), p, preset);
                                 }
                                 ui.close();
                             }
@@ -472,11 +486,7 @@ impl StudioApp {
                                     if let Some(p) =
                                         FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
                                     {
-                                        if let Err(e) =
-                                            self.session.export_booklet_pdf_path(&p, mode)
-                                        {
-                                            self.session.status_message = e;
-                                        }
+                                        self.start_booklet_export(ui.ctx(), p, mode);
                                     }
                                     ui.close();
                                 }
@@ -573,9 +583,7 @@ impl StudioApp {
                                 .add_filter("Recto Archive", &["rectoarchive"])
                                 .save_file()
                             {
-                                if let Err(e) = self.session.save_project_path(&p) {
-                                    self.session.status_message = e;
-                                }
+                                self.start_project_save(ui.ctx(), p);
                             }
                             ui.close();
                         }
@@ -1046,6 +1054,7 @@ impl StudioApp {
     }
 
     fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
+        let dock_width = (ui.available_width() * 0.38).clamp(230.0, 440.0);
         let frame = Frame::NONE
             .fill(ui.visuals().panel_fill)
             .inner_margin(Margin {
@@ -1060,8 +1069,9 @@ impl StudioApp {
             ));
         egui::Panel::right("inspector_dock")
             .frame(frame)
-            .default_size(320.0)
-            .min_size(250.0)
+            .default_size(300.0_f32.min(dock_width))
+            .min_size(230.0)
+            .max_size(dock_width)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -1098,7 +1108,7 @@ impl StudioApp {
                     self.ui_preflight_tab(ui);
                     return;
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| match self.session.right_tab {
+                egui::ScrollArea::vertical().id_salt(self.session.right_tab.label()).show(ui, |ui| match self.session.right_tab {
                     RightTab::Properties => self.ui_properties_tab(ui),
                     RightTab::Pages => self.ui_pages_tab(ui),
                     RightTab::Layers => self.ui_layers_tab(ui),
@@ -1166,9 +1176,7 @@ impl StudioApp {
                             if let Some(p) =
                                 FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
                             {
-                                if let Err(e) = self.session.export_pdf_path(&p, "pdfua1") {
-                                    self.session.status_message = e;
-                                }
+                                self.start_pdf_export(ui.ctx(), p, "pdfua1");
                             }
                         }
                     }
@@ -1254,7 +1262,14 @@ impl StudioApp {
     }
 
     fn ui_properties_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(sel_id) = self.session.first_selected_id().map(str::to_string) else {
+        let selected = self.session.first_selected_id().and_then(|id| {
+            self.session
+                .active_spread()?
+                .elements
+                .iter()
+                .find(|element| element.id() == id)
+        });
+        let Some(el) = selected else {
             let settings = &self.session.state.settings;
             ui.add_space(18.0);
             ui.vertical_centered(|ui| {
@@ -1292,15 +1307,7 @@ impl StudioApp {
             return;
         };
         let sp_idx = self.session.state.active_spread_index;
-        let Some(el) = self
-            .session
-            .state
-            .spreads
-            .get(sp_idx)
-            .and_then(|s| s.elements.iter().find(|e| e.id() == sel_id))
-        else {
-            return;
-        };
+        let sel_id = el.id().to_owned();
 
         let mut opacity = match el {
             CanvasElement::Text(frame) => frame.opacity,
@@ -1319,30 +1326,37 @@ impl StudioApp {
         };
         let is_text = matches!(el, CanvasElement::Text(_));
         let is_image = matches!(el, CanvasElement::Image(_));
+        ui.add_space(3.0);
         ui.heading(kind).on_hover_text(&sel_id);
+        ui.add_space(4.0);
         ui.separator();
-        ui.strong("Transform");
+        ui.label(egui::RichText::new("Transform · mm").strong());
         let mut geometry_changed = false;
+        let available_width = ui.available_width();
+        let fields_per_row = if available_width >= 230.0 { 2 } else { 1 };
+        let field_width =
+            ((available_width - (fields_per_row - 1) as f32 * 10.0) / fields_per_row as f32 - 42.0)
+                .clamp(42.0, 110.0);
         egui::Grid::new(("frame_geometry", &sel_id))
-            .spacing([12.0, 6.0])
-            .num_columns(4)
+            .spacing([8.0, 6.0])
+            .num_columns(fields_per_row * 2)
             .show(ui, |ui| {
-                for (label, value, dimension) in [
+                for (index, (label, value, dimension)) in [
                     ("X", &mut x, false),
                     ("Y", &mut y, false),
-                    ("W", &mut w, true),
-                    ("H", &mut h, true),
-                ] {
+                    ("Width", &mut w, true),
+                    ("Height", &mut h, true),
+                ]
+                .into_iter()
+                .enumerate()
+                {
                     ui.label(label);
-                    let mut control = egui::DragValue::new(value)
-                        .speed(0.25)
-                        .max_decimals(2)
-                        .suffix(" mm");
+                    let mut control = egui::DragValue::new(value).speed(0.25).max_decimals(2);
                     if dimension {
                         control = control.range(4.0..=1000.0);
                     }
-                    geometry_changed |= ui.add_sized([64.0, 22.0], control).changed();
-                    if label == "Y" || label == "H" {
+                    geometry_changed |= ui.add_sized([field_width, 22.0], control).changed();
+                    if (index + 1) % fields_per_row == 0 {
                         ui.end_row();
                     }
                 }
@@ -1354,7 +1368,8 @@ impl StudioApp {
         ui.separator();
         ui.strong("Appearance");
         let opacity_changed = ui
-            .horizontal(|ui| {
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = (ui.available_width() - 58.0).clamp(42.0, 170.0);
                 ui.label("Opacity");
                 ui.add(
                     egui::Slider::new(&mut opacity, 0.0..=100.0)
@@ -2168,6 +2183,14 @@ impl StudioApp {
 
     fn finish_canvas_text_edit(&mut self) {
         if let Some(edit) = self.canvas_text_edit.take() {
+            let unchanged = self.session.active_spread().is_some_and(|spread| {
+                spread.elements.iter().any(|element| {
+                    matches!(element, CanvasElement::Text(frame) if frame.id == edit.id && frame.text == edit.text)
+                })
+            });
+            if unchanged {
+                return;
+            }
             if let Err(error) = self.session.edit_element_text(&edit.id, &edit.text) {
                 self.session.status_message = error;
             }
@@ -2285,7 +2308,10 @@ impl StudioApp {
     fn record_control_edit(&mut self, ui: &egui::Ui, message: &'static str) {
         if ui.input(|input| input.pointer.primary_down()) {
             self.session.dirty = true;
-            if !matches!(message, "Updated opacity." | "Updated geometry.") {
+            if matches!(
+                message,
+                "Updated output ink settings." | "Updated document setup."
+            ) {
                 self.session.invalidate_layout();
             }
             self.pending_control_edit = Some(message);
@@ -2425,15 +2451,29 @@ impl StudioApp {
                                     page.min + Vec2::new(x as f32, el.y() as f32) * scale,
                                     Vec2::new(el.width() as f32, el.height() as f32) * scale,
                                 );
+                                let visible = bounds.intersect(page);
+                                if !visible.is_positive() {
+                                    continue;
+                                }
                                 match el {
                                     CanvasElement::Text(t) => {
+                                        if t.text.is_empty() || visible.width() < 3.0 {
+                                            continue;
+                                        }
                                         let step = ((t.font_size_pt * 0.35 * t.line_height) as f32
                                             * scale)
                                             .clamp(2.2, 5.0);
                                         let fg = parse_color32(&t.color, t.opacity)
                                             .unwrap_or(Color32::from_gray(48));
-                                        let mut ly = bounds.min.y + step * 0.6;
-                                        while ly < bounds.max.y - 1.0 {
+                                        let first = bounds.min.y + step * 0.6;
+                                        let skipped =
+                                            ((visible.min.y - first) / step).ceil().max(0.0);
+                                        let start = (first + skipped * step).max(visible.min.y);
+                                        let line_count =
+                                            ((visible.max.y - 1.0 - start) / step).ceil().max(0.0)
+                                                as usize;
+                                        for line in 0..line_count {
+                                            let ly = start + line as f32 * step;
                                             preview.line_segment(
                                                 [
                                                     Pos2::new(bounds.min.x + 1.0, ly),
@@ -2441,7 +2481,6 @@ impl StudioApp {
                                                 ],
                                                 Stroke::new((step * 0.45).max(0.8), fg),
                                             );
-                                            ly += step;
                                         }
                                     }
                                     CanvasElement::Image(_) => {
@@ -2552,11 +2591,22 @@ impl StudioApp {
                         .id_salt("canvas_controls")
                         .max_rect(bar),
                 );
-                if self.gpu_cache.preparing_text() && !self.show_spread_overview {
-                    ui.painter().text(
+                let preview_message = if self.session.pdf_proof_mode {
+                    self.gpu_cache.proof_message(&self.session)
+                } else {
+                    self.gpu_cache
+                        .preparing_text()
+                        .then_some("Preparing page text…")
+                };
+                if let Some(message) = preview_message.filter(|_| !self.show_spread_overview) {
+                    let status = Rect::from_min_max(
+                        bar.min + Vec2::new(10.0, 0.0),
+                        Pos2::new(button.left() - 6.0, bar.bottom()),
+                    );
+                    ui.painter().with_clip_rect(status).text(
                         Pos2::new(bar.left() + 10.0, bar.center().y),
                         Align2::LEFT_CENTER,
-                        "Preparing page text…",
+                        message,
                         FontId::proportional(11.0),
                         ui.visuals().weak_text_color(),
                     );
@@ -2575,7 +2625,13 @@ impl StudioApp {
                     return;
                 }
                 let rect = ui.available_rect_before_wrap();
-                let resp = ui.allocate_rect(rect, Sense::click_and_drag());
+                let content_rect = canvas_content_rect(rect);
+                ui.allocate_rect(rect, Sense::hover());
+                let resp = ui.interact(
+                    content_rect,
+                    ui.scope_id().with("spread_content"),
+                    Sense::click_and_drag(),
+                );
 
                 if self.session.active_spread().is_none() {
                     ui.centered_and_justified(|ui| ui.label("No active spread"));
@@ -2630,7 +2686,7 @@ impl StudioApp {
 
                 // Hover cursor feedback over 8 resize handles
                 if let Some(mp) = mouse_pos {
-                    if rect.contains(mp) && matches!(self.session.tool, ToolMode::Select) {
+                    if content_rect.contains(mp) && matches!(self.session.tool, ToolMode::Select) {
                         if let Some((_, handle)) = hit_test_resize_handle(
                             spread,
                             &self.session.selected_ids,
@@ -2845,7 +2901,8 @@ impl StudioApp {
                     } else if let Some(dm) = self.drag_move.take() {
                         self.session.active_guides.clear();
                         if dm.moved {
-                            self.session.commit_frame_geometry("Moved selected frame.");
+                            self.session.commit_frame_move("Moved selected frame.");
+                            self.gpu_cache.finish_frame_move(&self.session);
                         }
                     } else if let (Some((sx, sy)), Some(pos)) =
                         (self.draw_start_mm.take(), resp.interact_pointer_pos())
@@ -2893,9 +2950,13 @@ impl StudioApp {
                     &mut self.gpu_cache,
                     spread,
                     mouse_pos,
-                    self.drag_move.is_some()
-                        || self.drag_resize.is_some()
-                        || self.pending_control_edit.is_some(),
+                    if self.drag_move.as_ref().is_some_and(|drag| drag.moved) {
+                        CanvasMotion::Move
+                    } else if self.drag_resize.is_some() || self.pending_control_edit.is_some() {
+                        CanvasMotion::Edit
+                    } else {
+                        CanvasMotion::Idle
+                    },
                 );
 
                 self.render_canvas_text_edit(ui, &mm_to_pos, px_per_mm);
@@ -3166,9 +3227,7 @@ impl StudioApp {
                             if let Some(p) =
                                 FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
                             {
-                                if let Err(e) = self.session.export_booklet_pdf_path(&p, mode) {
-                                    self.session.status_message = e;
-                                }
+                                self.start_booklet_export(ui.ctx(), p, mode);
                             }
                         }
                     });
@@ -3337,27 +3396,199 @@ impl StudioApp {
     }
 
     fn start_project_load(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let message = format!(
+            "Opening {}…",
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+        self.start_publication_load(ctx, message, move || {
+            let state = StudioSession::read_project_path(&path)?;
+            let message = format!("Opened {}.", path.display());
+            Ok(LoadedProject {
+                state,
+                save_path: Some(path),
+                message,
+            })
+        });
+    }
+
+    fn start_project_save(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        self.start_document_write(ctx, path, None);
+    }
+
+    fn start_pdf_export(&mut self, ctx: &egui::Context, path: std::path::PathBuf, preset: &str) {
+        self.start_document_write(ctx, path, Some(StudioSession::pdf_preset(preset)));
+    }
+
+    fn start_booklet_export(&mut self, ctx: &egui::Context, path: std::path::PathBuf, mode: &str) {
+        self.start_document_write(ctx, path, Some(StudioSession::booklet_pdf_options(mode)));
+    }
+
+    fn start_document_write(
+        &mut self,
+        ctx: &egui::Context,
+        path: std::path::PathBuf,
+        pdf: Option<recto_export::PdfExportOptions>,
+    ) {
+        if self.project_save.is_some() {
+            self.session.status_message = "A save or PDF export is already in progress.".into();
+            return;
+        }
+        self.finish_canvas_text_edit();
+        if let Some(message) = self.pending_control_edit.take() {
+            self.commit_control_edit(message);
+        }
+        let snapshot = self.session.snapshot_for_editor_save();
+        let (send, result) = std::sync::mpsc::sync_channel(1);
+        let destination = path.clone();
+        let redraw = ctx.clone();
+        let pdf = pdf.map(|options| (options, self.session.fonts.snapshot()));
+        let exporting_pdf = pdf.is_some();
+        match std::thread::Builder::new()
+            .name("recto-document-writer".into())
+            .spawn(move || {
+                let outcome = if let Some((options, fonts)) = pdf {
+                    snapshot.write_pdf(&destination, &options, &fonts)
+                } else {
+                    snapshot.write_to(&destination)
+                };
+                let _ = send.send(outcome);
+                redraw.request_repaint();
+            }) {
+            Ok(_) => {
+                self.session.status_message = format!(
+                    "{} {}…",
+                    if exporting_pdf { "Exporting" } else { "Saving" },
+                    path.file_name().unwrap_or_default().to_string_lossy()
+                );
+                self.project_save = Some(ProjectSave {
+                    path,
+                    document: self.session.document_generation,
+                    revision: self.session.canvas_revision,
+                    close_after_save: false,
+                    exporting_pdf,
+                    result,
+                });
+            }
+            Err(error) => {
+                self.session.status_message = format!("Unable to start document writer: {error}")
+            }
+        }
+    }
+
+    pub(crate) fn defer_close_for_save(&mut self) -> bool {
+        if let Some(save) = &mut self.project_save {
+            save.close_after_save = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_project_save(&mut self, ctx: &egui::Context) {
+        let Some(save) = self.project_save.as_ref() else {
+            return;
+        };
+        let result = match save.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("The document writer stopped.".into())
+            }
+        };
+        let save = self.project_save.take().expect("checked pending save");
+        match result {
+            Ok(pages) if save.exporting_pdf => {
+                self.session.status_message =
+                    format!("Exported PDF ({pages} pages) to {}.", save.path.display());
+                if save.close_after_save
+                    && self.session.document_generation == save.document
+                    && self.session.canvas_revision == save.revision
+                    && !self.session.dirty
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Ok(length) if self.session.document_generation == save.document => {
+                let up_to_date = self.session.canvas_revision == save.revision
+                    && self.drag_move.as_ref().is_none_or(|drag| !drag.moved)
+                    && self.drag_resize.as_ref().is_none_or(|drag| !drag.resized)
+                    && self.pending_control_edit.is_none()
+                    && self.canvas_text_edit.is_none();
+                self.session.dirty = !up_to_date;
+                self.session.status_message = if up_to_date {
+                    format!("Saved {} ({length} bytes).", save.path.display())
+                } else {
+                    format!("Saved {}. Newer edits are unsaved.", save.path.display())
+                };
+                self.session.current_file = Some(save.path);
+                if save.close_after_save && up_to_date {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let action = if save.exporting_pdf {
+                    "PDF export"
+                } else {
+                    "Save"
+                };
+                self.session.status_message =
+                    format!("{action} failed for {}: {error}", save.path.display())
+            }
+        }
+    }
+
+    fn import_publication_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        if StudioSession::is_manuscript_path(&path) {
+            let message = format!(
+                "Paginating {}…",
+                path.file_name().unwrap_or_default().to_string_lossy()
+            );
+            let settings = self.session.state.settings.clone();
+            let embedded_fonts = self.session.state.embedded_fonts.clone();
+            let fonts = std::sync::Arc::clone(&self.session.fonts);
+            self.start_publication_load(ctx, message, move || {
+                let (state, message) =
+                    StudioSession::read_manuscript_path(&path, settings, embedded_fonts, &fonts)?;
+                Ok(LoadedProject {
+                    state,
+                    save_path: None,
+                    message,
+                })
+            });
+        } else {
+            match self.session.import_path(&path) {
+                Ok(()) => {
+                    self.show_spread_overview = false;
+                    self.session.pan_px = [0.0; 2];
+                }
+                Err(error) => self.session.status_message = error,
+            }
+        }
+    }
+
+    fn start_publication_load(
+        &mut self,
+        ctx: &egui::Context,
+        message: String,
+        load: impl FnOnce() -> Result<LoadedProject, String> + Send + 'static,
+    ) {
         if self.project_load.is_some() {
             self.session.status_message = "A publication is already opening.".into();
             return;
         }
         self.finish_canvas_text_edit();
         let (send, result) = std::sync::mpsc::sync_channel(1);
-        let input = path.clone();
         let ctx = ctx.clone();
         match std::thread::Builder::new()
             .name("recto-open-project".into())
             .spawn(move || {
-                let _ = send.send(StudioSession::read_project_path(&input));
+                let _ = send.send(load());
                 ctx.request_repaint();
             }) {
             Ok(_) => {
-                self.session.status_message = format!(
-                    "Opening {}…",
-                    path.file_name().unwrap_or_default().to_string_lossy()
-                );
+                self.session.status_message = message;
                 self.project_load = Some(ProjectLoad {
-                    path,
                     revision: self.session.canvas_revision,
                     result,
                 });
@@ -3388,15 +3619,14 @@ impl StudioApp {
                     && self.drag_resize.is_none()
                     && self.canvas_text_edit.is_none() =>
             {
-                let message = format!("Opened {}.", pending.path.display());
                 self.session
-                    .replace_state(project, Some(pending.path), message);
+                    .replace_state(project.state, project.save_path, project.message);
                 self.show_spread_overview = false;
                 self.session.pan_px = [0.0; 2];
             }
             Ok(_) => {
                 self.session.status_message =
-                    "Open canceled because the current document was edited.".into()
+                    "Load canceled because the current document was edited.".into()
             }
             Err(error) => self.session.status_message = error,
         }
@@ -3404,6 +3634,10 @@ impl StudioApp {
 
     pub fn render_ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_save() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        }
+        self.finish_project_save(&ctx);
         self.finish_project_load();
         self.sync_theme_and_fonts(&ctx);
         if !ctx.input(|input| input.pointer.primary_down()) {
@@ -3428,13 +3662,7 @@ impl StudioApp {
             if matches!(extension.as_str(), "recto" | "rectoarchive" | "json") {
                 self.start_project_load(&ctx, path);
             } else {
-                match self.session.import_path(&path) {
-                    Ok(()) => {
-                        self.show_spread_overview = false;
-                        self.session.pan_px = [0.0; 2];
-                    }
-                    Err(error) => self.session.status_message = error,
-                }
+                self.import_publication_file(&ctx, path);
             }
         }
 
@@ -3521,6 +3749,7 @@ impl StudioApp {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 impl eframe::App for StudioApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.render_ui_frame(ui);
@@ -3541,6 +3770,163 @@ mod tests {
         let mut output = ctx.run_ui(desktop_input(), |ui| app.render_ui_frame(ui));
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn pdf_proof_renders_in_background_and_discards_the_previous_spread() {
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        app.session.pdf_proof_mode = true;
+        let start = std::time::Instant::now();
+        let _ = render_test_frame(&ctx, &mut app);
+        assert_eq!(
+            app.gpu_cache.proof_message(&app.session),
+            Some("Rendering PDF proof…")
+        );
+        app.open_spread(0);
+        while app.gpu_cache.proof_message(&app.session).is_some() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(15),
+                "{:?}",
+                app.gpu_cache.proof_message(&app.session)
+            );
+            let _ = render_test_frame(&ctx, &mut app);
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        app.open_spread(1);
+        assert_eq!(
+            app.gpu_cache.proof_message(&app.session),
+            Some("Rendering PDF proof…")
+        );
+    }
+
+    #[test]
+    fn desktop_pdf_export_keeps_the_project_path_and_newer_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("source.recto");
+        let destination = directory.path().join("proof.pdf");
+        let mut app = StudioApp::new_headless();
+        app.session.current_file = Some(project.clone());
+        let expected_pages: usize = app
+            .session
+            .state
+            .spreads
+            .iter()
+            .map(|spread| spread.pages.len())
+            .sum();
+        let ctx = egui::Context::default();
+        app.start_pdf_export(&ctx, destination.clone(), "screen");
+        assert!(app
+            .project_save
+            .as_ref()
+            .is_some_and(|write| write.exporting_pdf));
+        app.session.state.settings.title = "Later edit".into();
+        app.session.commit_mutation("Edited title.");
+        let start = std::time::Instant::now();
+        while app.project_save.is_some() {
+            app.finish_project_save(&ctx);
+            assert!(start.elapsed() < std::time::Duration::from_secs(15));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            recto_export::count_pdf_pages(std::fs::read(destination).unwrap()).unwrap(),
+            expected_pages
+        );
+        assert_eq!(app.session.current_file.as_ref(), Some(&project));
+        assert_eq!(app.session.state.settings.title, "Later edit");
+        assert!(app.session.dirty);
+    }
+
+    #[test]
+    fn desktop_booklet_export_matches_the_existing_preset() {
+        let directory = tempfile::tempdir().unwrap();
+        let destination = directory.path().join("booklet.pdf");
+        let reference = directory.path().join("reference.pdf");
+        let mut app = StudioApp::new_headless();
+        let expected = app
+            .session
+            .export_booklet_pdf_path(&reference, "2up")
+            .unwrap();
+        let ctx = egui::Context::default();
+        app.start_booklet_export(&ctx, destination.clone(), "2up");
+        assert!(app
+            .project_save
+            .as_ref()
+            .is_some_and(|write| write.exporting_pdf));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while app.project_save.is_some() {
+            app.finish_project_save(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let actual = std::fs::read(destination).unwrap();
+        assert_eq!(actual, std::fs::read(reference).unwrap());
+        assert_eq!(recto_export::count_pdf_pages(actual).unwrap(), expected);
+    }
+
+    #[test]
+    fn project_save_finishes_without_clearing_newer_edits() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publication.recto");
+        let mut app = StudioApp::new_headless();
+        let original = app.session.state.settings.title.clone();
+        let frame = app
+            .session
+            .add_text_frame(23.0, 42.0, 70.0, 40.0, "Saving a move")
+            .unwrap();
+        assert!(app.session.move_selected_live_mm(41.0, 42.0, false));
+        let ctx = egui::Context::default();
+        app.start_project_save(&ctx, path.clone());
+        assert!(app.defer_close_for_save());
+        app.session.state.settings.title = "Newer title".into();
+        app.session.commit_mutation("Edited title.");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.project_save.is_some() {
+            app.finish_project_save(&ctx);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "save worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        let saved = StudioSession::read_project_path(&path).unwrap();
+        assert_eq!(saved.settings.title, original);
+        assert_eq!(
+            saved.spreads[saved.active_spread_index]
+                .elements
+                .iter()
+                .find(|element| element.id() == frame)
+                .unwrap()
+                .x(),
+            41.0
+        );
+        assert_eq!(app.session.state.settings.title, "Newer title");
+        assert_eq!(app.session.current_file.as_ref(), Some(&path));
+        assert!(app.session.dirty);
+    }
+
+    #[test]
+    fn manuscript_worker_keeps_the_current_spread_until_import_finishes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.md");
+        std::fs::write(&path, "# New publication\n\nText to lay out.").unwrap();
+        let mut app = StudioApp::new_headless();
+        let initial_title = app.session.state.settings.title.clone();
+        let ctx = egui::Context::default();
+        app.import_publication_file(&ctx, path);
+        assert!(app.project_load.is_some());
+        assert_eq!(app.session.state.settings.title, initial_title);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.project_load.is_some() {
+            let _ = render_test_frame(&ctx, &mut app);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "manuscript worker did not finish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert_eq!(app.session.state.settings.title, "New publication");
+        assert!(app.session.current_file.is_none());
     }
 
     #[test]
@@ -3608,6 +3994,42 @@ mod tests {
         assert!(text.contains(&"Place or relink image…"), "{text:?}");
         assert!(text.contains(&"Alternative text"));
         assert!(!text.contains(&"Live Color Wheel"));
+    }
+
+    #[test]
+    fn compact_inspector_keeps_transform_labels_inside_the_dock() {
+        let mut app = StudioApp::new_headless();
+        app.session.select_single(Some("elem-headline-right"));
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 600.0));
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.render_ui_frame(ui),
+            );
+            output.textures_delta.clear();
+            for label in ["Transform · mm", "Width", "Height", "Opacity"] {
+                let (text, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text, shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .expect(label);
+                assert!(
+                    clip.intersect(screen)
+                        .expand(1.0)
+                        .contains_rect(Rect::from_min_size(text.pos, text.galley.size())),
+                    "{label} is clipped"
+                );
+            }
+        }
     }
 
     #[test]
@@ -3692,8 +4114,44 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reports drag and release timing for a simulated 256-spread publication"]
+    #[ignore = "reports drag and release timing for a large publication"]
     fn report_large_spread_drag_times() {
+        if let Some(path) = std::env::var_os("RECTO_BENCHMARK_PUBLICATION") {
+            let path = std::path::PathBuf::from(path);
+            let mut app = StudioApp::new_headless();
+            let start = std::time::Instant::now();
+            if path.extension().is_some_and(|ext| ext == "recto") {
+                app.session.open_project_path(&path).unwrap();
+            } else {
+                app.session.import_path(&path).unwrap();
+            }
+            let (index, id) = app
+                .session
+                .state
+                .spreads
+                .iter()
+                .enumerate()
+                .flat_map(|(index, spread)| {
+                    spread.elements.iter().map(move |element| (index, element))
+                })
+                .filter_map(|(index, element)| match element {
+                    CanvasElement::Text(frame) if !frame.locked && !frame.text.is_empty() => {
+                        Some((index, frame))
+                    }
+                    _ => None,
+                })
+                .max_by_key(|(_, frame)| frame.text.len())
+                .map(|(index, frame)| (index, frame.id.clone()))
+                .expect("benchmark publication needs an editable text frame");
+            app.open_spread(index);
+            println!(
+                "Prepared {} spreads in {:.2} ms",
+                app.session.state.spreads.len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            measure_spread_drag(app, &id, true, true);
+            return;
+        }
         report_spread_drag(false);
         report_spread_drag(true);
     }
@@ -3728,10 +4186,23 @@ mod tests {
         document.spreads[0] = spread;
         document.active_spread_index = 0;
         app.session.replace_state(document, None, "Benchmark");
-        app.session.select_single(Some(&id));
+        measure_spread_drag(app, &id, background, false);
+    }
+
+    fn measure_spread_drag(mut app: StudioApp, id: &str, background: bool, export_pdf: bool) {
+        let item = app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|item| item.id() == id)
+            .unwrap();
+        let (x, y) = (item.x(), item.y());
+        app.session.select_single(Some(id));
         app.drag_move = Some(DragMoveOrigin {
-            start_pointer_mm: (18.0, 35.0),
-            start_elem_mm: (18.0, 35.0),
+            start_pointer_mm: (x, y),
+            start_elem_mm: (x, y),
             moved: true,
         });
         let ctx = egui::Context::default();
@@ -3753,24 +4224,36 @@ mod tests {
         for step in 0..84 {
             let start = std::time::Instant::now();
             app.session
-                .move_selected_live_mm(18.0 + f64::from(step) * 0.35, 35.0, true);
+                .move_selected_live_mm(x + f64::from(step) * 0.35, y, true);
+            let after_move = start.elapsed();
             let output = render_test_frame(&ctx, &mut app);
+            let after_ui = start.elapsed();
             let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let duration = start.elapsed();
+            if duration.as_millis() >= 100 {
+                println!(
+                    "Slow frame {step}: move {:.1} ms, UI {:.1} ms, tessellation {:.1} ms",
+                    after_move.as_secs_f64() * 1000.0,
+                    (after_ui - after_move).as_secs_f64() * 1000.0,
+                    (duration - after_ui).as_secs_f64() * 1000.0,
+                );
+            }
             if settled.is_none() && !app.gpu_cache.preparing_text() {
                 settled = Some(began.elapsed().as_secs_f64() * 1000.0);
             }
             if step == 0 {
-                first_frame = start.elapsed().as_secs_f64() * 1000.0;
+                first_frame = duration.as_secs_f64() * 1000.0;
             }
             if step >= 12 {
-                durations.push(start.elapsed().as_secs_f64() * 1000.0);
+                durations.push(duration.as_secs_f64() * 1000.0);
             }
         }
         println!("Background composition {background}: first spread frame {first_frame:.2} ms, settled by {settled:?} ms");
         durations.sort_by(f64::total_cmp);
         let start = std::time::Instant::now();
         app.drag_move = None;
-        app.session.commit_frame_geometry("Moved selected frame.");
+        app.session.commit_frame_move("Moved selected frame.");
+        app.gpu_cache.finish_frame_move(&app.session);
         let output = render_test_frame(&ctx, &mut app);
         let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
         println!(
@@ -3780,6 +4263,115 @@ mod tests {
             durations[durations.len() - 1],
             start.elapsed().as_secs_f64() * 1000.0
         );
+        for (action, restore) in [
+            (
+                "undo",
+                StudioSession::undo as fn(&mut StudioSession) -> bool,
+            ),
+            ("redo", StudioSession::redo),
+        ] {
+            let start = std::time::Instant::now();
+            assert!(restore(&mut app.session));
+            let restored = start.elapsed();
+            let output = render_test_frame(&ctx, &mut app);
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            println!(
+                "{action}: state {:.2} ms, first frame {:.2} ms total",
+                restored.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        if background {
+            let directory = tempfile::tempdir().unwrap();
+            let target = directory.path().join("benchmark.recto");
+            let start = std::time::Instant::now();
+            app.start_project_save(&ctx, target.clone());
+            let scheduled = start.elapsed();
+            assert!(app.project_save.is_some());
+            let output = render_test_frame(&ctx, &mut app);
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let painted = start.elapsed();
+            while app.project_save.is_some() {
+                app.finish_project_save(&ctx);
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(30),
+                    "benchmark save timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+            assert_eq!(app.session.current_file.as_ref(), Some(&target));
+            println!(
+                "save: queued in {:.2} ms, first frame {:.2} ms, wrote {} bytes in {:.2} ms",
+                scheduled.as_secs_f64() * 1000.0,
+                painted.as_secs_f64() * 1000.0,
+                std::fs::metadata(&target).unwrap().len(),
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            app.session.pdf_proof_mode = true;
+            let start = std::time::Instant::now();
+            let output = render_test_frame(&ctx, &mut app);
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            let first_frame = start.elapsed();
+            while let Some(message) = app.gpu_cache.proof_message(&app.session) {
+                assert_eq!(message, "Rendering PDF proof…");
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(30),
+                    "benchmark proof timed out"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                let _ = render_test_frame(&ctx, &mut app);
+            }
+            println!(
+                "PDF proof: first frame {:.2} ms, preview ready in {:.2} ms",
+                first_frame.as_secs_f64() * 1000.0,
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+            if export_pdf {
+                app.session.pdf_proof_mode = false;
+                let _ = render_test_frame(&ctx, &mut app);
+                let pdf_path = directory.path().join("benchmark.pdf");
+                let start = std::time::Instant::now();
+                app.start_pdf_export(&ctx, pdf_path.clone(), "screen");
+                let queued = start.elapsed();
+                assert!(app.project_save.is_some());
+                let output = render_test_frame(&ctx, &mut app);
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                let first_frame = start.elapsed();
+                let mut slowest_frame = first_frame.saturating_sub(queued);
+                while app.project_save.is_some() {
+                    app.finish_project_save(&ctx);
+                    assert!(
+                        start.elapsed().as_secs() < 120,
+                        "benchmark PDF export timed out"
+                    );
+                    let frame_start = std::time::Instant::now();
+                    let output = render_test_frame(&ctx, &mut app);
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    slowest_frame = slowest_frame.max(frame_start.elapsed());
+                    std::thread::sleep(std::time::Duration::from_millis(16));
+                }
+                let finished = start.elapsed();
+                assert_eq!(app.session.current_file.as_ref(), Some(&target));
+                let pages =
+                    recto_export::count_pdf_pages(std::fs::read(&pdf_path).unwrap()).unwrap();
+                assert_eq!(
+                    pages,
+                    app.session
+                        .state
+                        .spreads
+                        .iter()
+                        .map(|spread| spread.pages.len())
+                        .sum::<usize>()
+                );
+                println!(
+                    "PDF export: queued in {:.2} ms, first frame {:.2} ms, slowest CPU frame {:.2} ms, wrote {pages} pages in {:.2} ms",
+                    queued.as_secs_f64() * 1000.0,
+                    first_frame.as_secs_f64() * 1000.0,
+                    slowest_frame.as_secs_f64() * 1000.0,
+                    finished.as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 
     #[test]
