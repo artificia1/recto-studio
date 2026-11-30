@@ -299,8 +299,8 @@ pub fn substitute_element_tokens(
         }
         CanvasElement::Image(img) => {
             let next_src = substitute_tokens(&img.src, record);
-            if next_src != img.src {
-                img.src = next_src;
+            if next_src != img.src.as_ref() {
+                img.src = next_src.into();
                 img.asset_id = None;
                 img.proxy_src = None;
                 img.original_width = None;
@@ -362,7 +362,7 @@ pub fn generate_merged_spreads(
             .map(|p| p.id.as_str())
             .unwrap_or_default()
             .to_string();
-        let new_elements = template_spread
+        let new_elements: Vec<_> = template_spread
             .elements
             .iter()
             .map(|el| {
@@ -381,7 +381,7 @@ pub fn generate_merged_spreads(
             id: spread_id,
             spread_index: spread_index as i32,
             pages: new_pages,
-            elements: new_elements,
+            elements: new_elements.into(),
             master_spread_id: template_spread.master_spread_id.clone(),
             detached_master_element_ids: None,
         });
@@ -408,7 +408,7 @@ pub fn generate_repeater_spreads(
             for el in &template_spread.elements {
                 let text = match el {
                     CanvasElement::Text(t) => t.text.as_str(),
-                    CanvasElement::Image(i) => i.src.as_str(),
+                    CanvasElement::Image(i) => i.src.as_ref(),
                     _ => "",
                 };
                 for caps in re.captures_iter(text) {
@@ -472,7 +472,7 @@ pub fn generate_repeater_spreads(
             .map(|p| p.id.as_str())
             .unwrap_or_default()
             .to_string();
-        let new_elements = template_spread
+        let new_elements: Vec<_> = template_spread
             .elements
             .iter()
             .enumerate()
@@ -492,7 +492,7 @@ pub fn generate_repeater_spreads(
             id: spread_id,
             spread_index: spread_index as i32,
             pages: new_pages,
-            elements: new_elements,
+            elements: new_elements.into(),
             master_spread_id: template_spread.master_spread_id.clone(),
             detached_master_element_ids: None,
         });

@@ -389,7 +389,7 @@ pub fn prepare_manuscript_layout(
                 side: if n % 2 == 1 { "right" } else { "left" }.into(),
                 section: None,
             }],
-            elements: Vec::new(),
+            elements: Default::default(),
         });
     }
 

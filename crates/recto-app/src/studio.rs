@@ -6,14 +6,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arboard::Clipboard;
 use recto_core::appearance::{Appearance, PasteboardTone, Theme};
 use recto_core::book::{
-    assemble_book, calculate_cover_spine_metrics, read_book_archive, BindingType, CoverSpineConfig,
-    PaperStockPreset, RectoBook,
+    BindingType, CoverSpineConfig, PaperStockPreset, RectoBook, assemble_book,
+    calculate_cover_spine_metrics, read_book_archive,
 };
 use recto_core::collab::CollaborativeDocument;
 use recto_core::data_merge::{
     generate_repeater_spreads, parse_dataset, substitute_element_tokens, substitute_tokens,
 };
-use recto_core::export::imposition::{plan_imposition, ImpositionPlan};
+use recto_core::export::imposition::{ImpositionPlan, plan_imposition};
 use recto_core::model::defaults::initial_editorial_state;
 use recto_core::model::history::StateHistory;
 use recto_core::model::types::{
@@ -23,21 +23,21 @@ use recto_core::model::types::{
 };
 use recto_core::model::validation::{parse_project, validate_project_value};
 use recto_core::persistence::{
-    create_project_archive, persist_file, persist_file_with, read_project_archive, RecoveryJournal,
+    RecoveryJournal, create_project_archive, persist_file, persist_file_with, read_project_archive,
 };
 use recto_core::preflight::run_editor_preflight;
 use recto_core::references::publication_headings;
 use recto_core::scripting::run_user_script;
 use recto_core::story::{edit_story, plain_story, story_text};
-use recto_core::templates::{create_template_spread, TEMPLATES};
+use recto_core::templates::{TEMPLATES, create_template_spread};
 use recto_core::translation::{
     apply_xliff_exchange, translation_catalog, write_translation_exchange,
 };
-use recto_export::epub::{generate_epub_bytes, EpubExportOptions};
+use recto_export::epub::{EpubExportOptions, generate_epub_bytes};
 use recto_export::flipbook::generate_flipbook_html;
 use recto_export::idml_export::{export_document_to_idml_bytes, export_idml_validation_kit_bytes};
-use recto_export::package::export_print_package_zip;
-use recto_export::pdf_export::{export_document_to_pdf_bytes, PdfExportOptions};
+use recto_export::package::write_print_package_zip;
+use recto_export::pdf_export::{PdfExportOptions, export_document_to_pdf_bytes};
 use recto_importers::idml::parse_idml_package;
 use recto_importers::indd::parse_indd_to_project_state;
 use recto_importers::manuscript::{
@@ -50,7 +50,7 @@ use recto_layout::equations::render_equation;
 use recto_layout::fonts::FontManager;
 
 use crate::canvas::{render_spread_pdf_proof_rgba, render_studio_canvas_png};
-use crate::font_bridge::{build_egui_font_definitions, load_system_fonts, SystemFontBlobs};
+use crate::font_bridge::{SystemFontBlobs, build_egui_font_definitions, load_system_fonts};
 use crate::snap::{SnapGuide, SnapTargets};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,21 +194,113 @@ pub(crate) struct StudioSnapshot {
     spreads: Vec<Arc<Spread>>,
 }
 
+pub(crate) enum PublicationExport {
+    Pdf(PdfExportOptions),
+    SpreadPng {
+        dpi: f64,
+        pasteboard: &'static str,
+        show_guides: bool,
+    },
+    Epub {
+        fixed_layout: bool,
+    },
+    Flipbook,
+    Idml,
+    IdmlValidationKit,
+    PrintPackage,
+}
+
+impl PublicationExport {
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            Self::Pdf(_) => "PDF",
+            Self::SpreadPng { .. } => "spread PNG",
+            Self::Epub { .. } => "EPUB",
+            Self::Flipbook => "HTML5 flipbook",
+            Self::Idml => "IDML",
+            Self::IdmlValidationKit => "InDesign validation kit",
+            Self::PrintPackage => "print package ZIP",
+        }
+    }
+}
+
 impl StudioSnapshot {
-    pub(crate) fn write_pdf(
-        &self,
+    pub(crate) fn write_export(
+        self,
         path: &Path,
-        options: &PdfExportOptions,
+        export: PublicationExport,
         fonts: &FontManager,
-    ) -> Result<u64, String> {
-        let pdf = recto_export::pdf_export::export_document_to_pdf_from_spreads(
-            &self.metadata,
-            &self.spreads,
-            options,
-            fonts,
-        )?;
-        persist_file(path, &pdf.bytes, None)?;
-        Ok(pdf.page_count as u64)
+    ) -> Result<String, String> {
+        let label = export.label();
+        if matches!(export, PublicationExport::PrintPackage) {
+            let state = self.into_project();
+            persist_file_with(path, None, |file| {
+                write_print_package_zip(&state, fonts, file)
+            })?;
+            return Ok(format!("Exported {label} to {}.", path.display()));
+        }
+        let (bytes, pages) = match export {
+            PublicationExport::Pdf(options) => {
+                let pdf = recto_export::pdf_export::export_document_to_pdf_from_spreads(
+                    &self.metadata,
+                    &self.spreads,
+                    &options,
+                    fonts,
+                )?;
+                (pdf.bytes, Some(pdf.page_count))
+            }
+            PublicationExport::SpreadPng {
+                dpi,
+                pasteboard,
+                show_guides,
+            } => {
+                let index = self.metadata.active_spread_index;
+                let spread = self
+                    .spreads
+                    .get(index)
+                    .ok_or_else(|| format!("Spread index {index} out of range"))?;
+                let (_, _, png) = crate::canvas::render_studio_spread_png(
+                    &self.metadata,
+                    spread,
+                    fonts,
+                    dpi,
+                    pasteboard,
+                    show_guides,
+                )?;
+                (png, None)
+            }
+            export => {
+                let state = self.into_project();
+                let bytes = match export {
+                    PublicationExport::Epub { fixed_layout } => generate_epub_bytes(
+                        &state,
+                        &EpubExportOptions {
+                            fixed_layout,
+                            strict: false,
+                        },
+                        fonts,
+                    )?,
+                    PublicationExport::Flipbook => generate_flipbook_html(&state).into_bytes(),
+                    PublicationExport::Idml => export_document_to_idml_bytes(&state)?,
+                    PublicationExport::IdmlValidationKit => {
+                        export_idml_validation_kit_bytes(&state)?
+                    }
+                    PublicationExport::Pdf(_)
+                    | PublicationExport::SpreadPng { .. }
+                    | PublicationExport::PrintPackage => unreachable!("handled before conversion"),
+                };
+                (bytes, None)
+            }
+        };
+        persist_file(path, &bytes, None)?;
+        let detail = pages.map_or_else(
+            || format!("{} bytes", bytes.len()),
+            |count| format!("{count} pages"),
+        );
+        Ok(format!(
+            "Exported {label} ({detail}) to {}.",
+            path.display()
+        ))
     }
     pub(crate) fn write_to(self, path: &Path) -> Result<u64, String> {
         write_project(&self.into_project(), path)
@@ -503,6 +595,20 @@ impl StudioSession {
         self.status_message = msg.into();
     }
 
+    pub(crate) fn commit_title_edit(&mut self) {
+        self.dirty = true;
+        self.canvas_revision += 1;
+        // A title edit changes export metadata and running title tokens. All
+        // spreads except the active one can still share their previous snapshot.
+        let active = self.state.active_spread_index;
+        self.history.push(StudioSnapshot::capture(
+            &mut self.state,
+            self.history.current(),
+            Some(active),
+        ));
+        self.status_message = "Renamed publication.".into();
+    }
+
     pub fn commit_active_spread(&mut self, msg: impl Into<String>) {
         self.layout_revision += 1;
         self.commit_frame_geometry(msg);
@@ -511,15 +617,27 @@ impl StudioSession {
     pub(crate) fn commit_frame_geometry(&mut self, msg: impl Into<String>) {
         self.record_frame_change(msg);
         let index = self.state.active_spread_index;
-        self.preflight_issues
-            .retain(|issue| issue.spread_index != index);
-        self.preflight_issues
-            .extend(recto_core::preflight::run_spread_preflight(
-                &self.state,
-                index,
-            ));
-        self.preflight_issues
-            .sort_by_key(|issue| issue.spread_index);
+        let range = self.preflight_range(index);
+        self.preflight_issues.splice(
+            range,
+            recto_core::preflight::run_spread_preflight(&self.state, index),
+        );
+    }
+
+    fn preflight_range(&self, spread_index: usize) -> std::ops::Range<usize> {
+        // Full preflight emits issues in spread order and incremental edits
+        // replace only the issue range belonging to the edited spread.
+        let start = self
+            .preflight_issues
+            .partition_point(|issue| issue.spread_index < spread_index);
+        let end = start
+            + self.preflight_issues[start..]
+                .partition_point(|issue| issue.spread_index == spread_index);
+        start..end
+    }
+
+    pub(crate) fn selected_spread_preflight(&self) -> &[PreflightIssue] {
+        &self.preflight_issues[self.preflight_range(self.state.active_spread_index)]
     }
 
     pub(crate) fn commit_frame_move(&mut self, msg: impl Into<String>) {
@@ -540,8 +658,12 @@ impl StudioSession {
     }
 
     fn record_frame_change(&mut self, msg: impl Into<String>) {
-        self.dirty = true;
         self.canvas_revision += 1;
+        self.commit_frame_metadata(msg);
+    }
+
+    pub(crate) fn commit_frame_metadata(&mut self, msg: impl Into<String>) {
+        self.dirty = true;
         let index = self.state.active_spread_index;
         self.history.push(StudioSnapshot::capture(
             &mut self.state,
@@ -623,7 +745,7 @@ impl StudioSession {
         }) else {
             return Err("Select an image frame to place artwork.".into());
         };
-        image.src = loaded.src;
+        image.src = loaded.src.into();
         image.proxy_src = None;
         image.asset_id = None;
         image.original_width = loaded.width;
@@ -664,7 +786,7 @@ impl StudioSession {
             height: h_mm,
             opacity: 1.0,
             z_index: 12,
-            src: loaded.src,
+            src: loaded.src.into(),
             fit_mode: "fit".into(),
             border_color: "transparent".into(),
             border_width_mm: 0.0,
@@ -1104,7 +1226,7 @@ impl StudioSession {
                             height: h * scale,
                             x: (project.settings.width_mm - w * scale) * 0.5,
                             y: (project.settings.height_mm - h * scale) * 0.5,
-                            src: format!("data:image/png;base64,{}", encode_base64(&png)),
+                            src: format!("data:image/png;base64,{}", encode_base64(&png)).into(),
                             name: Some(format!("PDF page {page_number}")),
                             ..Default::default()
                         };
@@ -1119,7 +1241,7 @@ impl StudioSession {
                                 side: "single".into(),
                                 section: None,
                             }],
-                            elements: vec![CanvasElement::from(image)],
+                            elements: vec![CanvasElement::from(image)].into(),
                         });
                         Ok(())
                     },
@@ -1353,7 +1475,7 @@ impl StudioSession {
                 side: "single".into(),
                 section: None,
             }],
-            elements: vec![spine_fold_l, spine_fold_r, back_el, front_el],
+            elements: vec![spine_fold_l, spine_fold_r, back_el, front_el].into(),
             master_spread_id: None,
             detached_master_element_ids: None,
         }];
@@ -1508,8 +1630,10 @@ impl StudioSession {
     }
 
     pub fn export_package_path(&mut self, path: &Path) -> Result<(), String> {
-        let bytes = export_print_package_zip(&self.state, &self.fonts)?;
-        std::fs::write(path, &bytes).map_err(|e| format!("Failed writing print package: {e}"))?;
+        persist_file_with(path, None, |file| {
+            write_print_package_zip(&self.state, &self.fonts, file)
+        })
+        .map_err(|e| format!("Failed writing print package: {e}"))?;
         self.status_message = format!("Exported print package ZIP to {}.", path.display());
         Ok(())
     }
@@ -1726,7 +1850,7 @@ impl StudioSession {
             height: rendered.height_mm.max(8.0),
             opacity: 1.0,
             z_index: 12,
-            src: rendered.data_url,
+            src: rendered.data_url.into(),
             fit_mode: "contain".into(),
             border_color: "transparent".into(),
             border_width_mm: 0.0,
@@ -1782,7 +1906,7 @@ impl StudioSession {
             height: h,
             opacity: 1.0,
             z_index: 12,
-            src: data_url,
+            src: data_url.into(),
             fit_mode: "contain".into(),
             border_color: "transparent".into(),
             border_width_mm: 0.0,
@@ -1862,7 +1986,19 @@ impl StudioSession {
             .get_mut(sp_idx)
             .and_then(|s| s.elements.iter_mut().find(|e| e.id() == sel_id))
         {
-            set_element_bounds(el_mut, nx, ny, Some(nw.max(4.0)), Some(nh.max(4.0)));
+            // Editing one field must preserve imported dimensions in the others.
+            let width = (nw != el_mut.width()).then_some(nw.max(4.0));
+            let height = (nh != el_mut.height()).then_some(nh.max(4.0));
+            if (
+                nx,
+                ny,
+                width.unwrap_or(el_mut.width()),
+                height.unwrap_or(el_mut.height()),
+            ) == (el_mut.x(), el_mut.y(), el_mut.width(), el_mut.height())
+            {
+                return false;
+            }
+            set_element_bounds(el_mut, nx, ny, width, height);
             true
         } else {
             false
@@ -1940,7 +2076,7 @@ impl StudioSession {
         let content = recto_core::references::content_of(source);
         let full_text = story_text(&content);
         use recto_layout::story_layout::{
-            reflow_story_frames, slice_story_content, StoryLayoutOptions,
+            StoryLayoutOptions, reflow_story_frames, slice_story_content,
         };
         let layouts = reflow_story_frames(
             &[source.clone(), destination.clone()],
@@ -2088,7 +2224,7 @@ impl StudioSession {
                 next = frame.next_frame_id.as_deref();
             }
             use recto_layout::story_layout::{
-                reflow_story_frames, StoryLayoutOptions, StoryParagraphIndex,
+                StoryLayoutOptions, StoryParagraphIndex, reflow_story_frames,
             };
             let layout = reflow_story_frames(
                 &thread,
@@ -2336,7 +2472,7 @@ impl StudioSession {
                 side: if next_num % 2 == 1 { "right" } else { "left" }.into(),
                 section: None,
             }],
-            elements: Vec::new(),
+            elements: Default::default(),
             master_spread_id: None,
             detached_master_element_ids: None,
         });
@@ -2451,7 +2587,7 @@ impl StudioSession {
     pub fn load_cmyk_output_profile(&mut self, path: &Path) -> Result<(), String> {
         use recto_core::model::types::{ColorManagementSettings, IccProfileAsset};
         use recto_layout::{
-            color::{inspect_icc_header, MAX_ICC_BYTES},
+            color::{MAX_ICC_BYTES, inspect_icc_header},
             fonts::encode_base64,
         };
         if std::fs::metadata(path)
@@ -2690,6 +2826,54 @@ mod history_tests {
     use super::*;
 
     #[test]
+    fn title_edit_preserves_layout_and_is_undoable() {
+        let mut studio = StudioSession::default();
+        let original = studio.state.settings.title.clone();
+        let layout_revision = studio.layout_revision;
+        let before = studio.history.current().unwrap().spreads.clone();
+        studio.state.settings.title = "Revised title".into();
+        studio.commit_title_edit();
+        assert_eq!(studio.layout_revision, layout_revision);
+        let after = &studio.history.current().unwrap().spreads;
+        assert!(before.iter().zip(after).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(studio.undo());
+        assert_eq!(studio.state.settings.title, original);
+    }
+
+    #[test]
+    fn alternative_text_edit_preserves_the_canvas_and_can_be_undone() {
+        let mut studio = StudioSession::default();
+        studio.state.active_spread_index = 1;
+        let set_alt = |studio: &mut StudioSession, value: Option<String>| {
+            let element = studio
+                .active_spread_mut()
+                .unwrap()
+                .elements
+                .iter_mut()
+                .find(|item| item.id() == "elem-img-left")
+                .unwrap();
+            let CanvasElement::Image(image) = element else {
+                panic!("Expected the demo image");
+            };
+            std::mem::replace(&mut image.alt_text, value)
+        };
+        let canvas_revision = studio.canvas_revision;
+        let layout_revision = studio.layout_revision;
+        let original = set_alt(&mut studio, Some("A printing press".into()));
+        studio.commit_frame_metadata("Updated image alternative text.");
+        assert_eq!(studio.canvas_revision, canvas_revision);
+        assert_eq!(studio.layout_revision, layout_revision);
+        assert!(studio.dirty);
+        assert!(studio.undo());
+        assert_eq!(set_alt(&mut studio, None), original);
+        assert!(studio.redo());
+        assert_eq!(
+            set_alt(&mut studio, None).as_deref(),
+            Some("A printing press")
+        );
+    }
+
+    #[test]
     fn links_empty_continuation_without_discarding_overset_text() {
         let mut studio = StudioSession::default();
         let text = "A continuation should keep every word. ".repeat(75);
@@ -2724,18 +2908,28 @@ mod history_tests {
         studio.replace_state(book, None, "Opened large publication.");
         let previous = Arc::clone(&studio.history.current().unwrap().spreads[255]);
         let unchanged_elements = studio.state.spreads[255].elements.as_ptr();
+        let original_elements = studio.state.spreads[0].elements.as_ptr();
+        assert_eq!(
+            studio.history.current().unwrap().spreads[0]
+                .elements
+                .as_ptr(),
+            original_elements
+        );
         let font_generation = studio.fonts.generation();
         let id = studio.active_spread().unwrap().elements[0].id().to_owned();
         let x = studio.active_spread().unwrap().elements[0].x();
         studio.select_single(Some(&id));
         assert!(studio.move_selected_live_mm(x + 5.0, 20.0, false));
         studio.commit_active_spread("Moved frame.");
+        let edited_elements = studio.state.spreads[0].elements.as_ptr();
+        assert_ne!(edited_elements, original_elements);
         assert!(Arc::ptr_eq(
             &previous,
             &studio.history.current().unwrap().spreads[255]
         ));
         assert_eq!(studio.active_spread().unwrap().elements[0].x(), x + 5.0);
         assert!(studio.undo());
+        assert_eq!(studio.state.spreads[0].elements.as_ptr(), original_elements);
         assert_eq!(
             studio.state.spreads[255].elements.as_ptr(),
             unchanged_elements
@@ -2743,6 +2937,7 @@ mod history_tests {
         assert_eq!(studio.fonts.generation(), font_generation);
         assert_eq!(studio.active_spread().unwrap().elements[0].x(), x);
         assert!(studio.redo());
+        assert_eq!(studio.state.spreads[0].elements.as_ptr(), edited_elements);
         assert_eq!(
             studio.state.spreads[255].elements.as_ptr(),
             unchanged_elements

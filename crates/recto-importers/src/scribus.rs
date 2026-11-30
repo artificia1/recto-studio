@@ -629,7 +629,7 @@ pub fn parse_scribus_document(bytes: &[u8], filename: &str) -> Result<ScribusImp
                     layer_id,
                     nonprinting,
                     group_id: entry.group_id.clone(),
-                    src: String::new(),
+                    src: Default::default(),
                     fit_mode: "fit".into(),
                     border_color: stroke,
                     border_width_mm: stroke_width_mm,
@@ -868,7 +868,7 @@ pub fn parse_scribus_document(bytes: &[u8], filename: &str) -> Result<ScribusImp
                 id: format!("sla-spread-{}", i + 1),
                 spread_index: i as i32,
                 pages: vec![p.page],
-                elements: p.elements,
+                elements: p.elements.into(),
                 master_spread_id,
                 detached_master_element_ids: None,
             }

@@ -87,7 +87,7 @@ struct ImageXObjectSpec {
     alpha_data: Option<Vec<u8>>,
 }
 
-type PageElements = (u32, String, Vec<(CanvasElement, bool)>);
+type PageElements<'a> = (u32, Vec<(&'a CanvasElement, bool)>);
 
 struct StructTag {
     page_idx: usize,
@@ -126,8 +126,8 @@ fn resolve_page_elements<'a>(
     state: &'a ProjectState,
     spread: &'a Spread,
     page: &'a Page,
-) -> Vec<(CanvasElement, bool)> {
-    let mut items: Vec<(CanvasElement, bool, i32, i32)> = Vec::new();
+) -> Vec<(&'a CanvasElement, bool)> {
+    let mut items: Vec<(&CanvasElement, bool, i32, i32)> = Vec::new();
     let layers: HashMap<&str, (bool, i32)> = state
         .layers
         .iter()
@@ -166,10 +166,9 @@ fn resolve_page_elements<'a>(
                     && !detached.contains(el.id())
                     && !overridden.contains(el.id())
                 {
-                    let cloned = el.clone();
-                    if let Some((vis, lorder)) = element_layer_state(&cloned, &layers) {
+                    if let Some((vis, lorder)) = element_layer_state(el, &layers) {
                         if vis {
-                            items.push((cloned, true, lorder, element_z(el)));
+                            items.push((el, true, lorder, element_z(el)));
                         }
                     }
                 }
@@ -183,7 +182,7 @@ fn resolve_page_elements<'a>(
         }
         if let Some((vis, lorder)) = element_layer_state(el, &layers) {
             if vis {
-                items.push((el.clone(), false, lorder, element_z(el)));
+                items.push((el, false, lorder, element_z(el)));
             }
         }
     }
@@ -203,6 +202,18 @@ fn element_z(el: &CanvasElement) -> i32 {
         CanvasElement::Table(e) => e.z_index,
         CanvasElement::Path(e) => e.z_index,
     }
+}
+
+fn has_text_wrap(el: &CanvasElement) -> bool {
+    let wrap = match el {
+        CanvasElement::Text(item) => &item.text_wrap,
+        CanvasElement::Image(item) => &item.text_wrap,
+        CanvasElement::Shape(item) => &item.text_wrap,
+        CanvasElement::Table(item) => &item.text_wrap,
+        CanvasElement::Path(item) => &item.text_wrap,
+    };
+    wrap.as_ref()
+        .is_some_and(|settings| settings.mode != "none")
 }
 
 fn element_layer_state(
@@ -775,7 +786,7 @@ impl<'a> PageRenderEnv<'a> {
             } else if img.src.starts_with("data:image/svg+xml,") {
                 raw_bytes = Some(img.src.as_bytes()["data:image/svg+xml,".len()..].to_vec());
             } else if !img.src.starts_with("http") {
-                if let Ok(disk) = std::fs::read(&img.src) {
+                if let Ok(disk) = std::fs::read(img.src.as_ref()) {
                     raw_bytes = Some(disk);
                 }
             }
@@ -1607,14 +1618,14 @@ pub fn export_document_to_pdf_from_spreads(
         .clone()
         .unwrap_or_else(|| (0..spreads.len()).collect());
 
-    let mut pages_data: Vec<PageElements> = Vec::new();
+    let mut pages_data: Vec<PageElements<'_>> = Vec::new();
     for &si in &spread_indices {
         let Some(spread) = spreads.get(si).map(std::borrow::Borrow::borrow) else {
             continue;
         };
         for page in &spread.pages {
             let elements = resolve_page_elements(state, spread, page);
-            pages_data.push((page.page_number, spread.id.clone(), elements));
+            pages_data.push((page.page_number, elements));
         }
     }
 
@@ -1659,7 +1670,7 @@ pub fn export_document_to_pdf_from_spreads(
     let frame_index = recto_core::story::index_story_frames(spreads);
     let requested_frames: HashSet<_> = pages_data
         .iter()
-        .flat_map(|(_, _, elements)| elements)
+        .flat_map(|(_, elements)| elements)
         .filter_map(|(element, _)| match element {
             CanvasElement::Text(frame) => Some(frame.id.as_str()),
             _ => None,
@@ -1714,10 +1725,15 @@ pub fn export_document_to_pdf_from_spreads(
         }
     }
 
-    for (p_idx, (page_num, _spread_id, elements)) in pages_data.iter().enumerate() {
+    for (p_idx, (page_num, elements)) in pages_data.iter().enumerate() {
         let mut buf = String::new();
         let mut imgs = Vec::new();
-        let all_els: Vec<CanvasElement> = elements.iter().map(|(e, _)| e.clone()).collect();
+        let wrap_elements: Vec<CanvasElement> = elements
+            .iter()
+            .map(|(element, _)| *element)
+            .filter(|element| has_text_wrap(element))
+            .cloned()
+            .collect();
 
         {
             let mut env = PageRenderEnv {
@@ -1739,7 +1755,9 @@ pub fn export_document_to_pdf_from_spreads(
             };
             for (el, is_master) in elements {
                 match el {
-                    CanvasElement::Text(t) => env.draw_text(&mut buf, t, *is_master, &all_els)?,
+                    CanvasElement::Text(t) => {
+                        env.draw_text(&mut buf, t, *is_master, &wrap_elements)?
+                    }
                     CanvasElement::Image(img) => env.draw_image(&mut buf, img, *is_master)?,
                     CanvasElement::Shape(sh) => env.draw_shape(&mut buf, sh, *is_master)?,
                     CanvasElement::Table(tbl) => env.draw_table(&mut buf, tbl, *is_master)?,
@@ -1829,7 +1847,7 @@ pub fn export_document_to_pdf_from_spreads(
     let mut flattened_streams = page_streams.clone();
     let mut flattened_images = Vec::with_capacity(page_images.len());
     for (p_idx, imgs) in page_images.into_iter().enumerate() {
-        let els: Vec<&CanvasElement> = pages_data[p_idx].2.iter().map(|(e, _)| e).collect();
+        let els: Vec<&CanvasElement> = pages_data[p_idx].1.iter().map(|(e, _)| *e).collect();
         let regions =
             plan_page_flatten_regions(&els, media_w_pt, media_h_pt, inset_mm, options.flatten_dpi)?;
         let mut p_imgs = Vec::new();

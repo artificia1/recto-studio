@@ -284,7 +284,16 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let filtered;
+    let clean = if input.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        filtered = input
+            .bytes()
+            .filter(|byte| !byte.is_ascii_whitespace())
+            .collect::<Vec<_>>();
+        filtered.as_slice()
+    } else {
+        input.as_bytes()
+    };
     if !clean.len().is_multiple_of(4) {
         return Err("Invalid base64 padding length.".into());
     }

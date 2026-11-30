@@ -63,7 +63,7 @@ fn ranged_pdf_keeps_text_flow_from_the_previous_spread() {
         } else {
             frame.prev_frame_id = Some("thread-0".into());
         }
-        spread.elements = vec![CanvasElement::from(frame)];
+        spread.elements = vec![CanvasElement::from(frame)].into();
     }
     let fonts = FontManager::new();
     let whole = export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &fonts).unwrap();
@@ -279,7 +279,7 @@ fn make_rich_state() -> recto_core::model::types::ProjectState {
         CanvasElement::from(rect),
         CanvasElement::from(path),
         CanvasElement::from(table),
-    ];
+    ].into();
     state.spreads.truncate(1);
     state.spreads[0].pages.truncate(1);
     state
@@ -665,7 +665,7 @@ fn validates_pdfx1a_pdfx4_pdfua1_and_stage_fixtures_for_external_validators() {
             let _ = s;
         }
         ua.spreads[0].master_spread_id = None;
-        ua.spreads[0].elements = vec![CanvasElement::from(body), CanvasElement::from(tbl)];
+        ua.spreads[0].elements = vec![CanvasElement::from(body), CanvasElement::from(tbl)].into();
         ua.spreads.truncate(1);
         ua.spreads[0].pages.truncate(1);
         let ua_res = export_document_to_pdf_bytes(
@@ -761,7 +761,7 @@ fn validates_pdfx1a_pdfx4_pdfua1_and_stage_fixtures_for_external_validators() {
             ],
         }),
         ..Default::default()
-    })];
+    })].into();
     let ms_pdf = export_document_to_pdf_bytes(&ms, &PdfExportOptions::default(), &fonts).unwrap();
     std::fs::write(out_dir.join("manuscript.pdf"), &ms_pdf.bytes).unwrap();
     let ms_epub = generate_epub_bytes(&ms, &EpubExportOptions::default(), &fonts).unwrap();

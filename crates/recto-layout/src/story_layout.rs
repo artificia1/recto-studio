@@ -1469,7 +1469,7 @@ pub fn paginate_manuscript(
                 side: if page_num % 2 == 1 { "right" } else { "left" }.into(),
                 section: None,
             }],
-            elements: vec![CanvasElement::from(frame)],
+            elements: vec![CanvasElement::from(frame)].into(),
         });
         if next_offset >= story_len {
             break;

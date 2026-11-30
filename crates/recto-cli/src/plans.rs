@@ -611,7 +611,7 @@ pub fn propose_document_changes(
                             height: h,
                             opacity: 1.0,
                             z_index: next_z,
-                            src: data_url,
+                            src: data_url.into(),
                             name: Some(name),
                             file_size: Some(size),
                             alt_text: ch
@@ -851,7 +851,7 @@ pub fn propose_document_changes(
                 let CanvasElement::Image(img) = el else {
                     return Err("Select an image frame.".into());
                 };
-                img.src = data_url;
+                img.src = data_url.into();
                 img.name = Some(name);
                 img.file_size = Some(size);
             }

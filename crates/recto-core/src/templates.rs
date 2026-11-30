@@ -99,7 +99,7 @@ pub fn create_template_spread(
                     columns: 2, column_gutter_mm: 6.0, padding_mm: 2.0,
                     ..Default::default()
                 }),
-            ],
+            ].into(),
         }),
         "novel-chapter" => Some(Spread {
             id: format!("spread-book-{tag}"),
@@ -162,7 +162,7 @@ pub fn create_template_spread(
                     letter_spacing_pt: 0.1, color: "#1a1a1a".into(), alignment: "justify".into(), padding_mm: 2.0,
                     ..Default::default()
                 }),
-            ],
+            ].into(),
         }),
         "underground-zine" => Some(Spread {
             id: format!("spread-zine-{tag}"),
@@ -210,7 +210,7 @@ pub fn create_template_spread(
                     color: "#111111".into(), alignment: "justify".into(), columns: 3, column_gutter_mm: 5.0,
                     border_color: "#111111".into(), border_width_mm: 0.5, padding_mm: 4.0, ..Default::default()
                 }),
-            ],
+            ].into(),
         }),
         "architecture-monograph" => Some(Spread {
             id: format!("spread-arch-{tag}"),
@@ -275,7 +275,7 @@ pub fn create_template_spread(
                     drop_cap_lines: Some(3), optical_margin_alignment: Some(true), padding_mm: 1.0,
                     ..Default::default()
                 }),
-            ],
+            ].into(),
         }),
         _ => None,
     }

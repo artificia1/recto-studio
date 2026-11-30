@@ -1164,7 +1164,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     opacity: 1.0,
                     z_index: (5 + r_idx) as i32,
                     layer_id: Some(layer_id),
-                    src: img_src,
+                    src: img_src.into(),
                     fit_mode: "fill".into(),
                     border_color: if sc == "transparent" {
                         "#111111".into()
@@ -1415,7 +1415,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 id: format!("idml-spread-{s_idx}"),
                 spread_index: s_idx as i32,
                 pages,
-                elements,
+                elements: elements.into(),
                 master_spread_id: applied_master,
                 detached_master_element_ids: None,
             });
@@ -1432,7 +1432,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 side: if facing_pages { "right" } else { "single" }.into(),
                 section: None,
             }],
-            elements: Vec::new(),
+            elements: Default::default(),
             master_spread_id: None,
             detached_master_element_ids: None,
         });

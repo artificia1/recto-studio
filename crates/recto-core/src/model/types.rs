@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum PagePreset {
@@ -943,7 +945,7 @@ pub struct ImageElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shadow: Option<ElementShadow>,
 
-    pub src: String,
+    pub src: std::sync::Arc<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_src: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1411,11 +1413,75 @@ pub struct Spread {
     pub id: String,
     pub spread_index: i32,
     pub pages: Vec<Page>,
-    pub elements: Vec<CanvasElement>,
+    pub elements: SpreadElements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub master_spread_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detached_master_element_ids: Option<Vec<String>>,
+}
+
+/// Share a spread's artwork and stories between snapshots until it is edited.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SpreadElements(Arc<Vec<CanvasElement>>);
+
+impl PartialEq for SpreadElements {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl From<Vec<CanvasElement>> for SpreadElements {
+    fn from(elements: Vec<CanvasElement>) -> Self {
+        Self(Arc::new(elements))
+    }
+}
+
+impl FromIterator<CanvasElement> for SpreadElements {
+    fn from_iter<T: IntoIterator<Item = CanvasElement>>(iter: T) -> Self {
+        iter.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl Deref for SpreadElements {
+    type Target = Vec<CanvasElement>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for SpreadElements {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<'a> IntoIterator for &'a SpreadElements {
+    type Item = &'a CanvasElement;
+    type IntoIter = std::slice::Iter<'a, CanvasElement>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut SpreadElements {
+    type Item = &'a mut CanvasElement;
+    type IntoIter = std::slice::IterMut<'a, CanvasElement>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter_mut()
+    }
+}
+
+impl IntoIterator for SpreadElements {
+    type Item = CanvasElement;
+    type IntoIter = std::vec::IntoIter<CanvasElement>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::unwrap_or_clone(self.0).into_iter()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1621,7 +1687,7 @@ impl Default for ProjectState {
                     side: "single".into(),
                     section: None,
                 }],
-                elements: Vec::new(),
+                elements: SpreadElements::default(),
                 master_spread_id: None,
                 detached_master_element_ids: None,
             }],

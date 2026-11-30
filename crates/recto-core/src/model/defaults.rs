@@ -389,7 +389,7 @@ pub fn initial_editorial_state() -> ProjectState {
                         alt_text: Some("Cover visual frame with geometric publisher symbol".into()),
                         ..Default::default()
                     }),
-                ],
+                ].into(),
                 master_spread_id: None,
                 detached_master_element_ids: None,
             },
@@ -562,7 +562,7 @@ pub fn initial_editorial_state() -> ProjectState {
                         padding_mm: 2.0,
                         ..Default::default()
                     }),
-                ],
+                ].into(),
             },
         ],
         active_spread_index: 1,

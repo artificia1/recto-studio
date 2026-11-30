@@ -290,7 +290,7 @@ fn build_indd_elements(
                 height: page_h - 50.0,
                 opacity: 0.95,
                 z_index: 1,
-                src: url.clone(),
+                src: url.as_str().into(),
                 fit_mode: "fit".into(),
                 border_color: "transparent".into(),
                 border_width_mm: 0.0,
@@ -413,7 +413,7 @@ pub fn parse_indd_to_project_state(
                 side: "single".into(),
                 section: None,
             }],
-            elements: build_indd_elements(&metadata, "indd-preview-page", 210.0, 297.0, true),
+            elements: build_indd_elements(&metadata, "indd-preview-page", 210.0, 297.0, true).into(),
             master_spread_id: None,
             detached_master_element_ids: None,
         });
@@ -458,7 +458,7 @@ pub fn parse_indd_to_project_state(
                 side: "single".into(),
                 section: None,
             }],
-            elements,
+            elements: elements.into(),
             master_spread_id: None,
             detached_master_element_ids: None,
         });

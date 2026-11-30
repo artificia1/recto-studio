@@ -5,40 +5,40 @@ use std::time::{Duration, Instant};
 
 use egui::epaint::{self, Primitive};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-    D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
-    D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0,
+    D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDeviceAndSwapChain, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
+    D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC, D3D11_BLEND_INV_DEST_ALPHA,
+    D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD, D3D11_BOX, D3D11_BUFFER_DESC,
+    D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS, D3D11_CPU_ACCESS_WRITE,
+    D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+    D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC, D3D11_INPUT_PER_VERTEX_DATA,
+    D3D11_MAP_WRITE_DISCARD, D3D11_MAPPED_SUBRESOURCE, D3D11_RASTERIZER_DESC,
+    D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
+    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEX2D_SRV, D3D11_TEXTURE_ADDRESS_CLAMP, D3D11_TEXTURE_ADDRESS_MIRROR,
+    D3D11_TEXTURE_ADDRESS_WRAP, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+    D3D11_VIEWPORT, D3D11CreateDeviceAndSwapChain, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
     ID3D11DeviceContext, ID3D11InputLayout, ID3D11PixelShader, ID3D11RasterizerState,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
-    ID3D11VertexShader, D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_INDEX_BUFFER,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VERTEX_BUFFER, D3D11_BLEND_DESC,
-    D3D11_BLEND_INV_DEST_ALPHA, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-    D3D11_BOX, D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_ALWAYS,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_FLAG, D3D11_CULL_NONE, D3D11_FILL_SOLID,
-    D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_INPUT_ELEMENT_DESC,
-    D3D11_INPUT_PER_VERTEX_DATA, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_WRITE_DISCARD,
-    D3D11_RASTERIZER_DESC, D3D11_RENDER_TARGET_BLEND_DESC, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
-    D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_TEXTURE_ADDRESS_CLAMP,
-    D3D11_TEXTURE_ADDRESS_MIRROR, D3D11_TEXTURE_ADDRESS_WRAP, D3D11_USAGE_DEFAULT,
-    D3D11_USAGE_DYNAMIC, D3D11_VIEWPORT,
+    ID3D11VertexShader,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT_R32G32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_FLOAT,
     DXGI_FORMAT_UNKNOWN, DXGI_MODE_DESC, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIDevice, IDXGIFactory, IDXGISwapChain, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
-    DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT, DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_EFFECT_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory,
+    IDXGISwapChain,
 };
+use windows::core::{Interface, PCSTR, s};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
@@ -123,6 +123,15 @@ struct GpuTexture {
     sampler: SamplerKey,
 }
 
+#[derive(Clone, Copy)]
+struct DrawCall {
+    scissor: RECT,
+    tex_id: egui::TextureId,
+    index_count: u32,
+    start_index: u32,
+    base_vertex: i32,
+}
+
 struct D3D11Renderer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -136,10 +145,12 @@ struct D3D11Renderer {
     blend_state: ID3D11BlendState,
     rasterizer_state: ID3D11RasterizerState,
     constant_buffer: ID3D11Buffer,
+    screen_size: Option<[f32; 2]>,
     vertex_buffer: Option<ID3D11Buffer>,
     vertex_capacity: usize,
     index_buffer: Option<ID3D11Buffer>,
     index_capacity: usize,
+    draw_calls: Vec<DrawCall>,
     textures: HashMap<egui::TextureId, GpuTexture>,
     samplers: HashMap<SamplerKey, ID3D11SamplerState>,
     adapter_summary: String,
@@ -396,10 +407,12 @@ impl D3D11Renderer {
             blend_state,
             rasterizer_state,
             constant_buffer,
+            screen_size: None,
             vertex_buffer: None,
             vertex_capacity: 0,
             index_buffer: None,
             index_capacity: 0,
+            draw_calls: Vec::new(),
             textures: HashMap::new(),
             samplers: HashMap::new(),
             adapter_summary,
@@ -654,27 +667,33 @@ impl D3D11Renderer {
             let vb = self.vertex_buffer.as_ref().expect("vertex buffer").clone();
             let ib = self.index_buffer.as_ref().expect("index buffer").clone();
 
-            let mut mapped_cb = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.ctx.Map(
-                    &self.constant_buffer,
-                    0,
-                    D3D11_MAP_WRITE_DISCARD,
-                    0,
-                    Some(&mut mapped_cb),
-                )
-            }
-            .map_err(|e| format!("Map(CB): {e}"))?;
-            unsafe {
-                let ptr = mapped_cb.pData.cast::<ScreenConstants>();
-                *ptr = ScreenConstants {
-                    screen_size: [
-                        self.width as f32 / pixels_per_point,
-                        self.height as f32 / pixels_per_point,
-                    ],
-                    _pad: [0.0, 0.0],
-                };
-                self.ctx.Unmap(&self.constant_buffer, 0);
+            let screen_size = [
+                self.width as f32 / pixels_per_point,
+                self.height as f32 / pixels_per_point,
+            ];
+            if self.screen_size != Some(screen_size) {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.ctx.Map(
+                        &self.constant_buffer,
+                        0,
+                        D3D11_MAP_WRITE_DISCARD,
+                        0,
+                        Some(&mut mapped),
+                    )
+                }
+                .map_err(|e| format!("Map(CB): {e}"))?;
+                unsafe {
+                    mapped
+                        .pData
+                        .cast::<ScreenConstants>()
+                        .write(ScreenConstants {
+                            screen_size,
+                            _pad: [0.0, 0.0],
+                        });
+                    self.ctx.Unmap(&self.constant_buffer, 0);
+                }
+                self.screen_size = Some(screen_size);
             }
 
             let mut mapped_vb = D3D11_MAPPED_SUBRESOURCE::default();
@@ -684,32 +703,20 @@ impl D3D11Renderer {
             }
             .map_err(|e| format!("Map(VB): {e}"))?;
             let mut mapped_ib = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
+            if let Err(error) = unsafe {
                 self.ctx
                     .Map(&ib, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped_ib))
+            } {
+                unsafe { self.ctx.Unmap(&vb, 0) };
+                return Err(format!("Map(IB): {error}"));
             }
-            .map_err(|e| format!("Map(IB): {e}"))?;
-
-            let vb_slice = unsafe {
-                std::slice::from_raw_parts_mut(
-                    mapped_vb.pData.cast::<epaint::Vertex>(),
-                    total_verts,
-                )
-            };
-            let ib_slice = unsafe {
-                std::slice::from_raw_parts_mut(mapped_ib.pData.cast::<u32>(), total_indices)
-            };
+            let vertices = mapped_vb.pData.cast::<epaint::Vertex>();
+            let indices = mapped_ib.pData.cast::<u32>();
 
             let mut v_off = 0usize;
             let mut i_off = 0usize;
-            struct DrawCall {
-                scissor: RECT,
-                tex_id: egui::TextureId,
-                index_count: u32,
-                start_index: u32,
-                base_vertex: i32,
-            }
-            let mut calls = Vec::with_capacity(primitives.len());
+            self.draw_calls.clear();
+            self.draw_calls.reserve(primitives.len());
 
             for clipped in primitives {
                 if let Primitive::Mesh(mesh) = &clipped.primitive {
@@ -733,9 +740,20 @@ impl D3D11Renderer {
                     }
                     let v_len = mesh.vertices.len();
                     let i_len = mesh.indices.len();
-                    vb_slice[v_off..v_off + v_len].copy_from_slice(&mesh.vertices);
-                    ib_slice[i_off..i_off + i_len].copy_from_slice(&mesh.indices);
-                    calls.push(DrawCall {
+                    // Both offsets are bounded by the totals used to allocate the mapped buffers.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            mesh.vertices.as_ptr(),
+                            vertices.add(v_off),
+                            v_len,
+                        );
+                        std::ptr::copy_nonoverlapping(
+                            mesh.indices.as_ptr(),
+                            indices.add(i_off),
+                            i_len,
+                        );
+                    }
+                    self.draw_calls.push(DrawCall {
                         scissor: RECT {
                             left,
                             top,
@@ -785,7 +803,8 @@ impl D3D11Renderer {
             }
 
             let mut last_tex: Option<egui::TextureId> = None;
-            for call in calls {
+            for index in 0..self.draw_calls.len() {
+                let call = self.draw_calls[index];
                 if last_tex != Some(call.tex_id) {
                     if let Some((srv, sampler_key)) = self
                         .textures
@@ -836,6 +855,8 @@ struct HostState {
     last_title: String,
     init_error: Option<String>,
     log_fps: bool,
+    log_frame_times: bool,
+    pending_input_at: Option<Instant>,
     frame_count: u64,
     fps_window_start: Instant,
 }
@@ -853,6 +874,8 @@ impl HostState {
             last_title: "Recto Studio".into(),
             init_error: None,
             log_fps: std::env::var_os("RECTO_LOG_FPS").is_some(),
+            log_frame_times: std::env::var_os("RECTO_LOG_FRAME_TIMES").is_some(),
+            pending_input_at: None,
             frame_count: 0,
             fps_window_start: Instant::now(),
         }
@@ -960,6 +983,17 @@ impl ApplicationHandler<UserEvent> for HostState {
 
         let response = egui_state.on_window_event(window, &event);
         if response.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+            if self.log_frame_times
+                && matches!(
+                    event,
+                    WindowEvent::CursorMoved { .. }
+                        | WindowEvent::MouseInput { .. }
+                        | WindowEvent::MouseWheel { .. }
+                        | WindowEvent::KeyboardInput { .. }
+                )
+            {
+                self.pending_input_at.get_or_insert_with(Instant::now);
+            }
             window.request_redraw();
         }
 
@@ -967,9 +1001,14 @@ impl ApplicationHandler<UserEvent> for HostState {
             let t_frame = Instant::now();
             self.repaint_at = None;
             let raw_input = egui_state.take_egui_input(window);
-            let mut full_output = self.ctx.run_ui(raw_input, |ui| {
-                self.app.render_ui_frame(ui);
-            });
+            let mut full_output = self
+                .ctx
+                .run_ui(raw_input, |ui| self.app.render_ui_frame(ui));
+            let after_ui = self.log_frame_times.then(Instant::now);
+            let pass_count = full_output.platform_output.num_completed_passes;
+            let discard_reasons = self
+                .log_frame_times
+                .then(|| std::mem::take(&mut full_output.platform_output.request_discard_reasons));
             egui_state.handle_platform_output(window, full_output.platform_output);
 
             if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
@@ -989,6 +1028,7 @@ impl ApplicationHandler<UserEvent> for HostState {
             let clipped = self
                 .ctx
                 .tessellate(full_output.shapes, full_output.pixels_per_point);
+            let before_submit = self.log_frame_times.then(Instant::now);
             if let Some(renderer) = &mut self.renderer {
                 if let Err(err) = renderer.render(
                     full_output.pixels_per_point,
@@ -1002,6 +1042,34 @@ impl ApplicationHandler<UserEvent> for HostState {
                 }
             }
             full_output.textures_delta.clear();
+            if let (Some(after_ui), Some(before_submit)) = (after_ui, before_submit) {
+                let end = Instant::now();
+                let input_ms = self.pending_input_at.take().map_or_else(
+                    || "-".to_owned(),
+                    |input| format!("{:.2}", end.duration_since(input).as_secs_f64() * 1000.0),
+                );
+                eprintln!(
+                    "[recto-frame] input_to_present_return_ms={input_ms} total_ms={:.2} ui_ms={:.2} prepare_ms={:.2} submit_present_ms={:.2}",
+                    end.duration_since(t_frame).as_secs_f64() * 1000.0,
+                    after_ui.duration_since(t_frame).as_secs_f64() * 1000.0,
+                    before_submit.duration_since(after_ui).as_secs_f64() * 1000.0,
+                    end.duration_since(before_submit).as_secs_f64() * 1000.0,
+                );
+                // Writing to a redirected log can stall the UI thread. Keep
+                // diagnostic output outside the measured render and present.
+                for (section, elapsed) in self.app.take_frame_timings() {
+                    eprintln!(
+                        "[recto-ui] {section} {:.2} ms",
+                        elapsed.as_secs_f64() * 1000.0
+                    );
+                }
+                if pass_count > 1 {
+                    eprintln!("[recto-layout] passes={pass_count}");
+                }
+                for cause in discard_reasons.into_iter().flatten() {
+                    eprintln!("[recto-layout] {}", cause.reason);
+                }
+            }
 
             if self.log_fps {
                 self.frame_count += 1;

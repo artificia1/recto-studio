@@ -164,7 +164,7 @@ pub fn generate_epub_bytes(
 
     let mut toc_links = Vec::new();
     let mut image_idx = 0usize;
-    let mut seen_images: HashMap<String, String> = HashMap::new();
+    let mut seen_images: HashMap<std::sync::Arc<str>, String> = HashMap::new();
 
     if options.fixed_layout {
         let w_px = (state.settings.width_mm * 96.0 / 25.4).round() as u32;
@@ -490,7 +490,7 @@ pub fn generate_epub_bytes(
 
 fn stage_epub_image(
     img: &ImageElement,
-    seen: &mut HashMap<String, String>,
+    seen: &mut HashMap<std::sync::Arc<str>, String>,
     counter: &mut usize,
     entries: &mut Vec<(String, Vec<u8>)>,
     manifest: &mut Vec<String>,
@@ -512,7 +512,7 @@ fn stage_epub_image(
         } else {
             ("jpg", "image/jpeg", bytes)
         }
-    } else if let Ok(disk) = std::fs::read(&img.src) {
+    } else if let Ok(disk) = std::fs::read(img.src.as_ref()) {
         ("png", "image/png", disk)
     } else {
         return None;

@@ -665,6 +665,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn embedded_image_sources_still_roundtrip_as_strings() {
+        use crate::model::types::ImageElement;
+        let source = "data:image/png;base64,AA==";
+        let image = ImageElement {
+            src: source.into(),
+            ..Default::default()
+        };
+        let serialized = serde_json::to_value(&image).unwrap();
+        assert_eq!(serialized["src"], source);
+        let restored: ImageElement = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.src.as_ref(), source);
+        assert!(std::sync::Arc::ptr_eq(&image.src, &image.clone().src));
+    }
+
+    #[test]
     fn failed_streaming_write_preserves_the_saved_file() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("project.recto");

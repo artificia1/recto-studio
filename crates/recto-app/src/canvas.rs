@@ -5,11 +5,11 @@ use recto_core::model::types::{
     CanvasElement, ImageElement, ProjectState, ShapeElement, Spread, TableElement, TextElement,
     VectorPathElement,
 };
-use recto_export::pdf_export::{export_document_to_pdf_from_spreads, PdfExportOptions};
+use recto_export::pdf_export::{PdfExportOptions, export_document_to_pdf_from_spreads};
 use recto_export::pdf_flatten::visit_pdf_page_previews_at_scale;
 use recto_layout::color::{encode_rgba_png, render_svg_to_rgba};
-use recto_layout::fonts::{decode_base64, FontManager};
-use recto_layout::story_layout::{layout_story_paragraphs, StoryLayoutOptions};
+use recto_layout::fonts::{FontManager, decode_base64};
+use recto_layout::story_layout::{StoryLayoutOptions, layout_story_paragraphs};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
@@ -376,16 +376,13 @@ fn decode_image_rgba(
     }
 
     let img = image::load_from_memory(&bytes).ok()?;
+    drop(bytes);
     let (iw, ih) = img.dimensions();
     if iw == 0 || ih == 0 {
         return None;
     }
     if let Some(limit) = raster_preview_limit {
-        let image = if iw > limit || ih > limit {
-            img.resize(limit, limit, image::imageops::FilterType::Triangle)
-        } else {
-            img
-        };
+        let image = downsample_raster_preview(img, limit.max(1));
         return Some((image.width(), image.height(), image.into_rgba8().into_raw()));
     }
     if let (Some(w), Some(h)) = (target_w_px, target_h_px) {
@@ -396,8 +393,55 @@ fn decode_image_rgba(
     }
 }
 
+fn downsample_raster_preview(img: image::DynamicImage, limit: u32) -> image::DynamicImage {
+    let (width, height) = img.dimensions();
+    let longest = width.max(height);
+    if longest <= limit {
+        return img;
+    }
+
+    // Whole source pixels form exact blocks at this scale. Integer averaging
+    // avoids the intermediate raster needed by the separable triangle filter.
+    let factor = longest / limit;
+    if factor > 1
+        && longest.is_multiple_of(limit)
+        && width.is_multiple_of(factor)
+        && height.is_multiple_of(factor)
+        && (!img.color().has_alpha()
+            || img
+                .as_rgba8()
+                .is_some_and(|rgba| rgba.pixels().all(|pixel| pixel.0[3] == 255)))
+    {
+        img.thumbnail_exact(width / factor, height / factor)
+    } else {
+        img.resize(limit, limit, image::imageops::FilterType::Triangle)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn raster_preview_averages_aligned_opaque_pixels_and_filters_alpha() {
+    let opaque = image::RgbaImage::from_fn(8, 4, |x, y| {
+        let v = if (x + y).is_multiple_of(2) { 0 } else { 255 };
+        image::Rgba([v, v, v, 255])
+    });
+    let preview = downsample_raster_preview(opaque.clone().into(), 2).into_rgba8();
+    assert_eq!(preview.dimensions(), (2, 1));
+    assert!(
+        preview
+            .pixels()
+            .all(|pixel| pixel.0 == [128, 128, 128, 255])
+    );
+
+    let mut transparent = opaque;
+    transparent.get_pixel_mut(0, 0).0[3] = 0;
+    let transparent = image::DynamicImage::from(transparent);
+    let expected = transparent.resize(2, 2, image::imageops::FilterType::Triangle);
+    assert_eq!(downsample_raster_preview(transparent, 2), expected);
+}
+
 fn draw_image_element(pixmap: &mut Pixmap, im: &ImageElement, ox: f64, oy: f64, px_per_mm: f64) {
-    let src = im.src.as_str();
+    let src = im.src.as_ref();
     let border_color = im.border_color.as_str();
     let border_width_mm = im.border_width_mm;
     let ex = im.x;
@@ -658,6 +702,17 @@ pub fn render_spread_pixmap(
         .spreads
         .get(spread_idx)
         .ok_or_else(|| format!("Spread index {spread_idx} out of range"))?;
+    render_spread_pixmap_for_spread(state, spread, fonts, dpi, pasteboard_hex, show_guides)
+}
+
+fn render_spread_pixmap_for_spread(
+    state: &ProjectState,
+    spread: &Spread,
+    fonts: &FontManager,
+    dpi: f64,
+    pasteboard_hex: &str,
+    show_guides: bool,
+) -> Result<Pixmap, String> {
     let geom = SpreadGeometry::for_spread(state, spread);
     let px_per_mm = (dpi / 25.4).clamp(1.0, 24.0);
     let width_px = ((geom.total_width_mm() * px_per_mm).ceil() as u32).clamp(16, 8192);
@@ -836,7 +891,23 @@ pub fn render_studio_canvas_png(
     pasteboard_hex: &str,
     show_guides: bool,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let pixmap = render_spread_pixmap(state, spread_idx, fonts, dpi, pasteboard_hex, show_guides)?;
+    let spread = state
+        .spreads
+        .get(spread_idx)
+        .ok_or_else(|| format!("Spread index {spread_idx} out of range"))?;
+    render_studio_spread_png(state, spread, fonts, dpi, pasteboard_hex, show_guides)
+}
+
+pub(crate) fn render_studio_spread_png(
+    state: &ProjectState,
+    spread: &Spread,
+    fonts: &FontManager,
+    dpi: f64,
+    pasteboard_hex: &str,
+    show_guides: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let pixmap =
+        render_spread_pixmap_for_spread(state, spread, fonts, dpi, pasteboard_hex, show_guides)?;
     let w = pixmap.width();
     let h = pixmap.height();
     let unpre = unpremultiply_pixmap(&pixmap);

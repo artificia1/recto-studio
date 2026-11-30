@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io::{Cursor, Write as _};
+use std::io::{Cursor, Seek, Write as _};
 
 use recto_core::model::types::{CanvasElement, ProjectState};
 use recto_core::preflight::run_editor_preflight;
@@ -50,6 +50,16 @@ pub fn export_print_package_zip(
     state: &ProjectState,
     fonts: &FontManager,
 ) -> Result<Vec<u8>, String> {
+    let mut output = Cursor::new(Vec::new());
+    write_print_package_zip(state, fonts, &mut output)?;
+    Ok(output.into_inner())
+}
+
+pub fn write_print_package_zip(
+    state: &ProjectState,
+    fonts: &FontManager,
+    output: impl std::io::Write + Seek,
+) -> Result<(), String> {
     let slug: String = state
         .settings
         .title
@@ -76,20 +86,18 @@ pub fn export_print_package_zip(
     };
     let pdf = export_document_to_pdf_bytes(state, &pdf_opts, fonts)?;
     let instructions = generate_instructions_report(state);
-    let recto_json = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
-
-    let mut cursor = Cursor::new(Vec::new());
     {
-        let mut zip = ZipWriter::new(&mut cursor);
+        let mut zip = ZipWriter::new(output);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
 
         zip.start_file(format!("{base_name}.pdf"), opts)
             .map_err(|e| e.to_string())?;
         zip.write_all(&pdf.bytes).map_err(|e| e.to_string())?;
+        drop(pdf);
 
         zip.start_file(format!("{base_name}.recto"), opts)
             .map_err(|e| e.to_string())?;
-        zip.write_all(&recto_json).map_err(|e| e.to_string())?;
+        serde_json::to_writer_pretty(&mut zip, state).map_err(|e| e.to_string())?;
 
         zip.start_file("Instructions.txt", opts)
             .map_err(|e| e.to_string())?;
@@ -141,5 +149,5 @@ pub fn export_print_package_zip(
         }
         zip.finish().map_err(|e| e.to_string())?;
     }
-    Ok(cursor.into_inner())
+    Ok(())
 }
