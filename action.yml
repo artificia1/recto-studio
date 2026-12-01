@@ -16,7 +16,7 @@ runs:
       working-directory: ${{ github.action_path }}
       run: |
         if [ ! -f target/release/recto ] && [ ! -f target/release/recto.exe ]; then
-          cargo build --release -p recto-cli
+          cargo build --locked --release -p recto-cli
         fi
     - name: Compile the publication
       id: compile

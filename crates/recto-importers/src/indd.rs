@@ -413,7 +413,8 @@ pub fn parse_indd_to_project_state(
                 side: "single".into(),
                 section: None,
             }],
-            elements: build_indd_elements(&metadata, "indd-preview-page", 210.0, 297.0, true).into(),
+            elements: build_indd_elements(&metadata, "indd-preview-page", 210.0, 297.0, true)
+                .into(),
             master_spread_id: None,
             detached_master_element_ids: None,
         });

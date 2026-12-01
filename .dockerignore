@@ -1,9 +1,6 @@
 **
 !Dockerfile
-!package.json
-!package-lock.json
-!tsconfig.json
-!src/
-!src/**
-!bin/
-!bin/**
+!Cargo.toml
+!Cargo.lock
+!crates/
+!crates/**

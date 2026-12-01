@@ -5,11 +5,11 @@ use recto_core::model::types::{
     CanvasElement, ImageElement, Layer, ProjectState, ShapeElement, Spread, TableElement,
     TextElement, VectorPathElement,
 };
-use recto_export::pdf_export::{PdfExportOptions, export_document_to_pdf_from_spreads};
+use recto_export::pdf_export::{export_document_to_pdf_from_spreads, PdfExportOptions};
 use recto_export::pdf_flatten::visit_pdf_page_previews_at_scale;
 use recto_layout::color::{encode_rgba_png, render_svg_to_rgba};
-use recto_layout::fonts::{FontManager, decode_base64};
-use recto_layout::story_layout::{StoryLayoutOptions, layout_story_paragraphs};
+use recto_layout::fonts::{decode_base64, FontManager};
+use recto_layout::story_layout::{layout_story_paragraphs, StoryLayoutOptions};
 use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
@@ -473,11 +473,9 @@ fn raster_preview_averages_aligned_opaque_pixels_and_filters_alpha() {
     });
     let preview = downsample_raster_preview(opaque.clone().into(), 2).into_rgba8();
     assert_eq!(preview.dimensions(), (2, 1));
-    assert!(
-        preview
-            .pixels()
-            .all(|pixel| pixel.0 == [128, 128, 128, 255])
-    );
+    assert!(preview
+        .pixels()
+        .all(|pixel| pixel.0 == [128, 128, 128, 255]));
 
     let mut transparent = opaque;
     transparent.get_pixel_mut(0, 0).0[3] = 0;

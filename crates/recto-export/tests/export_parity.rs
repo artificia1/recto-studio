@@ -279,7 +279,8 @@ fn make_rich_state() -> recto_core::model::types::ProjectState {
         CanvasElement::from(rect),
         CanvasElement::from(path),
         CanvasElement::from(table),
-    ].into();
+    ]
+    .into();
     state.spreads.truncate(1);
     state.spreads[0].pages.truncate(1);
     state
@@ -761,7 +762,8 @@ fn validates_pdfx1a_pdfx4_pdfua1_and_stage_fixtures_for_external_validators() {
             ],
         }),
         ..Default::default()
-    })].into();
+    })]
+    .into();
     let ms_pdf = export_document_to_pdf_bytes(&ms, &PdfExportOptions::default(), &fonts).unwrap();
     std::fs::write(out_dir.join("manuscript.pdf"), &ms_pdf.bytes).unwrap();
     let ms_epub = generate_epub_bytes(&ms, &EpubExportOptions::default(), &fonts).unwrap();

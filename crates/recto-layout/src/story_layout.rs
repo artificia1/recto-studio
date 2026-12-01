@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-use recto_core::layout::pagination::{Note, NotePlacement, footnote_columns};
+use recto_core::layout::pagination::{footnote_columns, Note, NotePlacement};
 use recto_core::model::types::{
     BaselineGridSettings, CanvasElement, CharacterStyle, DocumentSettings, Footnote, Page,
     ParagraphStyle, ProjectState, Spread, StoryContent, StoryParagraph, StoryRun, TableCell,

@@ -6442,7 +6442,7 @@ mod tests {
             // Deterministic noise makes the embedded PNG large enough to expose source copies.
             let mut seed = index + 1_u32;
             let mut pixels = vec![255; side * side * 4];
-            for pixel in pixels.chunks_exact_mut(4) {
+            for pixel in pixels.as_chunks_mut::<4>().0 {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
                 seed ^= seed << 5;
