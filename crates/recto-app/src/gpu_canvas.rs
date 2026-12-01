@@ -622,6 +622,17 @@ impl GpuRenderCache {
         std::thread::Builder::new()
             .name("recto-image-preview".into())
             .spawn(move || {
+                // Preview decoding competes with the editor on low-core-count PCs.
+                #[cfg(target_os = "windows")]
+                {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
+                    };
+                    // SAFETY: This pseudo-handle names the calling worker thread.
+                    let _ = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+                    };
+                }
                 while let Ok(job) = jobs.recv() {
                     let image = decode_canvas_image_rgba(
                         &job.key.source,
@@ -850,13 +861,21 @@ impl GpuRenderCache {
                     },
                 );
                 if let Some(previous) = replaced {
-                    // Other frames can share this source and still reference the old texture.
-                    self.element_draw = None;
+                    // Other frames can share this texture, but text and unrelated
+                    // artwork keep their recorded shapes.
+                    let texture_id = previous.texture.id();
+                    if let Some(draw) = &mut self.element_draw {
+                        draw.shapes.retain(|_, shapes| {
+                            !shapes.iter().any(|shape| {
+                                matches!(&shape.shape, egui::Shape::Mesh(mesh) if mesh.texture_id == texture_id)
+                            })
+                        });
+                    }
                     if self.translated_frame.as_ref().is_some_and(|frame| {
                         frame
                             .meshes
                             .iter()
-                            .any(|mesh| mesh.mesh.texture_id == previous.texture.id())
+                            .any(|mesh| mesh.mesh.texture_id == texture_id)
                     }) {
                         self.translated_frame = None;
                     }
@@ -3004,6 +3023,9 @@ mod tests {
             result,
         });
         assert!(artwork_sender.send(None).is_ok());
+        // Hold the new job in the queue so a second UI pass cannot complete it.
+        let (artwork_tasks, artwork_jobs) = std::sync::mpsc::sync_channel(1);
+        cache.artwork_worker = Some(artwork_tasks);
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_spread_gpu(
                 &ui.painter_at(viewport),
@@ -3020,11 +3042,12 @@ mod tests {
             cache.pending_artwork.as_ref().map(|job| job.spread),
             Some(session.state.active_spread_index)
         );
+        assert!(artwork_jobs.try_recv().is_ok());
         assert!(!cache.failed_artwork.contains(&obsolete_key));
     }
 
     #[test]
-    fn artwork_completion_invalidates_only_drag_meshes_using_replaced_texture() {
+    fn artwork_completion_invalidates_only_shapes_using_replaced_texture() {
         let ctx = egui::Context::default();
         let session = StudioSession::default();
         let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(100.0));
@@ -3078,9 +3101,28 @@ mod tests {
         assert!(cache.translated_frame.is_some());
         complete_image(&mut cache, 512);
         assert!(cache.translated_frame.is_some());
-        cache.translated_frame = Some(drag(cache.images[&key].texture.id()));
+        let previous_texture = cache.images[&key].texture.id();
+        cache.translated_frame = Some(drag(previous_texture));
+        let recorded_shape = |texture_id| egui::epaint::ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::Mesh(Arc::clone(&drag(texture_id).meshes[0].mesh)),
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        };
+        cache.element_draw = Some(ElementDrawCache {
+            view: drag(previous_texture).view,
+            shapes: HashMap::from([
+                ("image".to_owned(), vec![recorded_shape(previous_texture)]),
+                (
+                    "text".to_owned(),
+                    vec![recorded_shape(egui::TextureId::default())],
+                ),
+            ]),
+        });
         complete_image(&mut cache, 1024);
         assert!(cache.translated_frame.is_none());
+        let draw = cache.element_draw.unwrap();
+        assert!(!draw.shapes.contains_key("image"));
+        assert!(draw.shapes.contains_key("text"));
     }
 
     #[test]
