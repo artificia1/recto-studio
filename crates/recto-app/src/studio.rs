@@ -494,7 +494,7 @@ pub struct StudioSession {
     pub canvas_revision: u64,
     pub(crate) document_generation: u64,
     pub(crate) layout_revision: u64,
-    pub(crate) history_preserved_layout: Option<(u64, usize)>,
+    pub(crate) preserved_spread_layout: Option<(u64, usize)>,
 
     // Interactive dialog / panel buffers
     pub find_query: String,
@@ -578,7 +578,7 @@ impl StudioSession {
             canvas_revision: 1,
             document_generation: 0,
             layout_revision: 1,
-            history_preserved_layout: None,
+            preserved_spread_layout: None,
             find_query: String::new(),
             replace_text: String::new(),
             find_case_sensitive: false,
@@ -664,6 +664,11 @@ impl StudioSession {
     }
 
     pub fn commit_mutation(&mut self, msg: impl Into<String>) {
+        self.record_document_change(msg);
+        self.refresh_preflight();
+    }
+
+    fn record_document_change(&mut self, msg: impl Into<String>) {
         self.dirty = true;
         self.invalidate_layout();
         self.history.push(StudioSnapshot::capture(
@@ -671,7 +676,6 @@ impl StudioSession {
             self.history.current(),
             None,
         ));
-        self.refresh_preflight();
         self.status_message = msg.into();
     }
 
@@ -1070,7 +1074,21 @@ impl StudioSession {
         }
         if settings_changed {
             self.refresh_preflight();
-        } else if changed.len() <= 1 {
+        } else {
+            self.refresh_changed_spreads_preflight(&changed);
+        }
+        self.retain_selectable_frames();
+        self.invalidate_layout();
+        self.preserved_spread_layout =
+            preserve_layout.then_some((self.layout_revision, current_index));
+        self.dirty = true;
+        self.status_message = message.into();
+    }
+
+    /// Refresh findings for sorted, distinct spread indices, including after
+    /// history restores a document with fewer spreads.
+    fn refresh_changed_spreads_preflight(&mut self, changed: &[usize]) {
+        if changed.len() <= 1 {
             let removed = self
                 .preflight_issues
                 .partition_point(|issue| issue.spread_index < self.state.spreads.len());
@@ -1090,20 +1108,14 @@ impl StudioSession {
                     && changed.binary_search(&issue.spread_index).is_err()
             });
             self.preflight_issues.extend(
-                changed.into_iter().flat_map(|index| {
-                    recto_core::preflight::run_spread_preflight(&self.state, index)
-                }),
+                changed
+                    .iter()
+                    .flat_map(|&index| run_spread_preflight(&self.state, index)),
             );
             self.preflight_issues
                 .sort_by_key(|issue| issue.spread_index);
             self.preflight_errors = count_preflight_errors(&self.preflight_issues);
         }
-        self.retain_selectable_frames();
-        self.invalidate_layout();
-        self.history_preserved_layout =
-            preserve_layout.then_some((self.layout_revision, current_index));
-        self.dirty = true;
-        self.status_message = message.into();
     }
 
     pub fn replace_state(
@@ -2560,7 +2572,9 @@ impl StudioSession {
     }
 
     pub(crate) fn apply_linked_text_edit(&mut self, edit: LinkedTextEdit) {
+        let mut changed = Vec::with_capacity(edit.frames.len());
         for updated in edit.frames {
+            changed.push(updated.spread);
             let CanvasElement::Text(frame) =
                 &mut self.state.spreads[updated.spread].elements[updated.element]
             else {
@@ -2577,7 +2591,15 @@ impl StudioSession {
             frame.story_content = Some(content);
             frame.raw_story_text = raw;
         }
-        self.commit_mutation(format!("Updated text in {}.", edit.element_id));
+        changed.sort_unstable();
+        changed.dedup();
+        self.record_document_change(format!("Updated text in {}.", edit.element_id));
+        let active = self.state.active_spread_index;
+        self.preserved_spread_layout = changed
+            .binary_search(&active)
+            .is_err()
+            .then_some((self.layout_revision, active));
+        self.refresh_changed_spreads_preflight(&changed);
     }
 
     pub fn delete_selected(&mut self) -> usize {

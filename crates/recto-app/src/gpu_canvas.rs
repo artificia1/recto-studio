@@ -2,8 +2,8 @@ use crate::canvas::page_offset_mm;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::{
-    Arc,
     atomic::{AtomicU64, Ordering},
+    Arc,
 };
 
 use egui::{
@@ -16,17 +16,17 @@ use recto_core::model::types::{
 };
 use recto_layout::fonts::FontManager;
 use recto_layout::story_layout::{
-    StoryCompositionResult, StoryLayoutOptions, layout_story_paragraphs,
+    layout_story_paragraphs, StoryCompositionResult, StoryLayoutOptions,
 };
 
 use crate::canvas::{
-    SpreadGeometry, decode_canvas_image_rgba, element_is_selectable, element_is_visible,
-    element_z_index,
+    decode_canvas_image_rgba, element_is_selectable, element_is_visible, element_z_index,
+    SpreadGeometry,
 };
 use crate::font_bridge::egui_font_id_for_style;
 use crate::snap::SnapGuide;
 use crate::studio::StudioSession;
-use crate::theme_icons::{ACCENT_BLEED, ACCENT_MAGENTA, parse_color32, pasteboard_color};
+use crate::theme_icons::{parse_color32, pasteboard_color, ACCENT_BLEED, ACCENT_MAGENTA};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
 const CANVAS_OVERSCAN: f32 = 256.0;
@@ -145,6 +145,7 @@ struct CanvasMeshes {
     atlas_size: [usize; 2],
     coverage: Rect,
     meshes: Vec<CachedMesh>,
+    foreground: Vec<CachedMesh>,
 }
 
 struct TranslatedFrame {
@@ -875,15 +876,16 @@ pub fn spread_transform(
     pan_px: [f32; 2],
 ) -> (SpreadGeometry, f32, Pos2) {
     let geom = SpreadGeometry::for_spread(state, spread);
-    let fit_scale = ((canvas_rect.width() - 64.0).max(120.0) / geom.total_width_mm() as f32)
-        .min((canvas_rect.height() - 64.0).max(120.0) / geom.total_height_mm() as f32)
-        .max(0.4);
+    let content = canvas_content_rect(canvas_rect);
+    let padding = 64.0_f32.min(content.width().min(content.height()).max(1.0) * 0.25);
+    let fit_scale = ((content.width() - padding).max(1.0) / geom.total_width_mm() as f32)
+        .min((content.height() - padding).max(1.0) / geom.total_height_mm() as f32);
     let px_per_mm = fit_scale * zoom;
     let total_w = geom.total_width_mm() as f32 * px_per_mm;
     let total_h = geom.total_height_mm() as f32 * px_per_mm;
     let origin = Pos2::new(
-        canvas_rect.center().x - total_w * 0.5 + pan_px[0],
-        canvas_rect.center().y - total_h * 0.5 + pan_px[1],
+        content.center().x - total_w * 0.5 + pan_px[0],
+        content.center().y - total_h * 0.5 + pan_px[1],
     );
     (geom, px_per_mm, origin)
 }
@@ -947,13 +949,13 @@ pub fn paint_spread_gpu(
         generation,
         session.state.active_spread_index,
     );
-    if session.history_preserved_layout == Some((epoch.0, epoch.2))
+    if session.preserved_spread_layout == Some((epoch.0, epoch.2))
         && cache.story_epoch.is_some_and(|(revision, font, spread)| {
             revision.checked_add(1) == Some(epoch.0) && (font, spread) == (epoch.1, epoch.2)
         })
     {
-        // Only the visible spread was verified unchanged. A recent spread
-        // might be part of the history operation, so discard those previews.
+        // Only the visible spread was verified unchanged. Drop other previews
+        // so they cannot reuse text from before this edit.
         cache.story_epoch = Some(epoch);
         cache.recent_spreads.clear();
         if let Some(worker) = &cache.story_worker {
@@ -1070,6 +1072,7 @@ pub fn paint_spread_gpu(
                 atlas_size,
                 coverage,
                 meshes: record_canvas_meshes(ctx, layer, view.pixels_per_point),
+                foreground: Vec::new(),
             });
         }
         if let Some(paper) = &cache.paper_meshes {
@@ -1114,6 +1117,13 @@ pub fn paint_spread_gpu(
             // viewport leaves that area, record the newly revealed artwork.
             let coverage = content_rect.expand(CANVAS_OVERSCAN);
             let recorder = Painter::new(ctx.clone(), layer, coverage);
+            let foreground = live_element.map(|_| {
+                let layer = egui::LayerId::new(
+                    egui::Order::Background,
+                    egui::Id::unique("recto_canvas_foreground"),
+                );
+                Painter::new(ctx.clone(), layer, coverage)
+            });
             paint_spread_content(
                 ctx,
                 &recorder,
@@ -1121,10 +1131,13 @@ pub fn paint_spread_gpu(
                 session,
                 cache,
                 spread,
-                live_element,
+                live_element.zip(foreground.as_ref()),
             );
             trace("record artwork");
             let meshes = record_canvas_meshes(ctx, layer, view.pixels_per_point);
+            let foreground = foreground.map_or_else(Vec::new, |recorder| {
+                record_canvas_meshes(ctx, recorder.layer_id(), view.pixels_per_point)
+            });
             trace("tessellate artwork");
             let atlas_size = ctx.fonts(|fonts| fonts.font_image_size());
             cache.canvas_meshes = Some(CanvasMeshes {
@@ -1132,6 +1145,7 @@ pub fn paint_spread_gpu(
                 atlas_size,
                 coverage,
                 meshes,
+                foreground,
             });
         }
         if let Some(cached) = &cache.canvas_meshes {
@@ -1159,7 +1173,7 @@ pub fn paint_spread_gpu(
                     element,
                     &to_page_pos,
                     scale,
-                    view,
+                    view.clone(),
                     motion == CanvasMotion::LayoutPreview,
                 );
             } else {
@@ -1172,6 +1186,12 @@ pub fn paint_spread_gpu(
                     &to_page_pos,
                     scale,
                 );
+            }
+        }
+        if let Some(cached) = &cache.canvas_meshes {
+            if !cached.foreground.is_empty() {
+                let delta = Vec2::from(view.pan) - Vec2::from(cached.view.pan);
+                paint_cached_meshes(painter, canvas_rect, &cached.foreground, delta);
             }
         }
     }
@@ -1201,6 +1221,9 @@ pub(crate) fn paint_cached_meshes<'a>(
     delta: Vec2,
 ) {
     let source_view = viewport.intersect(painter.clip_rect()).translate(-delta);
+    if !source_view.is_positive() {
+        return;
+    }
     painter.ctx().graphics_mut(|layers| {
         let list = layers.entry(painter.layer_id());
         let start = list.next_idx();
@@ -1541,7 +1564,7 @@ fn paint_spread_content(
     session: &StudioSession,
     cache: &mut GpuRenderCache,
     spread: &Spread,
-    skip_element: Option<&str>,
+    split_at: Option<(&str, &Painter)>,
 ) {
     let (geom, px_per_mm, origin) = spread_transform(
         canvas_rect,
@@ -1567,8 +1590,12 @@ fn paint_spread_content(
 
     #[cfg(test)]
     let measure = cache.measure_canvas_stages;
+    let mut painter = painter;
     for el in ordered {
-        if Some(el.id()) == skip_element {
+        if let Some((_, foreground)) = split_at.filter(|(id, _)| *id == el.id()) {
+            // Only the moving frame is drawn live. Keep the surrounding meshes
+            // in their original order, including frames with the same z-index.
+            painter = foreground;
             continue;
         }
         let page_x = page_offset_mm(spread, session.state.settings.width_mm, el.page_id());
@@ -2405,6 +2432,85 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dragging_preserves_the_paint_order_of_overlapping_frames() {
+        let ctx = egui::Context::default();
+        let mut session = StudioSession::default();
+        let spread = session.active_spread_mut().unwrap();
+        spread.master_spread_id = None;
+        let colors = [
+            Color32::from_rgb(0x34, 0x56, 0x98),
+            Color32::from_rgb(0x39, 0x91, 0x67),
+            Color32::from_rgb(0x93, 0x58, 0x2c),
+        ];
+        spread.elements = ["below", "moving", "above"]
+            .into_iter()
+            .zip(colors)
+            .map(|(id, color)| {
+                CanvasElement::from(ShapeElement {
+                    id: id.into(),
+                    page_id: spread.pages[0].id.clone(),
+                    x: 60.0,
+                    y: 60.0,
+                    width: 50.0,
+                    height: 40.0,
+                    shape_kind: "rectangle".into(),
+                    opacity: 1.0,
+                    fill_color: format!("#{:02x}{:02x}{:02x}", color.r(), color.g(), color.b()),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        session.select_single(Some("moving"));
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
+        let mut cache = GpuRenderCache::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_spread_gpu(
+                &ui.painter_at(canvas),
+                canvas,
+                &session,
+                &mut cache,
+                session.active_spread().unwrap(),
+                None,
+                CanvasMotion::Move,
+            );
+        });
+        output.textures_delta.clear();
+        let actual: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Mesh(mesh) = &shape.shape else {
+                    return None;
+                };
+                colors
+                    .into_iter()
+                    .find(|color| mesh.vertices.iter().any(|vertex| vertex.color == *color))
+            })
+            .collect();
+        assert_eq!(actual, colors);
+    }
+
+    #[test]
+    fn fit_centers_the_spread_inside_the_rulers_even_for_large_pages() {
+        let mut session = StudioSession::default();
+        session.state.settings.width_mm = 1000.0;
+        session.state.settings.height_mm = 1000.0;
+        let spread = session.active_spread().unwrap();
+        for size in [Vec2::new(320.0, 240.0), Vec2::new(960.0, 600.0)] {
+            let canvas = Rect::from_min_size(Pos2::new(30.0, 50.0), size);
+            let content = canvas_content_rect(canvas);
+            let (geom, scale, origin) =
+                spread_transform(canvas, &session.state, spread, 1.0, [0.0; 2]);
+            let fitted = Rect::from_min_size(
+                origin,
+                Vec2::new(geom.total_width_mm() as f32, geom.total_height_mm() as f32) * scale,
+            );
+            assert!(content.contains_rect(fitted));
+            assert!(content.center().distance(fitted.center()) < 0.01);
+        }
+    }
+
+    #[test]
     fn ruler_markers_point_to_the_canvas_and_disappear_outside_it() {
         let ctx = egui::Context::default();
         let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(500.0, 400.0));
@@ -2872,17 +2978,15 @@ mod tests {
             pending: [(old_epoch, "obsolete".to_owned())].into(),
             ticket: Arc::new(AtomicU64::new(0)),
         });
-        assert!(
-            story_sender
-                .send(PreparedStory {
-                    epoch: old_epoch,
-                    ticket: 0,
-                    frame_id: "obsolete".to_owned(),
-                    size: (0, 0),
-                    comp: None,
-                })
-                .is_ok()
-        );
+        assert!(story_sender
+            .send(PreparedStory {
+                epoch: old_epoch,
+                ticket: 0,
+                frame_id: "obsolete".to_owned(),
+                size: (0, 0),
+                comp: None,
+            })
+            .is_ok());
         cache.canvas_meshes = Some(meshes);
         cache.receive_story();
         assert!(cache.canvas_meshes.is_none());

@@ -5,7 +5,7 @@ use egui::{
 use recto_core::appearance::{Accent, ButtonStyle, PasteboardTone, Theme};
 use recto_core::export::imposition::plan_imposition;
 use recto_core::model::types::{
-    page_preset_dimension, CanvasElement, PagePreset, Spread, SpreadElements,
+    page_preset_dimension, CanvasElement, FontAsset, PagePreset, Spread, SpreadElements,
 };
 use recto_core::persistence::RecoveryJournal;
 use recto_core::story::plain_story;
@@ -59,6 +59,73 @@ struct CanvasTextEdit {
     id: String,
     text: String,
     focus: bool,
+}
+
+fn zoom_canvas_at(session: &mut StudioSession, factor: f32, anchor: Vec2) {
+    let old_zoom = session.zoom;
+    let new_zoom = (old_zoom * factor).clamp(0.2, 6.0);
+    let adjustment = 1.0 - new_zoom / old_zoom;
+    session.pan_px[0] += (anchor.x - session.pan_px[0]) * adjustment;
+    session.pan_px[1] += (anchor.y - session.pan_px[1]) * adjustment;
+    session.zoom = new_zoom;
+}
+
+fn typeface_picker(
+    ui: &mut egui::Ui,
+    id: &str,
+    width: f32,
+    family: &mut String,
+    embedded: &[FontAsset],
+) -> (bool, egui::Response) {
+    let selected = family.split(',').next().unwrap_or("").trim();
+    let mut choice = None;
+    let response = egui::ComboBox::from_id_salt(id)
+        .width(width)
+        .height(260.0)
+        .truncate()
+        .selected_text(if selected.is_empty() {
+            "Default"
+        } else {
+            selected
+        })
+        .show_ui(ui, |ui| {
+            for (name, value) in [
+                ("Georgia", "Georgia, serif"),
+                ("Times New Roman", "Times New Roman, serif"),
+                ("Inter", "Inter, sans-serif"),
+                ("Arial", "Arial, sans-serif"),
+                ("Consolas", "Consolas, monospace"),
+            ] {
+                if ui
+                    .selectable_label(family.as_str() == value, name)
+                    .clicked()
+                {
+                    choice = Some(value);
+                }
+            }
+            if !embedded.is_empty() {
+                ui.separator();
+                ui.weak("Embedded fonts");
+                for font in embedded {
+                    if ui
+                        .selectable_label(family.as_str() == font.family, &font.family)
+                        .clicked()
+                    {
+                        choice = Some(font.family.as_str());
+                    }
+                }
+            }
+        })
+        .response;
+    let changed = choice.is_some_and(|choice| {
+        if family.as_str() == choice {
+            return false;
+        }
+        family.clear();
+        family.push_str(choice);
+        true
+    });
+    (changed, response)
 }
 
 struct ProjectLoad {
@@ -229,6 +296,7 @@ pub struct StudioApp {
     inline_edit_id: Option<String>,
     pending_control_edit: Option<&'static str>,
     show_spread_overview: bool,
+    show_inspector: bool,
     reveal_overview_spread: bool,
     canvas_text_edit: Option<CanvasTextEdit>,
     process_ink_percent: [u8; 4],
@@ -280,6 +348,7 @@ impl StudioApp {
             inline_edit_id: None,
             pending_control_edit: None,
             show_spread_overview: false,
+            show_inspector: true,
             reveal_overview_spread: false,
             canvas_text_edit: None,
             process_ink_percent: [0, 0, 0, 100],
@@ -873,6 +942,16 @@ impl StudioApp {
                     }
                     ui.menu_button("View", |ui| {
                         if ui
+                            .selectable_label(self.show_inspector, "Inspector")
+                            .clicked()
+                        {
+                            self.show_inspector = !self.show_inspector;
+                            if self.show_inspector {
+                                self.properties_target = None;
+                            }
+                            ui.close();
+                        }
+                        if ui
                             .selectable_label(self.session.pdf_proof_mode, "PDF Proof")
                             .clicked()
                         {
@@ -983,21 +1062,20 @@ impl StudioApp {
 
                     let Some(el) = sel_el else {
                         let s = &self.session.state.settings;
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "DOCUMENT  •  {:.1} × {:.1} mm  •  Bleed {:.1} mm  •  Margins {:.0}/{:.0}/{:.0}/{:.0} mm  •  Cols: {}",
-                                s.width_mm,
-                                s.height_mm,
-                                s.bleed_mm,
-                                s.margins.top_mm,
-                                s.margins.outside_mm,
-                                s.margins.bottom_mm,
-                                s.margins.inside_mm,
-                                s.column_count
-                            ))
-                            .size(11.0)
-                            .color(ui.visuals().weak_text_color()),
-                        );
+                        ui.strong(format!("{} × {} mm", s.width_mm, s.height_mm));
+                        ui.separator();
+                        ui.weak(format!("Bleed {:.1} mm", s.bleed_mm));
+                        ui.separator();
+                        ui.weak(format!("{} columns", s.column_count));
+                        ui.separator();
+                        ui.weak(format!(
+                            "Margins {:.0}/{:.0}/{:.0}/{:.0} mm",
+                            s.margins.top_mm,
+                            s.margins.outside_mm,
+                            s.margins.bottom_mm,
+                            s.margins.inside_mm
+                        ))
+                        .on_hover_text("Top / outside / bottom / inside");
                         return;
                     };
 
@@ -1025,12 +1103,16 @@ impl StudioApp {
                             .speed(0.4)
                             .max_decimals(2)
                             .update_while_editing(false)
+                            .clip_text(true)
                             .prefix(label)
                             .suffix(" mm");
                         if dimension {
                             field = field.range(4.0..=1000.0).clamp_existing_to_range(false);
                         }
-                        geom_changed |= ui.add(field).on_hover_text(help).changed();
+                        geom_changed |= ui
+                            .add_sized([79.0, ui.spacing().interact_size.y], field)
+                            .on_hover_text(help)
+                            .changed();
                     }
 
                     if let CanvasElement::Text(t) = el {
@@ -1043,25 +1125,18 @@ impl StudioApp {
                         let mut gutter = t.column_gutter_mm;
                         let mut typo_changed = false;
 
-                        egui::ComboBox::from_id_salt("ctrl_font_combo")
-                            .width(120.0)
-                            .selected_text(
-                                font_fam.split(',').next().unwrap_or("Georgia").trim(),
-                            )
-                            .show_ui(ui, |ui| {
-                                for fam in [
-                                    "Georgia, serif",
-                                    "Times New Roman, serif",
-                                    "Inter, sans-serif",
-                                    "Arial, sans-serif",
-                                    "Consolas, monospace",
-                                ] {
-                                    if ui.selectable_label(font_fam == fam, fam).clicked() {
-                                        font_fam = fam.into();
-                                        typo_changed = true;
-                                    }
-                                }
-                            });
+                        let (family_changed, _) = typeface_picker(
+                            ui,
+                            "ctrl_font_combo",
+                            120.0,
+                            &mut font_fam,
+                            self.session
+                                .state
+                                .embedded_fonts
+                                .as_deref()
+                                .unwrap_or_default(),
+                        );
+                        typo_changed |= family_changed;
 
                         typo_changed |= ui
                             .add(
@@ -1073,7 +1148,11 @@ impl StudioApp {
                                     .suffix(" pt"),
                             )
                             .changed();
-                        ui.label(egui::RichText::new("Lead").size(11.0).color(ui.visuals().weak_text_color()));
+                        ui.label(
+                            egui::RichText::new("Lead")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
                         typo_changed |= ui
                             .add(
                                 egui::DragValue::new(&mut lh)
@@ -1083,13 +1162,29 @@ impl StudioApp {
                                     .clamp_existing_to_range(false),
                             )
                             .changed();
-                        for (lbl, al) in [("L", "left"), ("C", "center"), ("R", "right"), ("J", "justify")] {
-                            if ui.selectable_label(align == al, lbl).clicked() {
-                                align = al.into();
-                                typo_changed = true;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            for (label, value, help) in [
+                                ("L", "left", "Align left"),
+                                ("C", "center", "Center text"),
+                                ("R", "right", "Align right"),
+                                ("J", "justify", "Justify text"),
+                            ] {
+                                if ui
+                                    .selectable_label(align == value, label)
+                                    .on_hover_text(help)
+                                    .clicked()
+                                {
+                                    align = value.into();
+                                    typo_changed = true;
+                                }
                             }
-                        }
-                        ui.label(egui::RichText::new("Cols").size(11.0).color(ui.visuals().weak_text_color()));
+                        });
+                        ui.label(
+                            egui::RichText::new("Cols")
+                                .size(11.0)
+                                .color(ui.visuals().weak_text_color()),
+                        );
                         typo_changed |= ui
                             .add(
                                 egui::DragValue::new(&mut cols)
@@ -1100,7 +1195,11 @@ impl StudioApp {
                             .changed();
 
                         if cols > 1 {
-                            ui.label(egui::RichText::new("Gutter").size(11.0).color(ui.visuals().weak_text_color()));
+                            ui.label(
+                                egui::RichText::new("Gutter")
+                                    .size(11.0)
+                                    .color(ui.visuals().weak_text_color()),
+                            );
                             typo_changed |= ui
                                 .add(
                                     egui::DragValue::new(&mut gutter)
@@ -1242,6 +1341,7 @@ impl StudioApp {
                     );
                     if sw_resp.clicked() {
                         self.session.right_tab = RightTab::Swatches;
+                        self.show_inspector = true;
                     } else if sw_resp.secondary_clicked() {
                         self.session.swap_swatches();
                     }
@@ -1293,33 +1393,61 @@ impl StudioApp {
             .min_size(230.0)
             .max_size(dock_width)
             .show(ui, |ui| {
+                let primary = if ui.available_width() >= 260.0 {
+                    &[RightTab::Properties, RightTab::Styles, RightTab::Pages, RightTab::Layers][..]
+                } else {
+                    &[RightTab::Properties, RightTab::Styles, RightTab::Pages][..]
+                };
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    const PRIMARY: [RightTab; 6] = [RightTab::Properties, RightTab::Styles, RightTab::Pages, RightTab::Layers, RightTab::Links, RightTab::Setup];
-                    for tab in PRIMARY {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    for &tab in primary {
                         let sel = self.session.right_tab == tab;
-                        let accent = ui.visuals().selection.stroke.color;
-                        let text = if sel { accent } else { ui.visuals().weak_text_color() };
-                        let btn = egui::Button::new(egui::RichText::new(tab.label()).size(11.0).color(text))
-                            .frame(false);
+                        let btn = egui::Button::selectable(sel, tab.label());
                         let response = ui.add(btn);
-                        if sel {
-                            ui.painter().hline(response.rect.x_range(), response.rect.bottom(), Stroke::new(1.5, accent));
-                        }
                         if response.clicked() {
                             self.session.right_tab = tab;
                         }
                     }
                     let active = self.session.right_tab;
-                    let label = if PRIMARY.contains(&active) { "More" } else { active.label() };
-                    ui.menu_button(label, |ui| {
-                        for tab in RightTab::ALL.into_iter().filter(|tab| !PRIMARY.contains(tab)) {
-                            if ui.selectable_label(active == tab, tab.label()).clicked() {
-                                self.session.right_tab = tab;
-                                ui.close();
-                            }
-                        }
+                    let label = egui::RichText::new("Panels").color(if primary.contains(&active) {
+                        ui.visuals().text_color()
+                    } else {
+                        ui.visuals().selection.stroke.color
                     });
+                    ui.menu_button(label, |ui| {
+                        for (group, tabs) in [
+                            ("Document", &[
+                                (RightTab::Layers, "Layers"),
+                                (RightTab::Links, "Artwork and font links"),
+                                (RightTab::Setup, "Document setup"),
+                                (RightTab::Swatches, "Swatches"),
+                            ][..]),
+                            ("Publishing", &[
+                                (RightTab::Book, "Book"),
+                                (RightTab::DataMerge, "Data merge"),
+                                (RightTab::Translation, "Translation"),
+                                (RightTab::References, "References"),
+                            ][..]),
+                            ("Production", &[
+                                (RightTab::Preflight, "Preflight"),
+                                (RightTab::Proof, "Proof"),
+                                (RightTab::Accessibility, "PDF accessibility"),
+                            ][..]),
+                            ("Workflow", &[
+                                (RightTab::Scripts, "Scripts"),
+                                (RightTab::Collab, "Collaboration"),
+                            ][..]),
+                        ] {
+                            ui.weak(group);
+                            for &(tab, name) in tabs.iter().filter(|(tab, _)| !primary.contains(tab)) {
+                                if ui.selectable_label(active == tab, name).clicked() {
+                                    self.session.right_tab = tab;
+                                    ui.close();
+                                }
+                            }
+                            ui.add_space(3.0);
+                        }
+                    }).response.on_hover_text(if primary.contains(&active) { "More panels" } else { active.label() });
                 });
                 ui.add_space(6.0);
                 ui.separator();
@@ -1511,13 +1639,9 @@ impl StudioApp {
         });
         let Some(el) = selected else {
             let settings = &self.session.state.settings;
-            ui.add_space(18.0);
-            ui.vertical_centered(|ui| {
-                ui.strong("No element selected");
-                ui.label("Select a frame or shape on the spread to edit its properties.");
-            });
-            ui.add_space(16.0);
-            ui.strong("Document summary");
+            ui.add_space(6.0);
+            ui.heading("Document summary");
+            ui.add_space(4.0);
             let facts = [
                 (
                     "Page size",
@@ -1541,16 +1665,28 @@ impl StudioApp {
                     ),
                 ),
             ];
-            for (label, value) in facts {
-                ui.horizontal(|ui| {
-                    ui.add_sized([82.0, 18.0], egui::Label::new(label).truncate());
-                    ui.add_sized(
-                        [ui.available_width(), 18.0],
-                        egui::Label::new(egui::RichText::new(&value).weak()).truncate(),
-                    )
-                    .on_hover_text(value);
+            egui::Frame::new()
+                .fill(ui.visuals().faint_bg_color)
+                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                .corner_radius(6)
+                .inner_margin(10)
+                .show(ui, |ui| {
+                    for (label, value) in facts {
+                        ui.horizontal(|ui| {
+                            ui.add_sized(
+                                [76.0, 20.0],
+                                egui::Label::new(egui::RichText::new(label).weak()).truncate(),
+                            );
+                            ui.add_sized(
+                                [ui.available_width(), 20.0],
+                                egui::Label::new(egui::RichText::new(&value).strong()).truncate(),
+                            )
+                            .on_hover_text(value);
+                        });
+                    }
                 });
-            }
+            ui.add_space(9.0);
+            ui.weak("Select a frame or shape to edit its properties.");
             return;
         };
         let sp_idx = self.session.state.active_spread_index;
@@ -1583,7 +1719,7 @@ impl StudioApp {
         ui.add_space(4.0);
         let edit_story = ui
             .horizontal_wrapped(|ui| {
-                ui.strong(kind).on_hover_text(&sel_id);
+                ui.heading(kind).on_hover_text(&sel_id);
                 is_text && ui.button("Edit Story…").clicked()
             })
             .inner;
@@ -1598,7 +1734,7 @@ impl StudioApp {
         ui.separator();
         ui.strong("Transform · mm");
         let mut geometry_changed = false;
-        let available_width = ui.available_width();
+        let available_width = ui.available_width() - 16.0;
         let spacing = ui.spacing().item_spacing.x;
         let label_width = 44.0;
         let minimum_field = 43.0;
@@ -1617,29 +1753,36 @@ impl StudioApp {
             ("Width", &mut w, true),
             ("Height", &mut h, true),
         ];
-        for row in fields.chunks_mut(fields_per_row) {
-            ui.horizontal(|ui| {
-                for (label, value, dimension) in row {
-                    let row_height = ui.spacing().interact_size.y;
-                    let label = ui.add_sized(
-                        [label_width, row_height],
-                        egui::Label::new(*label).truncate(),
-                    );
-                    let mut control = egui::DragValue::new(&mut **value)
-                        .speed(0.25)
-                        .update_while_editing(false)
-                        .clip_text(true)
-                        .max_decimals(2);
-                    if *dimension {
-                        control = control.range(4.0..=1000.0).clamp_existing_to_range(false);
-                    }
-                    geometry_changed |= ui
-                        .add_sized([field_width, row_height], control)
-                        .labelled_by(label.id)
-                        .changed();
+        egui::Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .corner_radius(5)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                for row in fields.chunks_mut(fields_per_row) {
+                    ui.horizontal(|ui| {
+                        for (label, value, dimension) in row {
+                            let row_height = ui.spacing().interact_size.y;
+                            let label = ui.add_sized(
+                                [label_width, row_height],
+                                egui::Label::new(egui::RichText::new(*label).weak()).truncate(),
+                            );
+                            let mut control = egui::DragValue::new(&mut **value)
+                                .speed(0.25)
+                                .update_while_editing(false)
+                                .clip_text(true)
+                                .max_decimals(2);
+                            if *dimension {
+                                control =
+                                    control.range(4.0..=1000.0).clamp_existing_to_range(false);
+                            }
+                            geometry_changed |= ui
+                                .add_sized([field_width, row_height], control)
+                                .labelled_by(label.id)
+                                .changed();
+                        }
+                    });
                 }
             });
-        }
         if geometry_changed && self.session.resize_selected_live_mm(x, y, w, h) {
             self.record_control_edit(ui, "Updated geometry.");
         }
@@ -1647,7 +1790,7 @@ impl StudioApp {
         let opacity_changed = ui
             .scope(|ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 58.0).clamp(42.0, 170.0);
-                ui.label("Opacity");
+                let label = ui.label("Opacity");
                 ui.add(
                     egui::Slider::new(&mut opacity, 0.0..=100.0)
                         .clamping(egui::SliderClamping::Edits)
@@ -1655,6 +1798,7 @@ impl StudioApp {
                         .suffix("%")
                         .fixed_decimals(0),
                 )
+                .labelled_by(label.id)
                 .changed()
             })
             .inner;
@@ -1829,6 +1973,59 @@ impl StudioApp {
         else {
             return;
         };
+        let mut family = frame.font_family.clone();
+        let mut size = frame.font_size_pt;
+        let mut leading = frame.line_height;
+        let mut typography_changed = false;
+        Self::properties_section(ui, "Typography");
+        egui::Grid::new("frame_typography")
+            .num_columns(2)
+            .show(ui, |ui| {
+                let label = ui.label("Typeface");
+                let width = (ui.available_width() - 68.0).clamp(76.0, 170.0);
+                let (family_changed, response) = typeface_picker(
+                    ui,
+                    "frame_typeface",
+                    width,
+                    &mut family,
+                    self.session
+                        .state
+                        .embedded_fonts
+                        .as_deref()
+                        .unwrap_or_default(),
+                );
+                typography_changed |= family_changed;
+                response.labelled_by(label.id);
+                ui.end_row();
+                for (label, control) in [
+                    (
+                        "Size",
+                        egui::DragValue::new(&mut size)
+                            .range(4.0..=180.0)
+                            .speed(0.25)
+                            .suffix(" pt"),
+                    ),
+                    (
+                        "Line spacing",
+                        egui::DragValue::new(&mut leading)
+                            .range(0.8..=3.0)
+                            .speed(0.02)
+                            .suffix(" ×"),
+                    ),
+                ] {
+                    let label = ui.label(label);
+                    typography_changed |= ui
+                        .add_sized(
+                            [72.0, 22.0],
+                            control
+                                .update_while_editing(false)
+                                .clamp_existing_to_range(false),
+                        )
+                        .labelled_by(label.id)
+                        .changed();
+                    ui.end_row();
+                }
+            });
         Self::properties_section(ui, "Text layout");
         let mut columns = frame.columns;
         let mut gutter = frame.column_gutter_mm;
@@ -1872,7 +2069,7 @@ impl StudioApp {
             });
         let previous = frame.prev_frame_id.clone();
         let next = frame.next_frame_id.clone();
-        if changed {
+        if changed || typography_changed {
             if let Some(CanvasElement::Text(frame)) =
                 self.session.active_spread_mut().and_then(|spread| {
                     spread
@@ -1884,8 +2081,21 @@ impl StudioApp {
                 frame.columns = columns;
                 frame.column_gutter_mm = gutter;
                 frame.padding_mm = inset;
+                if typography_changed {
+                    frame.font_family = family;
+                    frame.font_size_pt = size;
+                    frame.line_height = leading;
+                    frame.paragraph_style_id = None;
+                }
             }
-            self.record_control_edit(ui, "Updated text frame.");
+            self.record_control_edit(
+                ui,
+                if typography_changed {
+                    "Updated typography."
+                } else {
+                    "Updated text frame."
+                },
+            );
         }
         Self::properties_section(ui, "Text thread");
         if let Some(source) = self.thread_source.as_deref() {
@@ -3217,15 +3427,11 @@ impl StudioApp {
                     let (scroll, zoom_delta, horizontal) =
                         ctx.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers.shift));
                     if (zoom_delta - 1.0).abs() > 1e-3 {
-                        let old_zoom = self.session.zoom;
-                        let new_zoom = (old_zoom * zoom_delta).clamp(0.2, 6.0);
-                        if let Some(pointer) = mouse_pos {
-                            let relative = pointer - rect.center();
-                            let scale = 1.0 - new_zoom / old_zoom;
-                            self.session.pan_px[0] += (relative.x - self.session.pan_px[0]) * scale;
-                            self.session.pan_px[1] += (relative.y - self.session.pan_px[1]) * scale;
-                        }
-                        self.session.zoom = new_zoom;
+                        let anchor = mouse_pos.map_or_else(
+                            || Vec2::from(self.session.pan_px),
+                            |pointer| pointer - content_rect.center(),
+                        );
+                        zoom_canvas_at(&mut self.session, zoom_delta, anchor);
                     } else if horizontal && scroll.x == 0.0 {
                         self.session.pan_px[0] += scroll.y;
                     } else {
@@ -3326,7 +3532,17 @@ impl StudioApp {
                         let (mx, my) = pos_to_mm(pos);
                         match self.session.tool {
                             ToolMode::Zoom => {
-                                self.session.zoom = (self.session.zoom * 1.25).clamp(0.2, 6.0);
+                                let factor = if ctx.input(|input| input.modifiers.alt) {
+                                    0.8
+                                } else {
+                                    1.25
+                                };
+                                zoom_canvas_at(
+                                    &mut self.session,
+                                    factor,
+                                    pos - content_rect.center(),
+                                );
+                                ctx.request_repaint();
                             }
                             ToolMode::Pen => {
                                 let _ = self.session.add_pen_path(mx, my);
@@ -4468,6 +4684,7 @@ impl StudioApp {
                         .clicked()
                     {
                         self.session.right_tab = RightTab::Preflight;
+                        self.show_inspector = true;
                     }
                     ui.separator();
                     ui.label(egui::RichText::new(self.session.tool.label()).size(11.0));
@@ -4486,7 +4703,9 @@ impl StudioApp {
 
         self.render_tool_palette(ui);
         log_section("status and tools");
-        self.render_right_inspector(ui);
+        if self.show_inspector {
+            self.render_right_inspector(ui);
+        }
         log_section("inspector");
         self.render_center_canvas(&ctx, ui);
         self.render_modals(&ctx);
@@ -4522,6 +4741,19 @@ mod tests {
         let mut output = ctx.run_ui(desktop_input(), |ui| app.render_ui_frame(ui));
         output.textures_delta.clear();
         output
+    }
+
+    #[test]
+    fn canvas_zoom_keeps_the_panned_anchor_fixed() {
+        let mut session = StudioSession::default();
+        session.pan_px = [50.0, -20.0];
+        let anchor = Vec2::new(270.0, 110.0);
+        let document_offset = (anchor - Vec2::from(session.pan_px)) / session.zoom;
+        for factor in [1.25, 0.8, 30.0, 0.001] {
+            zoom_canvas_at(&mut session, factor, anchor);
+            let projected = Vec2::from(session.pan_px) + document_offset * session.zoom;
+            assert!((projected - anchor).length() < 0.01);
+        }
     }
 
     #[test]
@@ -5638,6 +5870,17 @@ mod tests {
         assert_eq!(source_text(&app), "Second revision");
         assert_eq!(app.inline_text_buf, "Conflicting draft");
         assert!(matches!(app.session.modal, Some(ModalDialog::StoryEditor)));
+
+        app.session.modal = None;
+        let other_spread = usize::from(app.session.state.active_spread_index == 0);
+        app.apply_text_edit(&source, "Revised while navigating");
+        assert!(app.linked_edit.is_some());
+        app.open_spread(other_spread);
+        finish(&mut app);
+        assert_eq!(
+            app.session.preserved_spread_layout,
+            Some((app.session.layout_revision, other_spread))
+        );
     }
 
     #[test]
@@ -5743,7 +5986,7 @@ mod tests {
         app.gpu_cache.start_story_worker(&ctx);
         assert!(app.session.undo());
         assert_eq!(
-            app.session.history_preserved_layout,
+            app.session.preserved_spread_layout,
             Some((app.session.layout_revision, 0))
         );
         let _ = render_test_frame(&ctx, &mut app);
