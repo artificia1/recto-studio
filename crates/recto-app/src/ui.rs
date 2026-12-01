@@ -4,21 +4,25 @@ use egui::{
 };
 use recto_core::appearance::{Accent, ButtonStyle, PasteboardTone, Theme};
 use recto_core::export::imposition::plan_imposition;
-use recto_core::model::types::{CanvasElement, PagePreset, Spread, page_preset_dimension};
+use recto_core::model::types::{
+    page_preset_dimension, CanvasElement, PagePreset, Spread, SpreadElements,
+};
 use recto_core::persistence::RecoveryJournal;
 use recto_core::story::plain_story;
 use rfd::FileDialog;
 
-use crate::canvas::page_offset_mm;
+use crate::canvas::{element_layer_id, element_z_index, page_offset_mm};
 use crate::color_wheel::{ColorTarget, ColorWheelState};
 use crate::gpu_canvas::{
-    CanvasMotion, GpuRenderCache, ResizeHandle, canvas_content_rect, hit_test_resize_handle,
-    paint_spread_gpu, spread_transform,
+    canvas_content_rect, hit_test_resize_handle, paint_cached_meshes, paint_spread_gpu,
+    record_canvas_meshes, spread_transform, CachedMesh, CanvasMotion, GpuRenderCache, ResizeHandle,
 };
-use crate::snap::hit_test_element;
-use crate::studio::{ModalDialog, PublicationExport, RightTab, StudioSession, ToolMode};
+use crate::snap::hit_test_selectable_element;
+use crate::studio::{
+    LinkedTextEdit, ModalDialog, PublicationExport, RightTab, StudioSession, ToolMode,
+};
 use crate::theme_icons::{
-    ACCENT_BLEED, ACCENT_CYAN, ACCENT_WARM, apply_studio_style, paint_tool_icon, parse_color32,
+    apply_studio_style, paint_tool_icon, parse_color32, ACCENT_BLEED, ACCENT_CYAN, ACCENT_WARM,
 };
 
 fn spread_label(index: usize, spread: &Spread) -> String {
@@ -62,6 +66,14 @@ struct ProjectLoad {
     result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
 }
 
+struct PendingLinkedEdit {
+    document: u64,
+    font_generation: u64,
+    original: std::sync::Arc<recto_core::model::types::ProjectState>,
+    draft: CanvasTextEdit,
+    result: std::sync::mpsc::Receiver<Result<LinkedTextEdit, String>>,
+}
+
 struct LoadedProject {
     state: recto_core::model::types::ProjectState,
     save_path: Option<std::path::PathBuf>,
@@ -88,25 +100,147 @@ struct ArtworkRows {
     indices: Vec<usize>,
 }
 
+fn paint_overview_preview(
+    preview: &egui::Painter,
+    spread: &Spread,
+    page_width_mm: f64,
+    page: Rect,
+    scale: f32,
+    hidden_layers: &[String],
+) {
+    let mut blocks = egui::Mesh::default();
+    let mut visible_elements: Vec<_> = spread
+        .elements
+        .iter()
+        .filter(|element| {
+            element_layer_id(element)
+                .is_none_or(|id| !hidden_layers.iter().any(|hidden| hidden == id))
+        })
+        .collect();
+    visible_elements.sort_by_key(|element| element_z_index(element));
+    for el in visible_elements {
+        let x = el.x() + page_offset_mm(spread, page_width_mm, el.page_id());
+        let bounds = Rect::from_min_size(
+            page.min + Vec2::new(x as f32, el.y() as f32) * scale,
+            Vec2::new(el.width() as f32, el.height() as f32) * scale,
+        );
+        let visible = bounds.intersect(page);
+        if !visible.is_positive() {
+            continue;
+        }
+        if !matches!(el, CanvasElement::Text(_)) && !blocks.is_empty() {
+            preview.add(egui::Shape::mesh(std::mem::take(&mut blocks)));
+        }
+        match el {
+            CanvasElement::Text(t) => {
+                if t.text.is_empty() || visible.width() < 3.0 {
+                    continue;
+                }
+                let step = ((t.font_size_pt * 0.35 * t.line_height) as f32 * scale).clamp(2.2, 5.0);
+                let fg = parse_color32(&t.color, t.opacity).unwrap_or(Color32::from_gray(48));
+                let first = bounds.min.y + step * 0.6;
+                let skipped = ((visible.min.y - first) / step).ceil().max(0.0);
+                let start = (first + skipped * step).max(visible.min.y);
+                let line_count = ((visible.max.y - 1.0 - start) / step).ceil().max(0.0) as usize;
+                let half_height = (step * 0.45).max(0.8) / 2.0;
+                for line in 0..line_count {
+                    let ly = start + line as f32 * step;
+                    blocks.add_colored_rect(
+                        Rect::from_min_max(
+                            Pos2::new(bounds.min.x + 1.0, ly - half_height),
+                            Pos2::new(bounds.max.x - 1.5, ly + half_height),
+                        ),
+                        fg,
+                    );
+                }
+            }
+            CanvasElement::Image(_) => {
+                preview.rect_filled(bounds, 0, Color32::from_rgb(203, 213, 225));
+                preview.line_segment(
+                    [bounds.left_top(), bounds.right_bottom()],
+                    Stroke::new(0.6, Color32::from_gray(130)),
+                );
+            }
+            CanvasElement::Shape(s) => {
+                let col =
+                    parse_color32(&s.fill_color, s.opacity).unwrap_or(Color32::from_gray(190));
+                preview.rect_filled(bounds, 0, col);
+            }
+            CanvasElement::Table(_) => {
+                preview.rect_filled(bounds, 0, Color32::from_gray(236));
+                preview.rect_stroke(
+                    bounds,
+                    0,
+                    Stroke::new(0.8, Color32::from_gray(120)),
+                    StrokeKind::Inside,
+                );
+            }
+            CanvasElement::Path(_) => {
+                preview.rect_stroke(
+                    bounds,
+                    0,
+                    Stroke::new(0.8, Color32::from_gray(90)),
+                    StrokeKind::Inside,
+                );
+            }
+        }
+    }
+    if !blocks.is_empty() {
+        preview.add(egui::Shape::mesh(blocks));
+    }
+}
+
+#[derive(Default)]
+struct OverviewPreviews {
+    layout: Option<(u64, u32, u32)>,
+    tiles: std::collections::HashMap<usize, OverviewTile>,
+    hidden_layers: Vec<String>,
+}
+
+struct OverviewTile {
+    elements: SpreadElements,
+    page_ids: Vec<String>,
+    geometry: (f64, Vec2, f32),
+    meshes: Vec<CachedMesh>,
+}
+
+impl OverviewTile {
+    fn matches(&self, spread: &Spread, geometry: (f64, Vec2, f32)) -> bool {
+        self.geometry == geometry
+            && self.elements.as_ptr() == spread.elements.as_ptr()
+            && self
+                .page_ids
+                .iter()
+                .eq(spread.pages.iter().map(|page| &page.id))
+    }
+}
+
 pub struct StudioApp {
     pub session: StudioSession,
     pub gpu_cache: GpuRenderCache,
     pub color_wheel: ColorWheelState,
     drag_move: Option<DragMoveOrigin>,
     drag_resize: Option<DragResizeOrigin>,
+    pan_drag_position: Option<Pos2>,
+    canvas_press: Option<Pos2>,
     draw_start_mm: Option<(f64, f64)>,
     draw_cur_mm: Option<(f64, f64)>,
     inline_text_buf: String,
     inline_edit_id: Option<String>,
     pending_control_edit: Option<&'static str>,
     show_spread_overview: bool,
+    reveal_overview_spread: bool,
     canvas_text_edit: Option<CanvasTextEdit>,
     process_ink_percent: [u8; 4],
     title_edited: bool,
     project_load: Option<ProjectLoad>,
+    linked_edit: Option<PendingLinkedEdit>,
+    ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
     thread_source: Option<String>,
     artwork_rows: ArtworkRows,
+    overview_previews: OverviewPreviews,
+    properties_target: Option<egui::Id>,
     #[cfg(any(target_os = "windows", test))]
     frame_timings: Vec<(&'static str, std::time::Duration)>,
     #[cfg(test)]
@@ -138,19 +272,26 @@ impl StudioApp {
             color_wheel: ColorWheelState::default(),
             drag_move: None,
             drag_resize: None,
+            pan_drag_position: None,
+            canvas_press: None,
             draw_start_mm: None,
             draw_cur_mm: None,
             inline_text_buf: String::new(),
             inline_edit_id: None,
             pending_control_edit: None,
             show_spread_overview: false,
+            reveal_overview_spread: false,
             canvas_text_edit: None,
             process_ink_percent: [0, 0, 0, 100],
             title_edited: false,
             project_load: None,
+            linked_edit: None,
+            ui_context: None,
             project_save: None,
             thread_source: None,
             artwork_rows: ArtworkRows::default(),
+            overview_previews: OverviewPreviews::default(),
+            properties_target: None,
             #[cfg(any(target_os = "windows", test))]
             frame_timings: Vec::new(),
             #[cfg(test)]
@@ -287,7 +428,7 @@ impl StudioApp {
                     ui.label(
                         egui::RichText::new("STUDIO")
                             .size(10.0)
-                            .color(ACCENT_CYAN)
+                            .color(ui.visuals().selection.stroke.color)
                             .strong(),
                     );
                     ui.add_space(6.0);
@@ -710,8 +851,7 @@ impl StudioApp {
                         .on_hover_text("Spatial Spreads Grid View")
                         .clicked()
                     {
-                        self.finish_canvas_text_edit();
-                        self.show_spread_overview = !self.show_spread_overview;
+                        self.toggle_spread_overview();
                     }
                     ui.separator();
                     if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
@@ -865,7 +1005,7 @@ impl StudioApp {
                         egui::RichText::new(el.element_type().to_ascii_uppercase())
                             .size(10.5)
                             .strong()
-                            .color(ACCENT_CYAN),
+                            .color(ui.visuals().selection.stroke.color),
                     );
                     ui.separator();
 
@@ -1111,13 +1251,13 @@ impl StudioApp {
                     let w_btn =
                         egui::Button::new(egui::RichText::new("W").strong().size(11.0).color(
                             if w_active {
-                                Color32::WHITE
+                                ui.visuals().text_color()
                             } else {
                                 ui.visuals().weak_text_color()
                             },
                         ))
                         .fill(if w_active {
-                            ACCENT_CYAN
+                            ui.visuals().selection.bg_fill
                         } else {
                             ui.visuals().extreme_bg_color
                         })
@@ -1185,18 +1325,18 @@ impl StudioApp {
                 ui.separator();
                 ui.add_space(4.0);
                 match self.session.right_tab {
+                    RightTab::Properties => { self.render_properties_inspector(ui); return; }
                     RightTab::Preflight => { self.ui_preflight_tab(ui); return; }
                     RightTab::Pages => { self.ui_pages_tab(ui); return; }
                     RightTab::Links => { self.ui_links_tab(ui); return; }
                     _ => {}
                 }
                 egui::ScrollArea::vertical().id_salt(self.session.right_tab.label()).show(ui, |ui| match self.session.right_tab {
-                    RightTab::Properties => self.ui_properties_tab(ui),
                     RightTab::Layers => self.ui_layers_tab(ui),
                     RightTab::Setup => self.ui_setup_tab(ui),
                     RightTab::Styles => self.ui_styles_tab(ui),
                     RightTab::Swatches => self.ui_swatches_tab(ui),
-                    RightTab::Pages | RightTab::Preflight | RightTab::Links => unreachable!("tab owns its scroll area"),
+                    RightTab::Properties | RightTab::Pages | RightTab::Preflight | RightTab::Links => unreachable!("tab owns its scroll area"),
                     RightTab::Book => self.ui_book_tab(ui),
                     RightTab::DataMerge => self.ui_data_merge_tab(ui),
                     RightTab::Translation => self.ui_translation_tab(ui),
@@ -1278,7 +1418,7 @@ impl StudioApp {
     }
 
     fn ui_preflight_tab(&mut self, ui: &mut egui::Ui) {
-        let issues = &self.session.preflight_issues;
+        let issues = self.session.preflight_issues();
         ui.heading("Preflight");
         if issues.is_empty() {
             ui.label("No issues found.");
@@ -1339,6 +1479,26 @@ impl StudioApp {
                 self.session.select_single(selected);
             }
         }
+    }
+
+    fn render_properties_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+    ) -> egui::scroll_area::ScrollAreaOutput<()> {
+        let target = egui::Id::unique((
+            "properties_target",
+            self.session.document_generation,
+            self.session.state.active_spread_index,
+            self.session.first_selected_id(),
+        ));
+        let mut scroll = egui::ScrollArea::vertical().id_salt(RightTab::Properties.label());
+        if self.properties_target.replace(target) != Some(target) {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        scroll.show(ui, |ui| {
+            // An unfinished numeric edit belongs to the frame it started on.
+            ui.push_id(target, |ui| self.ui_properties_tab(ui));
+        })
     }
 
     fn ui_properties_tab(&mut self, ui: &mut egui::Ui) {
@@ -1413,17 +1573,44 @@ impl StudioApp {
         };
         let is_text = matches!(el, CanvasElement::Text(_));
         let is_image = matches!(el, CanvasElement::Image(_));
-        ui.add_space(3.0);
-        ui.strong(kind).on_hover_text(&sel_id);
+        let frame_name = match el {
+            CanvasElement::Text(frame) => &frame.name,
+            CanvasElement::Image(frame) => &frame.name,
+            CanvasElement::Shape(frame) => &frame.name,
+            CanvasElement::Path(frame) => &frame.name,
+            CanvasElement::Table(frame) => &frame.name,
+        };
         ui.add_space(4.0);
+        let edit_story = ui
+            .horizontal_wrapped(|ui| {
+                ui.strong(kind).on_hover_text(&sel_id);
+                is_text && ui.button("Edit Story…").clicked()
+            })
+            .inner;
+        if let Some(name) = frame_name.as_deref().filter(|name| !name.trim().is_empty()) {
+            ui.add(egui::Label::new(egui::RichText::new(name).weak()).truncate())
+                .on_hover_text(name);
+        }
+        if edit_story {
+            self.open_story_editor(sel_id.clone());
+        }
+        ui.add_space(5.0);
         ui.separator();
-        ui.label(egui::RichText::new("Transform · mm").strong());
+        ui.strong("Transform · mm");
         let mut geometry_changed = false;
         let available_width = ui.available_width();
-        let fields_per_row = if available_width >= 230.0 { 2 } else { 1 };
-        let field_width =
-            ((available_width - (fields_per_row - 1) as f32 * 10.0) / fields_per_row as f32 - 42.0)
-                .clamp(42.0, 110.0);
+        let spacing = ui.spacing().item_spacing.x;
+        let label_width = 44.0;
+        let minimum_field = 43.0;
+        let minimum_pair = label_width + spacing + minimum_field;
+        let fields_per_row = if available_width >= minimum_pair * 2.0 + spacing {
+            2
+        } else {
+            1
+        };
+        let column_width =
+            (available_width - (fields_per_row - 1) as f32 * spacing) / fields_per_row as f32;
+        let field_width = (column_width - label_width - spacing).clamp(minimum_field, 130.0);
         let mut fields = [
             ("X", &mut x, false),
             ("Y", &mut y, false),
@@ -1433,24 +1620,30 @@ impl StudioApp {
         for row in fields.chunks_mut(fields_per_row) {
             ui.horizontal(|ui| {
                 for (label, value, dimension) in row {
-                    ui.add_sized([36.0, 22.0], egui::Label::new(*label).truncate());
+                    let row_height = ui.spacing().interact_size.y;
+                    let label = ui.add_sized(
+                        [label_width, row_height],
+                        egui::Label::new(*label).truncate(),
+                    );
                     let mut control = egui::DragValue::new(&mut **value)
                         .speed(0.25)
                         .update_while_editing(false)
+                        .clip_text(true)
                         .max_decimals(2);
                     if *dimension {
                         control = control.range(4.0..=1000.0).clamp_existing_to_range(false);
                     }
-                    geometry_changed |= ui.add_sized([field_width, 22.0], control).changed();
+                    geometry_changed |= ui
+                        .add_sized([field_width, row_height], control)
+                        .labelled_by(label.id)
+                        .changed();
                 }
             });
         }
         if geometry_changed && self.session.resize_selected_live_mm(x, y, w, h) {
             self.record_control_edit(ui, "Updated geometry.");
         }
-        ui.add_space(8.0);
-        ui.separator();
-        ui.strong("Appearance");
+        Self::properties_section(ui, "Appearance");
         let opacity_changed = ui
             .scope(|ui| {
                 ui.spacing_mut().slider_width = (ui.available_width() - 58.0).clamp(42.0, 170.0);
@@ -1482,10 +1675,6 @@ impl StudioApp {
                 self.record_control_edit(ui, "Updated opacity.");
             }
         }
-        if is_text && ui.button("Edit Story…").clicked() {
-            self.open_story_editor(sel_id.clone());
-        }
-
         if is_image {
             self.ui_image_properties(ui, &sel_id);
         } else {
@@ -1502,26 +1691,42 @@ impl StudioApp {
             .iter()
             .filter(|issue| issue.element_id.as_deref() == Some(sel_id.as_str()))
             .count();
-        if issue_count > 0 && ui.button(format!("Preflight ({issue_count})")).clicked() {
-            self.session.right_tab = RightTab::Preflight;
+        if issue_count > 0 {
+            Self::properties_section(ui, "Preflight");
+            let findings = if issue_count == 1 {
+                "finding"
+            } else {
+                "findings"
+            };
+            if ui
+                .button(format!("View {issue_count} {findings}"))
+                .clicked()
+            {
+                self.session.right_tab = RightTab::Preflight;
+            }
         }
-        ui.add_space(6.0);
 
+        ui.add_space(10.0);
+        ui.separator();
         let del_btn = egui::Button::new(
             egui::RichText::new("Delete Selected")
                 .size(11.5)
-                .color(Color32::from_rgb(0xFC, 0xA5, 0xA5)),
-        )
-        .fill(Color32::from_rgb(0x3B, 0x15, 0x18))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(0x7F, 0x1D, 0x1D)));
+                .color(ui.visuals().error_fg_color),
+        );
         if ui.add(del_btn).clicked() {
             self.session.delete_selected();
         }
     }
 
-    fn ui_image_properties(&mut self, ui: &mut egui::Ui, id: &str) {
+    fn properties_section(ui: &mut egui::Ui, title: &str) {
+        ui.add_space(8.0);
         ui.separator();
-        ui.strong("Image");
+        ui.add_space(3.0);
+        ui.strong(title);
+    }
+
+    fn ui_image_properties(&mut self, ui: &mut egui::Ui, id: &str) {
+        Self::properties_section(ui, "Image");
         let Some(CanvasElement::Image(image)) = self
             .session
             .active_spread()
@@ -1572,10 +1777,11 @@ impl StudioApp {
                         .changed();
                 });
         });
-        ui.label("Alternative text");
+        let alt_label = ui.label("Alternative text");
         let mut alt = image.alt_text.clone().unwrap_or_default();
         let saved_alt = ui
             .add(egui::TextEdit::singleline(&mut alt).desired_width(f32::INFINITY))
+            .labelled_by(alt_label.id)
             .changed();
         if changed || saved_alt {
             if let Some(CanvasElement::Image(image)) =
@@ -1623,8 +1829,7 @@ impl StudioApp {
         else {
             return;
         };
-        ui.separator();
-        ui.strong("Text frame");
+        Self::properties_section(ui, "Text layout");
         let mut columns = frame.columns;
         let mut gutter = frame.column_gutter_mm;
         let mut inset = frame.padding_mm;
@@ -1653,14 +1858,18 @@ impl StudioApp {
                     .suffix(" mm"),
             ),
         ];
-        for (label, control) in controls {
-            ui.horizontal(|ui| {
-                ui.add_sized([48.0, 22.0], egui::Label::new(label).truncate());
-                changed |= ui
-                    .add_sized([64.0, 22.0], control.update_while_editing(false))
-                    .changed();
+        egui::Grid::new("text_layout_controls")
+            .num_columns(2)
+            .show(ui, |ui| {
+                for (label, control) in controls {
+                    let label = ui.label(label);
+                    changed |= ui
+                        .add_sized([72.0, 22.0], control.update_while_editing(false))
+                        .labelled_by(label.id)
+                        .changed();
+                    ui.end_row();
+                }
             });
-        }
         let previous = frame.prev_frame_id.clone();
         let next = frame.next_frame_id.clone();
         if changed {
@@ -1678,11 +1887,10 @@ impl StudioApp {
             }
             self.record_control_edit(ui, "Updated text frame.");
         }
-        ui.separator();
-        ui.strong("Text thread");
+        Self::properties_section(ui, "Text thread");
         if let Some(source) = self.thread_source.as_deref() {
             let source = source.to_owned();
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(source != id, egui::Button::new("Link to this frame"))
                     .clicked()
@@ -1717,8 +1925,6 @@ impl StudioApp {
                             format!("The linked frame {target} is missing.");
                     }
                 }
-            } else {
-                ui.weak(format!("{label} · None"));
             }
         }
     }
@@ -1865,15 +2071,70 @@ impl StudioApp {
     }
 
     fn ui_layers_tab(&mut self, ui: &mut egui::Ui) {
-        let mut toggled = false;
-        for l in &mut self.session.state.layers {
-            ui.horizontal(|ui| {
-                toggled |= ui.checkbox(&mut l.visible, &l.name).changed();
-                toggled |= ui.checkbox(&mut l.locked, "Lock").changed();
-            });
+        ui.heading("Layers");
+        ui.add_space(4.0);
+        let layers = &self.session.state.layers;
+        if layers.is_empty() {
+            ui.weak("This document has no layers.");
+            return;
         }
-        if toggled {
-            self.session.commit_mutation("Updated layer flags.");
+        let mut change = None;
+        let button_width = 54.0;
+        let row_height = ui.spacing().interact_size.y.max(22.0);
+        egui::Grid::new("document_layers")
+            .striped(true)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                let name_width = (ui.available_width() - 2.0 * (button_width + 6.0)).max(24.0);
+                ui.weak("Name");
+                ui.weak("Visibility");
+                ui.weak("Lock");
+                ui.end_row();
+                for (index, layer) in layers.iter().enumerate() {
+                    let name = ui.add_sized(
+                        [name_width, row_height],
+                        egui::Label::new(&layer.name).truncate(),
+                    );
+                    if let Some(color) = parse_color32(&layer.color_hex, 1.0) {
+                        ui.painter().line_segment(
+                            [name.rect.left_top(), name.rect.left_bottom()],
+                            egui::Stroke::new(2.0, color),
+                        );
+                    }
+                    let visibility = if layer.visible { "Visible" } else { "Hidden" };
+                    let lock = if layer.locked { "Locked" } else { "Unlocked" };
+                    if ui
+                        .add_sized([button_width, row_height], egui::Button::new(visibility))
+                        .on_hover_text(format!(
+                            "{} {}",
+                            if layer.visible { "Hide" } else { "Show" },
+                            layer.name
+                        ))
+                        .clicked()
+                    {
+                        change = Some((index, !layer.visible, layer.locked));
+                    }
+                    if ui
+                        .add_sized([button_width, row_height], egui::Button::new(lock))
+                        .on_hover_text(format!(
+                            "{} {}",
+                            if layer.locked { "Unlock" } else { "Lock" },
+                            layer.name
+                        ))
+                        .clicked()
+                    {
+                        change = Some((index, layer.visible, !layer.locked));
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some((index, visible, locked)) = change {
+            self.finish_canvas_text_edit();
+            let layer = &mut self.session.state.layers[index];
+            layer.visible = visible;
+            layer.locked = locked;
+            self.session.retain_selectable_frames();
+            self.session.commit_layer_change();
         }
     }
 
@@ -2386,18 +2647,113 @@ impl StudioApp {
 
     fn finish_canvas_text_edit(&mut self) {
         if let Some(edit) = self.canvas_text_edit.take() {
-            let unchanged = self.session.active_spread().is_some_and(|spread| {
-                spread.elements.iter().any(|element| {
-                    matches!(element, CanvasElement::Text(frame) if frame.id == edit.id && frame.text == edit.text)
-                })
-            });
-            if unchanged {
-                return;
-            }
-            if let Err(error) = self.session.edit_element_text(&edit.id, &edit.text) {
-                self.session.status_message = error;
-            }
+            self.apply_text_edit(&edit.id, &edit.text);
         }
+    }
+
+    fn apply_text_edit(&mut self, id: &str, text: &str) {
+        if self.linked_edit.is_some() {
+            self.session.status_message = "Wait for the linked story to finish reflowing.".into();
+            return;
+        }
+        let needs_reflow = self.session.active_spread().is_some_and(|spread| {
+            spread.elements.iter().any(|element| {
+                matches!(element,
+                    CanvasElement::Text(frame) if frame.id == id && frame.text != text
+                        && (frame.prev_frame_id.is_some() || frame.next_frame_id.is_some())
+                )
+            })
+        });
+        if let Some(ctx) = self.ui_context.clone().filter(|_| needs_reflow) {
+            let original = std::sync::Arc::new(self.session.state.clone());
+            let state = original.clone();
+            let fonts = self.session.fonts.clone();
+            let draft = CanvasTextEdit {
+                id: id.to_owned(),
+                text: text.to_owned(),
+                focus: true,
+            };
+            let (send, result) = std::sync::mpsc::sync_channel(1);
+            let frame_id = draft.id.clone();
+            let revision_text = draft.text.clone();
+            match std::thread::Builder::new()
+                .name("recto-story-reflow".into())
+                .spawn(move || {
+                    let _ = send.send(StudioSession::prepare_linked_text_edit(
+                        &state,
+                        &fonts,
+                        &frame_id,
+                        &revision_text,
+                    ));
+                    ctx.request_repaint();
+                }) {
+                Ok(_) => {
+                    self.linked_edit = Some(PendingLinkedEdit {
+                        document: self.session.document_generation,
+                        font_generation: self.session.fonts.generation(),
+                        original,
+                        draft,
+                        result,
+                    });
+                    self.session.status_message = "Reflowing linked story…".into();
+                }
+                Err(error) => {
+                    self.restore_linked_draft(draft, format!("Could not start reflow: {error}"))
+                }
+            }
+            return;
+        }
+        match self.session.edit_text_content(id, text) {
+            Ok(true) => self.gpu_cache.finish_frame_text_change(&self.session, id),
+            Ok(false) => {}
+            Err(error) => self.session.status_message = error,
+        }
+    }
+
+    fn finish_linked_edit(&mut self) {
+        // Apply between gestures so history records the whole drag separately.
+        if self.pending_control_edit.is_some()
+            || self.drag_move.is_some()
+            || self.drag_resize.is_some()
+            || self.title_edited
+        {
+            return;
+        }
+        let Some(pending) = &self.linked_edit else {
+            return;
+        };
+        let outcome = match pending.result.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("The story layout worker stopped.".into())
+            }
+        };
+        let pending = self.linked_edit.take().expect("pending story reflow");
+        if self.session.document_generation != pending.document {
+            return;
+        }
+        match outcome {
+            Ok(edit)
+                if self.session.fonts.generation() == pending.font_generation
+                    && edit.still_matches(&pending.original, &self.session.state) =>
+            {
+                self.session.apply_linked_text_edit(edit);
+            }
+            Ok(_) => self.restore_linked_draft(
+                pending.draft,
+                "The document changed during reflow. Review your draft before applying it again."
+                    .into(),
+            ),
+            Err(error) => self.restore_linked_draft(pending.draft, error),
+        }
+    }
+
+    fn restore_linked_draft(&mut self, draft: CanvasTextEdit, error: String) {
+        self.inline_edit_id = Some(draft.id);
+        self.inline_text_buf = draft.text;
+        self.session.modal = Some(ModalDialog::StoryEditor);
+        self.session.status_message = error;
     }
 
     fn render_canvas_text_edit(
@@ -2489,6 +2845,10 @@ impl StudioApp {
     }
 
     fn open_story_editor(&mut self, id: String) {
+        if self.linked_edit.is_some() {
+            self.session.status_message = "Wait for the linked story to finish reflowing.".into();
+            return;
+        }
         let text = self.session.active_spread().and_then(|spread| {
             spread.elements.iter().find_map(|element| match element {
                 CanvasElement::Text(frame) if frame.id == id => Some(frame.text.clone()),
@@ -2508,6 +2868,11 @@ impl StudioApp {
             "Updated output ink settings." | "Updated document setup."
         ) {
             self.session.commit_mutation(message);
+        } else if matches!(message, "Updated typography." | "Updated text frame.") {
+            self.session.commit_frame_typography(message);
+            if let Some(id) = self.session.first_selected_id() {
+                self.gpu_cache.finish_frame_text_change(&self.session, id);
+            }
         } else if matches!(
             message,
             "Updated geometry." | "Updated opacity." | "Updated image fit."
@@ -2545,6 +2910,12 @@ impl StudioApp {
         self.session.active_guides.clear();
     }
 
+    fn toggle_spread_overview(&mut self) {
+        self.finish_canvas_text_edit();
+        self.show_spread_overview = !self.show_spread_overview;
+        self.reveal_overview_spread = self.show_spread_overview;
+    }
+
     fn render_spread_overview(&mut self, ui: &mut egui::Ui) {
         let total_pages: usize = self
             .session
@@ -2572,10 +2943,10 @@ impl StudioApp {
                     self.session.status_message = e;
                 }
             }
-            if ui.button("◀ Move").clicked() {
+            if ui.button("Move earlier").clicked() {
                 let _ = self.session.move_active_spread(-1);
             }
-            if ui.button("Move ▶").clicked() {
+            if ui.button("Move later").clicked() {
                 let _ = self.session.move_active_spread(1);
             }
             if ui
@@ -2608,165 +2979,170 @@ impl StudioApp {
         let columns = ((ui.available_width() / 172.0).floor() as usize).clamp(1, 10);
         let tile_width = ((ui.available_width() - 22.0) / columns as f32 - gap).clamp(90.0, 250.0);
         let viewport_height = ui.available_height().min(ui.clip_rect().height()).max(0.0);
-        egui::ScrollArea::vertical()
+        let pixels_per_point = ui.ctx().pixels_per_point();
+        let layout = (
+            self.session.document_generation,
+            tile_width.to_bits(),
+            pixels_per_point.to_bits(),
+        );
+        if self.overview_previews.layout.replace(layout) != Some(layout) {
+            self.overview_previews.tiles.clear();
+        }
+        let hidden_layers = self
+            .session
+            .state
+            .layers
+            .iter()
+            .filter(|layer| !layer.visible)
+            .map(|layer| &layer.id);
+        if !self
+            .overview_previews
+            .hidden_layers
+            .iter()
+            .eq(hidden_layers.clone())
+        {
+            self.overview_previews.hidden_layers = hidden_layers.cloned().collect();
+            self.overview_previews.tiles.clear();
+        }
+        let mut visible_tiles = 0..0;
+        let tile_height = 136.0;
+        let row_count = count.div_ceil(columns);
+        let mut scroll = egui::ScrollArea::vertical()
             .id_salt("spread_overview")
-            .max_height(viewport_height)
-            .show_rows(ui, 136.0, count.div_ceil(columns), |ui, rows| {
-                for row in rows {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        for index in row * columns..((row + 1) * columns).min(count) {
-                            let spread = &self.session.state.spreads[index];
-                            let (tile, response) = ui
-                                .allocate_exact_size(Vec2::new(tile_width, 136.0), Sense::click());
-                            let active = index == self.session.state.active_spread_index;
-                            let colors = ui.visuals();
-                            let painter = ui.painter_at(tile);
-                            if active || response.hovered() {
-                                painter.rect_filled(tile, 6, colors.selection.bg_fill);
-                            }
-                            if active {
-                                painter.rect_stroke(
-                                    tile,
-                                    6,
-                                    Stroke::new(1.5, ACCENT_CYAN),
-                                    StrokeKind::Inside,
-                                );
-                            }
-                            let geometry = crate::canvas::SpreadGeometry::for_spread(
-                                &self.session.state,
+            .max_height(viewport_height);
+        if std::mem::take(&mut self.reveal_overview_spread) && count > 0 {
+            let spacing = ui.spacing().item_spacing.y;
+            let stride = tile_height + spacing;
+            let row = self.session.state.active_spread_index.min(count - 1) / columns;
+            let centered = row as f32 * stride - (viewport_height - tile_height) * 0.5;
+            let max_offset = (row_count as f32 * stride - spacing - viewport_height).max(0.0);
+            scroll = scroll.vertical_scroll_offset(centered.clamp(0.0, max_offset));
+        }
+        scroll.show_rows(ui, tile_height, row_count, |ui, rows| {
+            visible_tiles = rows.start * columns..(rows.end * columns).min(count);
+            for row in rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for index in row * columns..((row + 1) * columns).min(count) {
+                        let spread = &self.session.state.spreads[index];
+                        let (tile, response) = ui.allocate_exact_size(
+                            Vec2::new(tile_width, tile_height),
+                            Sense::click(),
+                        );
+                        let active = index == self.session.state.active_spread_index;
+                        let colors = ui.visuals();
+                        let painter = ui.painter_at(tile);
+                        if active || response.hovered() {
+                            painter.rect_filled(tile, 6, colors.selection.bg_fill);
+                        }
+                        if active {
+                            painter.rect_stroke(
+                                tile,
+                                6,
+                                Stroke::new(1.5, colors.selection.stroke.color),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let geometry =
+                            crate::canvas::SpreadGeometry::for_spread(&self.session.state, spread);
+                        let scale = ((tile_width - 18.0) / geometry.spread_width_mm as f32)
+                            .min(98.0 / geometry.spread_height_mm as f32);
+                        let page_size = Vec2::new(
+                            geometry.spread_width_mm as f32 * scale,
+                            geometry.spread_height_mm as f32 * scale,
+                        );
+                        let page =
+                            Rect::from_center_size(tile.center() - Vec2::new(0.0, 11.0), page_size);
+                        painter.rect_filled(
+                            page.translate(Vec2::new(2.0, 2.0)),
+                            1,
+                            Color32::from_black_alpha(70),
+                        );
+                        painter.rect_filled(page, 0, Color32::WHITE);
+                        let geometry = (self.session.state.settings.width_mm, page_size, scale);
+                        let changing = active && self.pending_control_edit.is_some();
+                        let needs_preview = self
+                            .overview_previews
+                            .tiles
+                            .get(&index)
+                            .is_none_or(|cached| !changing && !cached.matches(spread, geometry));
+                        if needs_preview {
+                            let local_page = Rect::from_min_size(Pos2::ZERO, page_size);
+                            let layer = egui::LayerId::new(
+                                egui::Order::Background,
+                                egui::Id::unique(("spread_overview_preview", index)),
+                            );
+                            let ctx = painter.ctx();
+                            let recorder = egui::Painter::new(ctx.clone(), layer, local_page);
+                            paint_overview_preview(
+                                &recorder,
                                 spread,
+                                self.session.state.settings.width_mm,
+                                local_page,
+                                scale,
+                                &self.overview_previews.hidden_layers,
                             );
-                            let scale = ((tile_width - 18.0) / geometry.spread_width_mm as f32)
-                                .min(98.0 / geometry.spread_height_mm as f32);
-                            let page_size = Vec2::new(
-                                geometry.spread_width_mm as f32 * scale,
-                                geometry.spread_height_mm as f32 * scale,
+                            let meshes = record_canvas_meshes(ctx, layer, pixels_per_point);
+                            self.overview_previews.tiles.insert(
+                                index,
+                                OverviewTile {
+                                    elements: spread.elements.clone(),
+                                    page_ids: spread
+                                        .pages
+                                        .iter()
+                                        .map(|page| page.id.clone())
+                                        .collect(),
+                                    geometry,
+                                    meshes,
+                                },
                             );
-                            let page = Rect::from_center_size(
-                                tile.center() - Vec2::new(0.0, 11.0),
-                                page_size,
+                        }
+                        if let Some(preview) = self.overview_previews.tiles.get(&index) {
+                            paint_cached_meshes(
+                                &painter,
+                                page,
+                                &preview.meshes,
+                                page.min.to_vec2(),
                             );
-                            painter.rect_filled(
-                                page.translate(Vec2::new(2.0, 2.0)),
-                                1,
-                                Color32::from_black_alpha(70),
+                        }
+                        if spread.pages.len() == 2 {
+                            painter.vline(
+                                page.center().x,
+                                page.y_range(),
+                                Stroke::new(1.0, Color32::from_gray(170)),
                             );
-                            painter.rect_filled(page, 0, Color32::WHITE);
-                            let preview = painter.with_clip_rect(page);
-                            for el in &spread.elements {
-                                let x = el.x()
-                                    + page_offset_mm(
-                                        spread,
-                                        self.session.state.settings.width_mm,
-                                        el.page_id(),
-                                    );
-                                let bounds = Rect::from_min_size(
-                                    page.min + Vec2::new(x as f32, el.y() as f32) * scale,
-                                    Vec2::new(el.width() as f32, el.height() as f32) * scale,
-                                );
-                                let visible = bounds.intersect(page);
-                                if !visible.is_positive() {
-                                    continue;
-                                }
-                                match el {
-                                    CanvasElement::Text(t) => {
-                                        if t.text.is_empty() || visible.width() < 3.0 {
-                                            continue;
-                                        }
-                                        let step = ((t.font_size_pt * 0.35 * t.line_height) as f32
-                                            * scale)
-                                            .clamp(2.2, 5.0);
-                                        let fg = parse_color32(&t.color, t.opacity)
-                                            .unwrap_or(Color32::from_gray(48));
-                                        let first = bounds.min.y + step * 0.6;
-                                        let skipped =
-                                            ((visible.min.y - first) / step).ceil().max(0.0);
-                                        let start = (first + skipped * step).max(visible.min.y);
-                                        let line_count =
-                                            ((visible.max.y - 1.0 - start) / step).ceil().max(0.0)
-                                                as usize;
-                                        for line in 0..line_count {
-                                            let ly = start + line as f32 * step;
-                                            preview.line_segment(
-                                                [
-                                                    Pos2::new(bounds.min.x + 1.0, ly),
-                                                    Pos2::new(bounds.max.x - 1.5, ly),
-                                                ],
-                                                Stroke::new((step * 0.45).max(0.8), fg),
-                                            );
-                                        }
-                                    }
-                                    CanvasElement::Image(_) => {
-                                        preview.rect_filled(
-                                            bounds,
-                                            0,
-                                            Color32::from_rgb(203, 213, 225),
-                                        );
-                                        preview.line_segment(
-                                            [bounds.left_top(), bounds.right_bottom()],
-                                            Stroke::new(0.6, Color32::from_gray(130)),
-                                        );
-                                    }
-                                    CanvasElement::Shape(s) => {
-                                        let col = parse_color32(&s.fill_color, s.opacity)
-                                            .unwrap_or(Color32::from_gray(190));
-                                        preview.rect_filled(bounds, 0, col);
-                                    }
-                                    CanvasElement::Table(_) => {
-                                        preview.rect_filled(bounds, 0, Color32::from_gray(236));
-                                        preview.rect_stroke(
-                                            bounds,
-                                            0,
-                                            Stroke::new(0.8, Color32::from_gray(120)),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    CanvasElement::Path(_) => {
-                                        preview.rect_stroke(
-                                            bounds,
-                                            0,
-                                            Stroke::new(0.8, Color32::from_gray(90)),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                }
-                            }
-                            if spread.pages.len() == 2 {
-                                painter.vline(
-                                    page.center().x,
-                                    page.y_range(),
-                                    Stroke::new(1.0, Color32::from_gray(170)),
-                                );
-                            }
-                            if spread.master_spread_id.is_some() {
-                                let badge = Rect::from_min_size(
-                                    page.left_top() + Vec2::new(3.0, 3.0),
-                                    Vec2::new(13.0, 12.0),
-                                );
-                                painter.rect_filled(badge, 2, ACCENT_CYAN);
-                                painter.text(
-                                    badge.center(),
-                                    Align2::CENTER_CENTER,
-                                    "M",
-                                    FontId::proportional(8.5),
-                                    Color32::WHITE,
-                                );
-                            }
+                        }
+                        if spread.master_spread_id.is_some() {
+                            let badge = Rect::from_min_size(
+                                page.left_top() + Vec2::new(3.0, 3.0),
+                                Vec2::new(13.0, 12.0),
+                            );
+                            painter.rect_filled(badge, 2, colors.selection.bg_fill);
                             painter.text(
-                                Pos2::new(tile.center().x, tile.bottom() - 5.0),
-                                Align2::CENTER_BOTTOM,
-                                spread_label(index, spread),
-                                FontId::proportional(11.0),
+                                badge.center(),
+                                Align2::CENTER_CENTER,
+                                "M",
+                                FontId::proportional(8.5),
                                 colors.text_color(),
                             );
-                            if response.on_hover_text("Click to open spread").clicked() {
-                                selected = Some(index);
-                            }
                         }
-                    });
-                }
-            });
+                        painter.text(
+                            Pos2::new(tile.center().x, tile.bottom() - 5.0),
+                            Align2::CENTER_BOTTOM,
+                            spread_label(index, spread),
+                            FontId::proportional(11.0),
+                            colors.text_color(),
+                        );
+                        if response.on_hover_text("Click to open spread").clicked() {
+                            selected = Some(index);
+                        }
+                    }
+                });
+            }
+        });
+        self.overview_previews
+            .tiles
+            .retain(|index, _| visible_tiles.contains(index));
         if let Some(index) = selected {
             self.open_spread(index);
             self.show_spread_overview = false;
@@ -2815,8 +3191,7 @@ impl StudioApp {
                     "All spreads"
                 };
                 if controls.put(button, egui::Button::new(label)).clicked() {
-                    self.finish_canvas_text_edit();
-                    self.show_spread_overview = !self.show_spread_overview;
+                    self.toggle_spread_overview();
                 }
                 if self.show_spread_overview {
                     self.render_spread_overview(ui);
@@ -2888,6 +3263,7 @@ impl StudioApp {
                         if let Some((_, handle)) = hit_test_resize_handle(
                             spread,
                             &self.session.selected_ids,
+                            &self.session.state.layers,
                             page_width_mm,
                             mp,
                             &mm_to_pos,
@@ -2897,8 +3273,55 @@ impl StudioApp {
                     }
                 }
 
-                // Pointer interactions (instant move/resize without CRDT/preflight stalls)
-                if resp.clicked() {
+                // egui can discard a drag if the release arrives before it
+                // has observed a frame with the pointer beyond the click threshold.
+                let quick_drag = if matches!(
+                    self.session.tool,
+                    ToolMode::Select | ToolMode::DirectSelect | ToolMode::Hand
+                ) && self.canvas_text_edit.is_none()
+                    && self.session.modal.is_none()
+                    && self.drag_move.is_none()
+                    && self.drag_resize.is_none()
+                    && self.pan_drag_position.is_none()
+                    && !resp.drag_started()
+                {
+                    let events = ctx.input(|input| {
+                        input
+                            .events
+                            .iter()
+                            .filter_map(|event| match *event {
+                                egui::Event::PointerButton {
+                                    pos,
+                                    button: egui::PointerButton::Primary,
+                                    pressed,
+                                    modifiers,
+                                } => Some((pos, pressed, modifiers.alt)),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    let mut drag = None;
+                    for (pos, pressed, alt) in events {
+                        if pressed {
+                            self.canvas_press = (content_rect.contains(pos)
+                                && ctx.layer_id_at(pos) == Some(ui.layer_id()))
+                            .then_some(pos);
+                            drag = None;
+                        } else if let Some(from) = self.canvas_press.take() {
+                            if from.distance(pos) > 6.0 {
+                                drag = Some((from, pos, alt));
+                            }
+                        }
+                    }
+                    if !ctx.input(|input| input.pointer.primary_down()) {
+                        self.canvas_press = None;
+                    }
+                    drag
+                } else {
+                    self.canvas_press = None;
+                    None
+                };
+                if resp.clicked() && quick_drag.is_none() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         let (mx, my) = pos_to_mm(pos);
                         match self.session.tool {
@@ -2922,7 +3345,13 @@ impl StudioApp {
                                     .session
                                     .active_spread()
                                     .and_then(|spread| {
-                                        hit_test_element(spread, page_width_mm, mx, my)
+                                        hit_test_selectable_element(
+                                            spread,
+                                            &self.session.state.layers,
+                                            page_width_mm,
+                                            mx,
+                                            my,
+                                        )
                                     })
                                     .map(|e| e.id().to_string());
                                 if self.session.first_selected_id() != hit.as_deref()
@@ -2938,6 +3367,8 @@ impl StudioApp {
                 }
 
                 if resp.double_clicked()
+                    && quick_drag.is_none()
+                    && self.linked_edit.is_none()
                     && matches!(
                         self.session.tool,
                         ToolMode::Select | ToolMode::DirectSelect | ToolMode::Text
@@ -2945,10 +3376,15 @@ impl StudioApp {
                 {
                     if let Some(position) = resp.interact_pointer_pos() {
                         let (x, y) = pos_to_mm(position);
-                        let hit = self
-                            .session
-                            .active_spread()
-                            .and_then(|spread| hit_test_element(spread, page_width_mm, x, y));
+                        let hit = self.session.active_spread().and_then(|spread| {
+                            hit_test_selectable_element(
+                                spread,
+                                &self.session.state.layers,
+                                page_width_mm,
+                                x,
+                                y,
+                            )
+                        });
                         if let Some(CanvasElement::Text(frame)) = hit {
                             let edit = CanvasTextEdit {
                                 id: frame.id.clone(),
@@ -2961,42 +3397,48 @@ impl StudioApp {
                     }
                 }
 
-                if resp.drag_started() {
+                if resp.drag_started() || quick_drag.is_some() {
                     let spread = self.session.active_spread().expect("active spread");
-                    if let Some(pos) = ctx
-                        .input(|input| input.pointer.press_origin())
+                    if let Some(pos) = quick_drag
+                        .map(|(from, _, _)| from)
+                        .or_else(|| ctx.input(|input| input.pointer.press_origin()))
                         .or_else(|| resp.interact_pointer_pos())
                     {
                         let (mx, my) = pos_to_mm(pos);
-                        if matches!(self.session.tool, ToolMode::Select | ToolMode::DirectSelect) {
-                            if let Some((_, handle)) = hit_test_resize_handle(
+                        let pan = matches!(self.session.tool, ToolMode::Hand)
+                            || ctx
+                                .input(|i| i.pointer.middle_down() || i.key_down(egui::Key::Space));
+                        if pan {
+                            self.pan_drag_position = Some(pos);
+                        } else if matches!(
+                            self.session.tool,
+                            ToolMode::Select | ToolMode::DirectSelect
+                        ) {
+                            if let Some((sel_id, handle)) = hit_test_resize_handle(
                                 spread,
                                 &self.session.selected_ids,
+                                &self.session.state.layers,
                                 page_width_mm,
                                 pos,
                                 &mm_to_pos,
                             ) {
-                                if let Some(sel_id) = self.session.first_selected_id() {
-                                    if let Some(el) =
-                                        self.session.active_spread().and_then(|spread| {
-                                            spread.elements.iter().find(|e| e.id() == sel_id)
-                                        })
-                                    {
-                                        self.drag_resize = Some(DragResizeOrigin {
-                                            handle,
-                                            start_pointer_mm: (mx, my),
-                                            start_bounds_mm: (
-                                                el.x(),
-                                                el.y(),
-                                                el.width(),
-                                                el.height(),
-                                            ),
-                                            resized: false,
-                                        });
-                                    }
+                                if let Some(el) = spread.elements.iter().find(|e| e.id() == sel_id)
+                                {
+                                    self.drag_resize = Some(DragResizeOrigin {
+                                        handle,
+                                        start_pointer_mm: (mx, my),
+                                        start_bounds_mm: (el.x(), el.y(), el.width(), el.height()),
+                                        resized: false,
+                                    });
+                                    self.session.select_single(Some(&sel_id));
                                 }
-                            } else if let Some(el) = hit_test_element(spread, page_width_mm, mx, my)
-                            {
+                            } else if let Some(el) = hit_test_selectable_element(
+                                spread,
+                                &self.session.state.layers,
+                                page_width_mm,
+                                mx,
+                                my,
+                            ) {
                                 let eid = el.id().to_string();
                                 let ex = el.x();
                                 let ey = el.y();
@@ -3025,15 +3467,23 @@ impl StudioApp {
 
                 let frame_drag = self.drag_move.is_some() || self.drag_resize.is_some();
                 // Windows can deliver the final pointer move and button release in one frame.
-                if resp.dragged() || (frame_drag && resp.drag_stopped()) {
-                    if matches!(self.session.tool, ToolMode::Hand)
-                        || ctx.input(|i| i.pointer.middle_down() || i.key_down(egui::Key::Space))
-                    {
-                        let d = resp.drag_delta();
-                        self.session.pan_px[0] += d.x;
-                        self.session.pan_px[1] += d.y;
-                    } else if let Some(ref mut dr) = self.drag_resize {
-                        if let Some(pos) = resp.interact_pointer_pos() {
+                let drag_position = quick_drag
+                    .map(|(_, to, _)| to)
+                    .or_else(|| resp.interact_pointer_pos());
+                let drag_finished = resp.drag_stopped() || quick_drag.is_some();
+                if let Some(previous) = self.pan_drag_position {
+                    if let Some(pos) = drag_position {
+                        let delta = pos - previous;
+                        self.session.pan_px[0] += delta.x;
+                        self.session.pan_px[1] += delta.y;
+                        self.pan_drag_position = Some(pos);
+                    }
+                    if drag_finished || !resp.dragged() {
+                        self.pan_drag_position = None;
+                    }
+                } else if resp.dragged() || (frame_drag && drag_finished) {
+                    if let Some(ref mut dr) = self.drag_resize {
+                        if let Some(pos) = drag_position {
                             let (mx, my) = pos_to_mm(pos);
                             let dx = mx - dr.start_pointer_mm.0;
                             let dy = my - dr.start_pointer_mm.1;
@@ -3078,16 +3528,20 @@ impl StudioApp {
                                     nw = (sw - dx).max(4.0);
                                 }
                             }
-                            self.session.resize_selected_live_mm(nx, ny, nw, nh);
-                            dr.resized = true;
+                            dr.resized |= self.session.resize_selected_live_mm(nx, ny, nw, nh);
                         }
                     } else if let Some(ref mut dm) = self.drag_move {
-                        if let Some(pos) = resp.interact_pointer_pos() {
+                        if let Some(pos) = drag_position {
                             let (mx, my) = pos_to_mm(pos);
                             let target_x = dm.start_elem_mm.0 + (mx - dm.start_pointer_mm.0);
                             let target_y = dm.start_elem_mm.1 + (my - dm.start_pointer_mm.1);
-                            let snap = !ctx.input(|i| i.modifiers.alt);
-                            if self.session.move_selected_live_mm(target_x, target_y, snap) {
+                            let snap = !quick_drag
+                                .map_or_else(|| ctx.input(|i| i.modifiers.alt), |(_, _, alt)| alt);
+                            if self
+                                .session
+                                .update_live_frame_position(target_x, target_y, snap)
+                                == Some(true)
+                            {
                                 dm.moved = true;
                             }
                         }
@@ -3098,7 +3552,7 @@ impl StudioApp {
                     }
                 }
 
-                if resp.drag_stopped() {
+                if drag_finished {
                     self.draw_cur_mm = None;
                     if let Some(dr) = self.drag_resize.take() {
                         if dr.resized {
@@ -3179,19 +3633,16 @@ impl StudioApp {
                 self.render_canvas_text_edit(ui, &mm_to_pos, px_per_mm);
 
                 // Live marquee preview while dragging out a new frame
+                let accent = ui.visuals().selection.stroke.color;
                 if let (Some((sx, sy)), Some((cx, cy))) = (self.draw_start_mm, self.draw_cur_mm) {
                     let p0 = mm_to_pos(sx.min(cx), sy.min(cy));
                     let p1 = mm_to_pos(sx.max(cx), sy.max(cy));
                     let mrect = Rect::from_min_max(p0, p1);
-                    painter.rect_filled(
-                        mrect,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(13, 153, 255, 28),
-                    );
+                    painter.rect_filled(mrect, CornerRadius::ZERO, accent.gamma_multiply(0.12));
                     painter.rect_stroke(
                         mrect,
                         CornerRadius::ZERO,
-                        Stroke::new(1.2, ACCENT_CYAN),
+                        Stroke::new(1.2, accent),
                         StrokeKind::Outside,
                     );
                 }
@@ -3218,14 +3669,20 @@ impl StudioApp {
                             painter.rect_filled(
                                 badge,
                                 CornerRadius::same(4),
-                                Color32::from_rgba_unmultiplied(13, 153, 255, 230),
+                                ui.visuals().panel_fill,
+                            );
+                            painter.rect_stroke(
+                                badge,
+                                CornerRadius::same(4),
+                                Stroke::new(1.0, accent),
+                                StrokeKind::Inside,
                             );
                             painter.text(
                                 badge.center(),
                                 Align2::CENTER_CENTER,
                                 txt,
                                 FontId::monospace(10.5),
-                                Color32::WHITE,
+                                ui.visuals().text_color(),
                             );
                         }
                     }
@@ -3315,7 +3772,13 @@ impl StudioApp {
                                 ui.selectable_value(&mut self.session.new_preset, p, label);
                             }
                         });
-                        if ui.button("Create Document").clicked() {
+                        if ui
+                            .add_enabled(
+                                self.linked_edit.is_none(),
+                                egui::Button::new("Create Document"),
+                            )
+                            .clicked()
+                        {
                             let t = self.session.new_title.clone();
                             let p = self.session.new_preset.clone();
                             let f = self.session.new_facing;
@@ -3332,16 +3795,15 @@ impl StudioApp {
                             egui::TextEdit::multiline(&mut self.inline_text_buf).desired_rows(12),
                         );
                         if ui.button("Apply Story Changes").clicked() {
-                            if let Some(id) = self
+                            let id = self
                                 .inline_edit_id
-                                .clone()
-                                .or_else(|| self.session.first_selected_id().map(str::to_string))
-                            {
-                                let buf = self.inline_text_buf.clone();
-                                let _ = self.session.edit_element_text(&id, &buf);
-                            }
-                            self.inline_edit_id = None;
+                                .take()
+                                .or_else(|| self.session.first_selected_id().map(str::to_string));
                             self.session.modal = None;
+                            if let Some(id) = id {
+                                let buf = self.inline_text_buf.clone();
+                                self.apply_text_edit(&id, &buf);
+                            }
                         }
                     });
             }
@@ -3667,6 +4129,11 @@ impl StudioApp {
             return;
         }
         self.finish_canvas_text_edit();
+        if self.linked_edit.is_some() {
+            self.session.status_message =
+                "The story is reflowing. Save or export after it finishes.".into();
+            return;
+        }
         self.finish_title_edit();
         if let Some(message) = self.pending_control_edit.take() {
             self.commit_control_edit(message);
@@ -3716,6 +4183,11 @@ impl StudioApp {
     }
 
     pub(crate) fn defer_close_for_save(&mut self) -> bool {
+        self.finish_canvas_text_edit();
+        if self.linked_edit.is_some() {
+            self.session.status_message = "The story is reflowing. Close after it finishes.".into();
+            return true;
+        }
         if let Some(save) = &mut self.project_save {
             save.close_after_save = true;
             true
@@ -3755,6 +4227,7 @@ impl StudioApp {
                     && self.drag_move.as_ref().is_none_or(|drag| !drag.moved)
                     && self.drag_resize.as_ref().is_none_or(|drag| !drag.resized)
                     && self.pending_control_edit.is_none()
+                    && self.linked_edit.is_none()
                     && self.canvas_text_edit.is_none();
                 self.session.dirty = !up_to_date;
                 self.session.status_message = if up_to_date {
@@ -3818,6 +4291,11 @@ impl StudioApp {
             return;
         }
         self.finish_canvas_text_edit();
+        if self.linked_edit.is_some() {
+            self.session.status_message =
+                "The story is reflowing. Open another document after it finishes.".into();
+            return;
+        }
         let (send, result) = std::sync::mpsc::sync_channel(1);
         let ctx = ctx.clone();
         match std::thread::Builder::new()
@@ -3858,7 +4336,8 @@ impl StudioApp {
                     && self.pending_control_edit.is_none()
                     && self.drag_move.is_none()
                     && self.drag_resize.is_none()
-                    && self.canvas_text_edit.is_none() =>
+                    && self.canvas_text_edit.is_none()
+                    && self.linked_edit.is_none() =>
             {
                 self.session
                     .replace_state(project.state, project.save_path, project.message);
@@ -3880,6 +4359,7 @@ impl StudioApp {
 
     pub fn render_ui_frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.ui_context = Some(ctx.clone());
         #[cfg(any(target_os = "windows", test))]
         let measure =
             ctx.cumulative_frame_nr() == 0 && std::env::var_os("RECTO_LOG_FRAME_TIMES").is_some();
@@ -3903,6 +4383,7 @@ impl StudioApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.finish_project_save(&ctx);
+        self.finish_linked_edit();
         self.finish_project_load();
         self.sync_theme_and_fonts(&ctx);
         if !ctx.input(|input| input.pointer.primary_down()) {
@@ -3964,12 +4445,8 @@ impl StudioApp {
                             .color(save_color),
                     );
                     ui.separator();
-                    let issues = self.session.preflight_issues.len();
-                    let errors = self
-                        .session
-                        .preflight_issues
-                        .iter()
-                        .any(|issue| issue.severity == "error");
+                    let issues = self.session.preflight_issues().len();
+                    let errors = self.session.preflight_error_count() > 0;
                     let (preflight, color) = match (errors, issues) {
                         (_, 0) => (
                             "Preflight: No issues".to_owned(),
@@ -4287,6 +4764,128 @@ mod tests {
             .find(|element| element.id() == id)
             .unwrap();
         assert!(frame.x() > 80.0, "release position was lost: {}", frame.x());
+        assert!(app.session.undo());
+        app.session.select_single(None);
+        let _ = render_test_frame(&ctx, &mut app);
+        let mut input = desktop_input();
+        input.events = vec![
+            egui::Event::PointerMoved(origin),
+            pointer_button(origin, true),
+            egui::Event::PointerMoved(end),
+            pointer_button(end, false),
+        ];
+        let mut output = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
+        output.textures_delta.clear();
+        let frame = app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|element| element.id() == id)
+            .unwrap();
+        assert!(frame.x() > 80.0, "same-frame drag was lost: {}", frame.x());
+        assert!(app.session.undo());
+
+        app.session.tool = ToolMode::Hand;
+        let _ = render_test_frame(&ctx, &mut app);
+        for frame_count in [1, 2, 3] {
+            app.session.pan_px = [0.0; 2];
+            let press = [
+                egui::Event::PointerMoved(origin),
+                pointer_button(origin, true),
+            ];
+            let release = [egui::Event::PointerMoved(end), pointer_button(end, false)];
+            let frames = match frame_count {
+                1 => vec![press.into_iter().chain(release).collect()],
+                2 => vec![press.to_vec(), release.to_vec()],
+                _ => vec![
+                    press.to_vec(),
+                    vec![egui::Event::PointerMoved(intermediate)],
+                    release.to_vec(),
+                ],
+            };
+            for events in frames {
+                let mut input = desktop_input();
+                input.events = events;
+                let mut output = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
+                output.textures_delta.clear();
+            }
+            assert_eq!(app.session.pan_px, [64.0, 0.0]);
+            assert!(app.pan_drag_position.is_none());
+        }
+    }
+
+    #[test]
+    fn canvas_outlines_only_the_selected_frame_with_the_chosen_accent() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_headless();
+        let id = app
+            .session
+            .add_text_frame(65.0, 65.0, 80.0, 60.0, "Accent preview")
+            .unwrap();
+        app.session.appearance.accent = Accent::Jade;
+        app.session.theme_dirty = true;
+        let output = render_test_frame(&ctx, &mut app);
+        let accent = ctx.global_style().visuals.selection.stroke.color;
+        assert_ne!(accent, ACCENT_CYAN);
+        assert_eq!(app.session.first_selected_id(), Some(id.as_str()));
+        let outlines = |output: &egui::FullOutput| {
+            output
+                .shapes
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        &item.shape,
+                        egui::Shape::Rect(rect) if rect.stroke.color == accent
+                            && rect.stroke.width == 1.5 && rect.rect.width() > 50.0
+                            && rect.rect.height() > 30.0
+                    )
+                })
+                .count()
+        };
+        assert_eq!(outlines(&output), 1);
+        let layer_id = app.session.state.layers[0].id.clone();
+        let spread = app.session.active_spread_mut().unwrap();
+        let frame = spread
+            .elements
+            .iter_mut()
+            .find_map(|element| match element {
+                CanvasElement::Text(frame) if frame.id == id => Some(frame),
+                _ => None,
+            })
+            .unwrap();
+        frame.layer_id = Some(layer_id);
+        let (x, y) = (frame.x + 5.0, frame.y + 5.0);
+        let hit_frame = |app: &StudioApp| {
+            hit_test_selectable_element(
+                app.session.active_spread().unwrap(),
+                &app.session.state.layers,
+                app.session.state.settings.width_mm,
+                x,
+                y,
+            )
+            .is_some_and(|element| element.id() == id)
+        };
+        assert!(hit_frame(&app));
+        app.session.state.layers[0].visible = false;
+        app.session.invalidate_layout();
+        assert!(!hit_frame(&app));
+        assert_eq!(outlines(&render_test_frame(&ctx, &mut app)), 0);
+        app.session.retain_selectable_frames();
+        assert_eq!(app.session.first_selected_id(), None);
+        assert!(app.session.state.selected_element_ids.is_empty());
+        app.session.state.layers[0].visible = true;
+        assert!(hit_frame(&app));
+        app.session.select_single(Some(&id));
+        app.session.state.layers[0].locked = true;
+        app.session.retain_selectable_frames();
+        assert!(!hit_frame(&app));
+        assert_eq!(app.session.first_selected_id(), None);
+        app.session.state.layers[0].locked = false;
+        assert!(hit_frame(&app));
+        app.session.select_single(None);
+        assert_eq!(outlines(&render_test_frame(&ctx, &mut app)), 0);
     }
 
     #[test]
@@ -4333,11 +4932,10 @@ mod tests {
             .sum();
         let ctx = egui::Context::default();
         app.start_pdf_export(&ctx, destination.clone(), "screen");
-        assert!(
-            app.project_save
-                .as_ref()
-                .is_some_and(|write| write.export_label == Some("PDF"))
-        );
+        assert!(app
+            .project_save
+            .as_ref()
+            .is_some_and(|write| write.export_label == Some("PDF")));
         app.session.state.settings.title = "Later edit".into();
         app.session.commit_mutation("Edited title.");
         let start = std::time::Instant::now();
@@ -4367,11 +4965,10 @@ mod tests {
             .unwrap();
         let ctx = egui::Context::default();
         app.start_booklet_export(&ctx, destination.clone(), "2up");
-        assert!(
-            app.project_save
-                .as_ref()
-                .is_some_and(|write| write.export_label == Some("PDF"))
-        );
+        assert!(app
+            .project_save
+            .as_ref()
+            .is_some_and(|write| write.export_label == Some("PDF")));
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while app.project_save.is_some() {
             app.finish_project_save(&ctx);
@@ -4396,11 +4993,10 @@ mod tests {
             destination.clone(),
             Some(PublicationExport::PrintPackage),
         );
-        assert!(
-            app.project_save
-                .as_ref()
-                .is_some_and(|job| job.export_label == Some("print package ZIP"))
-        );
+        assert!(app
+            .project_save
+            .as_ref()
+            .is_some_and(|job| job.export_label == Some("print package ZIP")));
         app.session.state.settings.title = "Edited during export".into();
         app.session.commit_mutation("Changed title.");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -4500,6 +5096,60 @@ mod tests {
     }
 
     #[test]
+    fn opening_overview_reveals_the_current_spread_in_a_large_book() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_headless();
+        let template = app.session.active_spread().unwrap().clone();
+        app.session.state.spreads = vec![template; 256];
+        app.session.state.active_spread_index = 240;
+        app.toggle_spread_overview();
+        render_test_frame(&ctx, &mut app);
+        assert!(app.overview_previews.tiles.contains_key(&240));
+        assert!(!app.overview_previews.tiles.contains_key(&0));
+
+        app.toggle_spread_overview();
+        app.open_spread(17);
+        app.toggle_spread_overview();
+        render_test_frame(&ctx, &mut app);
+        assert!(app.overview_previews.tiles.contains_key(&17));
+        assert!(!app.overview_previews.tiles.contains_key(&240));
+    }
+
+    #[test]
+    fn overview_refreshes_cached_artwork_when_layers_are_hidden_or_shown() {
+        use recto_core::model::types::ShapeElement;
+
+        let mut app = StudioApp::new_headless();
+        let layer = app.session.state.layers[0].id.clone();
+        let spread = app.session.active_spread_mut().unwrap();
+        spread.elements.push(CanvasElement::from(ShapeElement {
+            id: "overview-layer-check".into(),
+            page_id: spread.pages[0].id.clone(),
+            x: 25.0,
+            y: 25.0,
+            width: 60.0,
+            height: 45.0,
+            opacity: 1.0,
+            fill_color: "#419b67".into(),
+            layer_id: Some(layer),
+            ..Default::default()
+        }));
+        app.show_spread_overview = true;
+        let ctx = egui::Context::default();
+        let visible = |app: &mut StudioApp| {
+            render_test_frame(&ctx, app).shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Mesh(mesh)
+                    if mesh.vertices.iter().any(|vertex| vertex.color == Color32::from_rgb(0x41, 0x9b, 0x67)))
+            })
+        };
+        assert!(visible(&mut app));
+        app.session.state.layers[0].visible = false;
+        assert!(!visible(&mut app));
+        app.session.state.layers[0].visible = true;
+        assert!(visible(&mut app));
+    }
+
+    #[test]
     fn overview_paint_work_scales_with_viewport() {
         let mut app = StudioApp::new_headless();
         let spread = app.session.active_spread().unwrap().clone();
@@ -4519,6 +5169,66 @@ mod tests {
             short.shapes.len(),
             long.shapes.len()
         );
+    }
+
+    #[test]
+    fn overview_reuses_dense_preview_meshes_until_the_document_changes() {
+        let mut app = StudioApp::new_headless();
+        let spread = app.session.active_spread_mut().unwrap();
+        let text = spread
+            .elements
+            .iter()
+            .find_map(|element| match element {
+                CanvasElement::Text(frame) => Some(frame.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap();
+        spread.elements = (0..128)
+            .map(|index| {
+                let mut frame = text.clone();
+                frame.id = format!("overview-frame-{index}");
+                frame.height = 180.0;
+                CanvasElement::from(frame)
+            })
+            .collect();
+        let active = app.session.state.active_spread_index;
+        let neighboring = 1 - active;
+        let neighboring_page = app.session.state.spreads[neighboring].pages[0].id.clone();
+        let mut neighboring_elements = app.session.state.spreads[active].elements.clone();
+        for element in &mut neighboring_elements {
+            if let CanvasElement::Text(frame) = element {
+                frame.page_id.clone_from(&neighboring_page);
+            }
+        }
+        app.session.state.spreads[neighboring].elements = neighboring_elements;
+        app.show_spread_overview = true;
+        let ctx = egui::Context::default();
+        let batches = |output: egui::FullOutput| {
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|item| match item.shape {
+                    egui::Shape::Mesh(mesh) if mesh.vertices.len() > 1024 => Some(mesh),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        render_test_frame(&ctx, &mut app);
+        let first = batches(render_test_frame(&ctx, &mut app));
+        let second = batches(render_test_frame(&ctx, &mut app));
+        assert_eq!(first.len(), 2);
+        assert_eq!(second.len(), 2);
+        assert!(first
+            .iter()
+            .zip(&second)
+            .all(|(before, after)| std::sync::Arc::ptr_eq(before, after)));
+
+        app.session.active_spread_mut().unwrap().elements.clear();
+        app.session
+            .commit_active_spread("Removed the dense preview frames.");
+        let after_edit = batches(render_test_frame(&ctx, &mut app));
+        assert_eq!(after_edit.len(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first[neighboring], &after_edit[0]));
     }
 
     #[test]
@@ -4696,6 +5406,39 @@ mod tests {
     }
 
     #[test]
+    fn properties_scroll_resets_for_a_new_frame_and_stays_put_on_refresh() {
+        let mut app = StudioApp::new_headless();
+        app.session.state.active_spread_index = 1;
+        app.session.select_single(Some("elem-img-left"));
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 150.0))),
+            ..Default::default()
+        };
+        let render = |app: &mut StudioApp| {
+            let mut offset = 0.0;
+            let mut output = ctx.run_ui(input(), |ui| {
+                offset = app.render_properties_inspector(ui).state.clamped_offset().y;
+            });
+            output.textures_delta.clear();
+            offset
+        };
+        assert_eq!(render(&mut app), 0.0);
+        let mut output = ctx.run_ui(input(), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(RightTab::Properties.label())
+                .vertical_scroll_offset(60.0)
+                .show(ui, |ui| ui.add_space(500.0));
+        });
+        output.textures_delta.clear();
+        assert_eq!(render(&mut app), 60.0);
+        assert_eq!(render(&mut app), 60.0);
+
+        app.session.select_single(Some("elem-headline-right"));
+        assert_eq!(render(&mut app), 0.0);
+    }
+
+    #[test]
     fn compact_inspector_keeps_transform_labels_inside_the_dock() {
         let mut app = StudioApp::new_headless();
         app.session.select_single(Some("elem-headline-right"));
@@ -4710,6 +5453,7 @@ mod tests {
                 |ui| app.render_ui_frame(ui),
             );
             output.textures_delta.clear();
+            let mut dimensions_y = [0.0; 2];
             for label in ["Transform · mm", "Width", "Height", "Opacity"] {
                 let (text, clip) = output
                     .shapes
@@ -4727,7 +5471,13 @@ mod tests {
                         .contains_rect(Rect::from_min_size(text.pos, text.galley.size())),
                     "{label} is clipped"
                 );
+                match label {
+                    "Width" => dimensions_y[0] = text.pos.y,
+                    "Height" => dimensions_y[1] = text.pos.y,
+                    _ => {}
+                }
             }
+            assert!((dimensions_y[0] - dimensions_y[1]).abs() < 1.0);
         }
     }
 
@@ -4745,11 +5495,14 @@ mod tests {
         let x = headline.x() + 5.0;
         let y = headline.y() + 5.0;
         assert_eq!(
-            hit_test_element(spread, width, x + width, y).unwrap().id(),
+            hit_test_selectable_element(spread, &app.session.state.layers, width, x + width, y)
+                .unwrap()
+                .id(),
             headline.id()
         );
         assert_ne!(
-            hit_test_element(spread, width, x, y).map(CanvasElement::id),
+            hit_test_selectable_element(spread, &app.session.state.layers, width, x, y)
+                .map(CanvasElement::id),
             Some(headline.id())
         );
     }
@@ -4822,6 +5575,72 @@ mod tests {
     }
 
     #[test]
+    fn linked_edit_is_applied_only_after_worker_completion() {
+        let mut app = StudioApp::new_headless();
+        let source = app
+            .session
+            .add_text_frame(15.0, 20.0, 110.0, 70.0, "Original story")
+            .unwrap();
+        let target = app
+            .session
+            .add_text_frame(15.0, 100.0, 110.0, 70.0, "")
+            .unwrap();
+        app.session.link_empty_text_frame(&source, &target).unwrap();
+        let ctx = egui::Context::default();
+        app.ui_context = Some(ctx);
+        let finish = |app: &mut StudioApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while app.linked_edit.is_some() {
+                app.finish_linked_edit();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        let revision = app.session.canvas_revision;
+        app.apply_text_edit(&source, "Revised story");
+        assert!(app.linked_edit.is_some());
+        assert_eq!(app.session.canvas_revision, revision);
+        finish(&mut app);
+        assert_eq!(app.session.canvas_revision, revision + 1);
+        let source_text = |app: &StudioApp| {
+            app.session
+                .active_spread()
+                .unwrap()
+                .elements
+                .iter()
+                .find_map(|element| match element {
+                    CanvasElement::Text(frame) if frame.id == source => Some(frame.text.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(source_text(&app), "Revised story");
+        app.apply_text_edit(&source, "Second revision");
+        app.session
+            .add_text_frame(20.0, 180.0, 100.0, 30.0, "Unrelated frame")
+            .unwrap();
+        finish(&mut app);
+        assert_eq!(source_text(&app), "Second revision");
+        assert!(app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .any(|element| {
+                matches!(element, CanvasElement::Text(frame) if frame.text == "Unrelated frame")
+            }));
+        app.apply_text_edit(&source, "Conflicting draft");
+        assert!(app.linked_edit.is_some());
+        app.session.select_single(Some(&source));
+        assert!(app.session.move_selected_mm(5.0, 0.0, false));
+        finish(&mut app);
+        assert_eq!(source_text(&app), "Second revision");
+        assert_eq!(app.inline_text_buf, "Conflicting draft");
+        assert!(matches!(app.session.modal, Some(ModalDialog::StoryEditor)));
+    }
+
+    #[test]
     fn native_text_is_painted_and_canvas_editor_commits_to_the_frame() {
         let mut app = StudioApp::new_headless();
         let id = app
@@ -4831,12 +5650,10 @@ mod tests {
         let ctx = egui::Context::default();
         let _ = render_test_frame(&ctx, &mut app);
         let output = render_test_frame(&ctx, &mut app);
-        assert!(
-            output
-                .shapes
-                .iter()
-                .any(|item| matches!(&item.shape, egui::Shape::Mesh(_)))
-        );
+        assert!(output
+            .shapes
+            .iter()
+            .any(|item| matches!(&item.shape, egui::Shape::Mesh(_))));
         assert!(app.gpu_cache.has_prepared_text("Visible"));
         app.canvas_text_edit = Some(CanvasTextEdit {
             id: id.clone(),
@@ -4845,16 +5662,97 @@ mod tests {
         });
         let _ = render_test_frame(&ctx, &mut app);
         app.finish_canvas_text_edit();
-        assert!(
-            app.session
-                .active_spread()
-                .unwrap()
-                .elements
-                .iter()
-                .any(|element| matches!(
-                    element, CanvasElement::Text(frame) if frame.id == id && frame.text == "Edited"
-                ))
+        assert!(!app.gpu_cache.has_prepared_text("Visible"));
+        assert!(app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .any(|element| matches!(
+                element, CanvasElement::Text(frame) if frame.id == id && frame.text == "Edited"
+            )));
+    }
+
+    #[test]
+    fn text_layout_control_preserves_other_prepared_frames() {
+        let mut app = StudioApp::new_headless();
+        let neighbor = app
+            .session
+            .add_text_frame(25.0, 30.0, 90.0, 40.0, "Neighbor")
+            .unwrap();
+        let target = app
+            .session
+            .add_text_frame(25.0, 80.0, 90.0, 40.0, "Target")
+            .unwrap();
+        let ctx = egui::Context::default();
+        let _ = render_test_frame(&ctx, &mut app);
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app.gpu_cache.has_prepared_text("Neighbor"));
+        assert!(app.gpu_cache.has_prepared_text("Target"));
+        let Some(CanvasElement::Text(frame)) = app
+            .session
+            .active_spread_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find(|item| item.id() == target)
+        else {
+            panic!("expected target text frame")
+        };
+        frame.columns = 2;
+        frame.column_gutter_mm = 7.0;
+        app.commit_control_edit("Updated text frame.");
+        assert!(app.gpu_cache.prepared_frame_size(&neighbor).is_some());
+        assert!(!app.gpu_cache.has_prepared_text("Target"));
+
+        app.gpu_cache.start_story_worker(&ctx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !app.gpu_cache.has_prepared_text("Target") {
+            let _ = render_test_frame(&ctx, &mut app);
+            assert!(app.gpu_cache.prepared_frame_size(&neighbor).is_some());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "updated text never appeared"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert!(app.session.undo());
+        assert!(app.session.active_spread().unwrap().elements.iter().any(|item| {
+            matches!(item, CanvasElement::Text(frame) if frame.id == target && frame.columns == 1)
+        }));
+    }
+
+    #[test]
+    fn undo_on_another_spread_keeps_the_visible_text_preview() {
+        let mut app = StudioApp::new_headless();
+        app.open_spread(0);
+        let visible = app
+            .session
+            .add_text_frame(25.0, 30.0, 98.0, 40.0, "Visible")
+            .unwrap();
+        app.open_spread(1);
+        app.session
+            .add_text_frame(25.0, 30.0, 98.0, 40.0, "Elsewhere")
+            .unwrap();
+        app.open_spread(0);
+        let ctx = egui::Context::default();
+        let _ = render_test_frame(&ctx, &mut app);
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app.gpu_cache.has_prepared_text("Visible"));
+        app.gpu_cache.start_story_worker(&ctx);
+        assert!(app.session.undo());
+        assert_eq!(
+            app.session.history_preserved_layout,
+            Some((app.session.layout_revision, 0))
         );
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app.gpu_cache.prepared_frame_size(&visible).is_some());
+        assert!(!app.gpu_cache.frame_layout_pending(&visible));
+        assert!(app.session.redo());
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app.gpu_cache.prepared_frame_size(&visible).is_some());
+        assert!(!app.gpu_cache.frame_layout_pending(&visible));
     }
 
     #[test]
@@ -4918,6 +5816,59 @@ mod tests {
                 app.session.state.spreads.len(),
                 start.elapsed().as_secs_f64() * 1000.0
             );
+            let linked_frame = app.session.state.spreads.iter().enumerate().rev().find_map(
+                |(spread_index, spread)| {
+                    spread.elements.iter().find_map(|element| match element {
+                        CanvasElement::Text(frame)
+                            if !frame.locked
+                                && frame.prev_frame_id.is_some()
+                                && !frame.text.is_empty() =>
+                        {
+                            Some((spread_index, frame.id.clone(), frame.text.clone()))
+                        }
+                        _ => None,
+                    })
+                },
+            );
+            if let Some((linked_spread, frame_id, original)) = linked_frame {
+                let ctx = egui::Context::default();
+                app.open_spread(linked_spread);
+                for _ in 0..3 {
+                    let output = render_test_frame(&ctx, &mut app);
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                }
+                let revision = app.session.canvas_revision;
+                let revised = format!("Revised. {original}");
+                let start = std::time::Instant::now();
+                app.apply_text_edit(&frame_id, &revised);
+                let queue_ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert!(app.linked_edit.is_some());
+                let mut max_frame_ms = 0.0_f64;
+                while app.linked_edit.is_some() {
+                    let before = std::time::Instant::now();
+                    let output = render_test_frame(&ctx, &mut app);
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    max_frame_ms = max_frame_ms.max(before.elapsed().as_secs_f64() * 1000.0);
+                    assert!(start.elapsed() < std::time::Duration::from_secs(30));
+                    if app.linked_edit.is_some() {
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+                assert_eq!(
+                    app.session.canvas_revision,
+                    revision + 1,
+                    "{}",
+                    app.session.status_message
+                );
+                let edit_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let undo = std::time::Instant::now();
+                assert!(app.session.undo());
+                println!(
+                    "Linked story edit queued in {queue_ms:.2} ms, slowest CPU frame {max_frame_ms:.2} ms, applied in {edit_ms:.2} ms, undo {:.2} ms",
+                    undo.elapsed().as_secs_f64() * 1000.0
+                );
+                app.open_spread(index);
+            }
             measure_spread_drag(app, &id, true, true);
             return;
         }
@@ -5343,6 +6294,87 @@ mod tests {
             frame_times.last().unwrap(),
             opened_at.elapsed().as_secs_f64()
         );
+    }
+
+    #[test]
+    #[ignore = "measures CPU time while scrolling a dense 256-spread overview"]
+    fn report_dense_overview_scroll_times() {
+        let mut app = StudioApp::new_headless();
+        let spread = app.session.active_spread_mut().unwrap();
+        let template = spread
+            .elements
+            .iter()
+            .find_map(|element| match element {
+                CanvasElement::Text(frame) => Some(frame.as_ref().clone()),
+                _ => None,
+            })
+            .unwrap();
+        spread.elements = (0..128)
+            .map(|index| {
+                let mut frame = template.clone();
+                frame.id = format!("overview-scroll-{index}");
+                frame.height = 120.0;
+                frame.y = 20.0 + f64::from(index % 9) * 15.0;
+                CanvasElement::from(frame)
+            })
+            .collect();
+        let spread = spread.clone();
+        app.session.state.spreads = vec![spread; 256];
+
+        for retain_cache in [false, true] {
+            app.overview_previews.tiles.clear();
+            app.session.state.active_spread_index = 0;
+            app.show_spread_overview = false;
+            app.toggle_spread_overview();
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                let output = render_test_frame(&ctx, &mut app);
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            }
+            let mut times = Vec::new();
+            let mut furthest_tile = 0;
+            for frame in 0..96 {
+                let mut input = desktop_input();
+                let travel = if (frame / 24) % 2 == 0 { -160.0 } else { 160.0 };
+                input.events.extend([
+                    egui::Event::PointerMoved(Pos2::new(580.0, 390.0)),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: Vec2::new(0.0, travel),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+                if !retain_cache {
+                    app.overview_previews.tiles.clear();
+                }
+                let start = std::time::Instant::now();
+                let mut output = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
+                output.textures_delta.clear();
+                let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                times.push(start.elapsed().as_secs_f64() * 1000.0);
+                furthest_tile = furthest_tile.max(
+                    app.overview_previews
+                        .tiles
+                        .keys()
+                        .copied()
+                        .max()
+                        .unwrap_or(0),
+                );
+            }
+            assert!(
+                furthest_tile >= 60,
+                "the benchmark did not scroll through the book"
+            );
+            times.sort_by(f64::total_cmp);
+            println!(
+                "Overview cache {retain_cache}: 256 spreads × 128 text frames, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+                times[times.len() / 2],
+                times[times.len() * 95 / 100],
+                times.last().unwrap(),
+            );
+        }
     }
 
     #[test]

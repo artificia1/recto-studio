@@ -9,37 +9,32 @@ pub struct EditRange {
 }
 
 pub fn manuscript_edit_range(before: &str, after: &str) -> Option<EditRange> {
-    let before_chars: Vec<char> = before.chars().collect();
-    let after_chars: Vec<char> = after.chars().collect();
-
-    let mut start = 0;
-    while start < before_chars.len()
-        && start < after_chars.len()
-        && before_chars[start] == after_chars[start]
-    {
-        start += 1;
-    }
-
-    if start == before_chars.len() && start == after_chars.len() {
+    if before == after {
         return None;
     }
 
-    let mut suffix = 0;
-    while suffix < before_chars.len() - start
-        && suffix < after_chars.len() - start
-        && before_chars[before_chars.len() - suffix - 1]
-            == after_chars[after_chars.len() - suffix - 1]
-    {
-        suffix += 1;
+    let mut start = 0;
+    let mut prefix_bytes = 0;
+    for (old, new) in before.chars().zip(after.chars()) {
+        if old != new {
+            break;
+        }
+        start += 1;
+        prefix_bytes += old.len_utf8();
     }
-
-    let replacement: String = after_chars[start..after_chars.len() - suffix]
-        .iter()
-        .collect();
+    let old_tail = &before[prefix_bytes..];
+    let new_tail = &after[prefix_bytes..];
+    let mut suffix_bytes = 0;
+    for (old, new) in old_tail.chars().rev().zip(new_tail.chars().rev()) {
+        if old != new {
+            break;
+        }
+        suffix_bytes += new.len_utf8();
+    }
     Some(EditRange {
         start,
-        end: before_chars.len() - suffix,
-        replacement,
+        end: start + old_tail[..old_tail.len() - suffix_bytes].chars().count(),
+        replacement: new_tail[..new_tail.len() - suffix_bytes].to_owned(),
     })
 }
 

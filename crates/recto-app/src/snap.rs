@@ -1,5 +1,5 @@
-use crate::canvas::page_offset_mm;
-use recto_core::model::types::{CanvasElement, DocumentSettings, Spread};
+use crate::canvas::{element_is_selectable, element_is_visible, element_z_index, page_offset_mm};
+use recto_core::model::types::{CanvasElement, DocumentSettings, Layer, Spread};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapGuide {
@@ -22,7 +22,7 @@ pub fn snap_move_bounds(
     bounds_mm: [f64; 4],
     tolerance_mm: f64,
 ) -> SnapResult {
-    SnapTargets::new(spread, settings, selected_ids).snap(bounds_mm, tolerance_mm)
+    SnapTargets::new(spread, settings, &[], selected_ids).snap(bounds_mm, tolerance_mm)
 }
 
 pub(crate) struct SnapTargets {
@@ -110,6 +110,7 @@ impl SnapTargets {
     pub(crate) fn new(
         spread: &Spread,
         settings: &DocumentSettings,
+        layers: &[Layer],
         selected_ids: &[String],
     ) -> Self {
         let mut x_targets: Vec<(f64, String)> = Vec::new();
@@ -160,7 +161,7 @@ impl SnapTargets {
         }
 
         for el in &spread.elements {
-            if selected_ids.iter().any(|id| id == el.id()) {
+            if selected_ids.iter().any(|id| id == el.id()) || !element_is_visible(el, layers) {
                 continue;
             }
             let ex = el.x() + page_offset_mm(spread, settings.width_mm, el.page_id());
@@ -197,6 +198,16 @@ pub fn hit_test_element(
     x_mm: f64,
     y_mm: f64,
 ) -> Option<&CanvasElement> {
+    hit_test_selectable_element(spread, &[], page_width_mm, x_mm, y_mm)
+}
+
+pub(crate) fn hit_test_selectable_element<'a>(
+    spread: &'a Spread,
+    layers: &[Layer],
+    page_width_mm: f64,
+    x_mm: f64,
+    y_mm: f64,
+) -> Option<&'a CanvasElement> {
     spread
         .elements
         .iter()
@@ -206,14 +217,9 @@ pub fn hit_test_element(
                 && x <= element.x() + element.width().max(1.0)
                 && y_mm >= element.y()
                 && y_mm <= element.y() + element.height().max(1.0)
+                && element_is_selectable(element, layers)
         })
-        .max_by_key(|element| match element {
-            CanvasElement::Text(e) => e.z_index,
-            CanvasElement::Image(e) => e.z_index,
-            CanvasElement::Shape(e) => e.z_index,
-            CanvasElement::Table(e) => e.z_index,
-            CanvasElement::Path(e) => e.z_index,
-        })
+        .max_by_key(|element| element_z_index(element))
 }
 
 #[cfg(test)]

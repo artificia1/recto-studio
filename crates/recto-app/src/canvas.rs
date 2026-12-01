@@ -2,8 +2,8 @@ use std::collections::HashMap;
 
 use image::GenericImageView;
 use recto_core::model::types::{
-    CanvasElement, ImageElement, ProjectState, ShapeElement, Spread, TableElement, TextElement,
-    VectorPathElement,
+    CanvasElement, ImageElement, Layer, ProjectState, ShapeElement, Spread, TableElement,
+    TextElement, VectorPathElement,
 };
 use recto_export::pdf_export::{PdfExportOptions, export_document_to_pdf_from_spreads};
 use recto_export::pdf_flatten::visit_pdf_page_previews_at_scale;
@@ -52,6 +52,52 @@ pub(crate) fn page_offset_mm(spread: &Spread, page_width_mm: f64, page_id: &str)
         .position(|page| page.id == page_id)
         .unwrap_or(0) as f64
         * page_width_mm
+}
+
+pub(crate) fn element_layer_id(element: &CanvasElement) -> Option<&str> {
+    match element {
+        CanvasElement::Text(item) => item.layer_id.as_deref(),
+        CanvasElement::Image(item) => item.layer_id.as_deref(),
+        CanvasElement::Shape(item) => item.layer_id.as_deref(),
+        CanvasElement::Table(item) => item.layer_id.as_deref(),
+        CanvasElement::Path(item) => item.layer_id.as_deref(),
+    }
+}
+
+pub(crate) fn element_z_index(element: &CanvasElement) -> i32 {
+    match element {
+        CanvasElement::Text(item) => item.z_index,
+        CanvasElement::Image(item) => item.z_index,
+        CanvasElement::Shape(item) => item.z_index,
+        CanvasElement::Table(item) => item.z_index,
+        CanvasElement::Path(item) => item.z_index,
+    }
+}
+
+pub(crate) fn element_is_visible(element: &CanvasElement, layers: &[Layer]) -> bool {
+    element_layer_id(element).is_none_or(|id| {
+        layers
+            .iter()
+            .find(|layer| layer.id == id)
+            .is_none_or(|layer| layer.visible)
+    })
+}
+
+pub(crate) fn element_is_selectable(element: &CanvasElement, layers: &[Layer]) -> bool {
+    let locked = match element {
+        CanvasElement::Text(item) => item.locked,
+        CanvasElement::Image(item) => item.locked,
+        CanvasElement::Shape(item) => item.locked,
+        CanvasElement::Table(item) => item.locked,
+        CanvasElement::Path(item) => item.locked,
+    };
+    !locked
+        && element_layer_id(element).is_none_or(|id| {
+            layers
+                .iter()
+                .find(|layer| layer.id == id)
+                .is_none_or(|layer| layer.visible && !layer.locked)
+        })
 }
 
 pub fn parse_hex_rgba(hex: &str, opacity: f64) -> Option<Color> {

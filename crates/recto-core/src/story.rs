@@ -78,41 +78,25 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
     if prev == normalized {
         return content.clone();
     }
-    let old_chars: Vec<char> = prev.chars().collect();
-    let new_chars: Vec<char> = normalized.chars().collect();
-    let mut prefix = 0usize;
-    while prefix < old_chars.len()
-        && prefix < new_chars.len()
-        && old_chars[prefix] == new_chars[prefix]
-    {
-        prefix += 1;
-    }
-    let mut suffix = 0usize;
-    while suffix < old_chars.len() - prefix
-        && suffix < new_chars.len() - prefix
-        && old_chars[old_chars.len() - 1 - suffix] == new_chars[new_chars.len() - 1 - suffix]
-    {
-        suffix += 1;
-    }
-    let insert_slice: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
-    let del_start = prefix;
-    let del_end = old_chars.len() - suffix;
+    let edit = crate::layout::manuscript::manuscript_edit_range(&prev, &normalized)
+        .expect("changed story text");
+    let insert_slice = edit.replacement;
+    let del_start = edit.start;
+    let del_end = edit.end;
 
-    let mut paragraphs = content.paragraphs.clone();
+    let paragraphs = &content.paragraphs;
     if paragraphs.is_empty() {
         return plain_story(&normalized, None);
     }
 
     // Flatten with paragraph break tracking at char indices
-    let mut rebuilt = String::new();
-    let _ = &mut rebuilt;
     let mut char_cursor = 0usize;
     let mut result_paras: Vec<StoryParagraph> = Vec::new();
     let mut current_runs: Vec<StoryRun> = Vec::new();
     let mut current_meta = paragraphs[0].clone();
     let mut inserted = false;
 
-    for (p_idx, para) in paragraphs.iter_mut().enumerate() {
+    for (p_idx, para) in paragraphs.iter().enumerate() {
         if p_idx > 0 {
             let br_pos = char_cursor;
             char_cursor += 1;
@@ -134,16 +118,21 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
             }
         }
         for run in &para.runs {
-            let run_chars: Vec<char> = run.text.chars().collect();
             let r_start = char_cursor;
-            let r_end = char_cursor + run_chars.len();
+            let r_end = char_cursor + run.text.chars().count();
             char_cursor = r_end;
+            let byte_at = |offset| {
+                run.text
+                    .char_indices()
+                    .nth(offset)
+                    .map_or(run.text.len(), |(byte, _)| byte)
+            };
 
             if !inserted && del_start <= r_end && del_start >= r_start {
                 let before_len = del_start - r_start;
                 if before_len > 0 {
                     let mut r = run.clone();
-                    r.text = run_chars[..before_len].iter().collect();
+                    r.text = run.text[..byte_at(before_len)].to_owned();
                     current_runs.push(r);
                 }
                 inserted = true;
@@ -162,18 +151,18 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
                 if del_end < r_end {
                     let after_idx = del_end - r_start;
                     let mut r = run.clone();
-                    r.text = run_chars[after_idx..].iter().collect();
+                    r.text = run.text[byte_at(after_idx)..].to_owned();
                     current_runs.push(r);
                 }
             } else if r_end <= del_start || r_start >= del_end {
                 current_runs.push(run.clone());
             } else if r_start < del_start && r_end > del_start {
                 let mut r = run.clone();
-                r.text = run_chars[..(del_start - r_start)].iter().collect();
+                r.text = run.text[..byte_at(del_start - r_start)].to_owned();
                 current_runs.push(r);
             } else if r_start < del_end && r_end > del_end {
                 let mut r = run.clone();
-                r.text = run_chars[(del_end - r_start)..].iter().collect();
+                r.text = run.text[byte_at(del_end - r_start)..].to_owned();
                 current_runs.push(r);
             }
         }
@@ -531,6 +520,18 @@ mod tests {
         let edited = edit_story(&content, "Hello rust world");
         assert_eq!(story_text(&edited), "Hello rust world");
         assert_eq!(edited.paragraphs[0].style_id.as_deref(), Some("style-body"));
+
+        let multilingual = plain_story("Я🍎本\n古い文🌿", Some("style-body"));
+        for revised in [
+            "Я🍎新しい本\n古い文🌿",
+            "Я🍎本\n古い文",
+            "Я🍎本\n古い文🌿末",
+            "🍎本\n古い文🌿",
+        ] {
+            let edited = edit_story(&multilingual, revised);
+            assert_eq!(story_text(&edited), revised);
+            assert_eq!(edited.paragraphs[0].style_id.as_deref(), Some("style-body"));
+        }
     }
 
     #[test]

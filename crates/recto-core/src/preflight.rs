@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-use crate::model::types::{CanvasElement, PreflightIssue, ProjectState};
+use crate::model::types::{CanvasElement, DocumentSettings, PreflightIssue, ProjectState, Spread};
 use crate::story::master_dependencies;
 
 pub fn calculate_tac_percentage(color_str: Option<&str>) -> u32 {
@@ -55,12 +55,60 @@ pub fn run_editor_preflight(snapshot: &ProjectState) -> Vec<PreflightIssue> {
         .collect()
 }
 
+fn estimated_overset_lines(text: &str, lines: f64, chars_per_line: f64) -> Option<usize> {
+    // UTF-8 byte length bounds the character count from above. Most fitting
+    // frames can skip scanning their text entirely.
+    let capacity = lines * chars_per_line;
+    if text.len() as f64 <= capacity * 1.15 {
+        return None;
+    }
+
+    let mut characters = 0;
+    let mut used_lines = 0.0;
+    for (index, paragraph) in text.split('\n').enumerate() {
+        let count = if paragraph.is_ascii() {
+            paragraph.len()
+        } else {
+            paragraph.chars().count()
+        };
+        characters += count + usize::from(index > 0);
+        used_lines += (count as f64 / chars_per_line).ceil().max(1.0);
+    }
+    (used_lines > lines && characters as f64 > capacity * 1.15).then(|| {
+        ((used_lines - lines) as usize)
+            .max(((characters as f64 - capacity) / chars_per_line).ceil() as usize)
+    })
+}
+
 pub fn run_spread_preflight(snapshot: &ProjectState, spread_idx: usize) -> Vec<PreflightIssue> {
     let Some(spread) = snapshot.spreads.get(spread_idx) else {
         return Vec::new();
     };
     let mut issues = Vec::new();
-    let settings = &snapshot.settings;
+    for element in &spread.elements {
+        check_frame(&snapshot.settings, spread, spread_idx, element, &mut issues);
+    }
+    issues
+}
+
+pub fn run_frame_preflight(
+    settings: &DocumentSettings,
+    spread: &Spread,
+    spread_idx: usize,
+    element: &CanvasElement,
+) -> Vec<PreflightIssue> {
+    let mut issues = Vec::new();
+    check_frame(settings, spread, spread_idx, element, &mut issues);
+    issues
+}
+
+fn check_frame(
+    settings: &DocumentSettings,
+    spread: &Spread,
+    spread_idx: usize,
+    el: &CanvasElement,
+    issues: &mut Vec<PreflightIssue>,
+) {
     let page_w = settings.width_mm;
     let page_h = settings.height_mm;
     let bleed_mm = settings.bleed_mm;
@@ -70,111 +118,92 @@ pub fn run_spread_preflight(snapshot: &ProjectState, spread_idx: usize) -> Vec<P
         .map(|c| c.tac_limit as u32)
         .unwrap_or(300);
 
-    for el in &spread.elements {
-        let page_num = spread
-            .pages
-            .iter()
-            .find(|p| p.id == el.page_id())
-            .or_else(|| spread.pages.first())
-            .map(|p| p.page_number)
-            .unwrap_or(spread_idx as u32 + 1);
+    let page_num = spread
+        .pages
+        .iter()
+        .find(|p| p.id == el.page_id())
+        .or_else(|| spread.pages.first())
+        .map(|p| p.page_number)
+        .unwrap_or(spread_idx as u32 + 1);
 
-        match el {
-            CanvasElement::Text(t) if t.pasteboard != Some(true) => {
-                if t.next_frame_id.is_none() && !t.text.is_empty() {
-                    let pad = t.padding_mm;
-                    let cols = t.columns.max(1) as f64;
-                    let col_w = ((t.width - pad * 2.0 - (cols - 1.0) * t.column_gutter_mm) / cols)
-                        .max(10.0);
-                    let height = (t.height - pad * 2.0).max(10.0);
-                    let font_pt = t.font_size_pt.max(1.0);
-                    let lines = (height / (font_pt * t.line_height.max(0.5) * 25.4 / 72.0))
-                        .floor()
-                        .max(1.0)
-                        * cols;
-                    let chars_per_line = (col_w / (font_pt * 0.45 * 25.4 / 72.0)).floor().max(10.0);
-                    let cap = lines * chars_per_line;
-                    let used_lines: f64 = t
-                        .text
-                        .split('\n')
-                        .map(|seg| {
-                            (seg.chars().count() as f64 / chars_per_line)
-                                .ceil()
-                                .max(1.0)
-                        })
-                        .sum();
-                    if used_lines > lines && (t.text.chars().count() as f64) > cap * 1.15 {
-                        let excess = ((used_lines - lines) as usize).max(
-                            ((t.text.chars().count() as f64 - cap) / chars_per_line).ceil()
-                                as usize,
-                        );
-                        issues.push(PreflightIssue {
-                                id: format!("preflight-overset-{spread_idx}-{}", t.id),
-                                severity: "error".into(),
-                                code: "OVERSET_TEXT".into(),
-                                message: format!("Text frame overflows available area by ~{excess} lines. Link to next frame or enlarge frame."),
-                                spread_index: spread_idx,
-                                page_number: Some(page_num),
-                                element_id: Some(t.id.clone()),
-                                action_label: None,
-                            });
-                    }
-                }
-                if calculate_tac_percentage(Some(&t.color)) > tac_limit {
+    match el {
+        CanvasElement::Text(t) if t.pasteboard != Some(true) => {
+            if t.next_frame_id.is_none() && !t.text.is_empty() {
+                let pad = t.padding_mm;
+                let cols = t.columns.max(1) as f64;
+                let col_w =
+                    ((t.width - pad * 2.0 - (cols - 1.0) * t.column_gutter_mm) / cols).max(10.0);
+                let height = (t.height - pad * 2.0).max(10.0);
+                let font_pt = t.font_size_pt.max(1.0);
+                let lines = (height / (font_pt * t.line_height.max(0.5) * 25.4 / 72.0))
+                    .floor()
+                    .max(1.0)
+                    * cols;
+                let chars_per_line = (col_w / (font_pt * 0.45 * 25.4 / 72.0)).floor().max(10.0);
+                if let Some(excess) = estimated_overset_lines(&t.text, lines, chars_per_line) {
                     issues.push(PreflightIssue {
-                        id: format!("preflight-tac-{spread_idx}-{}", t.id),
-                        severity: "warning".into(),
-                        code: "EXCESSIVE_INK_COVERAGE".into(),
-                        message: format!(
-                            "Text color exceeds total ink coverage limit ({tac_limit}%)."
-                        ),
-                        spread_index: spread_idx,
-                        page_number: Some(page_num),
-                        element_id: Some(t.id.clone()),
-                        action_label: None,
-                    });
+                            id: format!("preflight-overset-{spread_idx}-{}", t.id),
+                            severity: "error".into(),
+                            code: "OVERSET_TEXT".into(),
+                            message: format!("Text frame overflows available area by ~{excess} lines. Link to next frame or enlarge frame."),
+                            spread_index: spread_idx,
+                            page_number: Some(page_num),
+                            element_id: Some(t.id.clone()),
+                            action_label: None,
+                        });
                 }
             }
-            CanvasElement::Image(img) if img.pasteboard != Some(true) => {
-                if let Some(dpi) = img.actual_dpi {
-                    if dpi < 300.0 {
-                        issues.push(PreflightIssue {
-                                id: format!("preflight-dpi-{spread_idx}-{}", img.id),
-                                severity: if dpi < 150.0 { "error" } else { "warning" }.into(),
-                                code: "LOW_RESOLUTION_IMAGE".into(),
-                                message: format!("Image effective resolution is {:.0} PPI (below 300 PPI press minimum).", dpi),
-                                spread_index: spread_idx,
-                                page_number: Some(page_num),
-                                element_id: Some(img.id.clone()),
-                                action_label: None,
-                            });
-                    }
-                }
-                let touches_edge = img.x < 1.0
-                    || img.y < 1.0
-                    || img.x + img.width > page_w - 1.0
-                    || img.y + img.height > page_h - 1.0;
-                if bleed_mm > 0.0
-                    && touches_edge
-                    && (img.x > -bleed_mm + 0.5 || img.y > -bleed_mm + 0.5)
-                {
-                    issues.push(PreflightIssue {
-                        id: format!("preflight-bleed-{spread_idx}-{}", img.id),
-                        severity: "warning".into(),
-                        code: "INSUFFICIENT_BLEED".into(),
-                        message: "Edge image stops near trim without extending to full bleed box."
-                            .into(),
-                        spread_index: spread_idx,
-                        page_number: Some(page_num),
-                        element_id: Some(img.id.clone()),
-                        action_label: None,
-                    });
-                }
+            if calculate_tac_percentage(Some(&t.color)) > tac_limit {
+                issues.push(PreflightIssue {
+                    id: format!("preflight-tac-{spread_idx}-{}", t.id),
+                    severity: "warning".into(),
+                    code: "EXCESSIVE_INK_COVERAGE".into(),
+                    message: format!("Text color exceeds total ink coverage limit ({tac_limit}%)."),
+                    spread_index: spread_idx,
+                    page_number: Some(page_num),
+                    element_id: Some(t.id.clone()),
+                    action_label: None,
+                });
             }
-            _ => {}
         }
+        CanvasElement::Image(img) if img.pasteboard != Some(true) => {
+            if let Some(dpi) = img.actual_dpi {
+                if dpi < 300.0 {
+                    issues.push(PreflightIssue {
+                            id: format!("preflight-dpi-{spread_idx}-{}", img.id),
+                            severity: if dpi < 150.0 { "error" } else { "warning" }.into(),
+                            code: "LOW_RESOLUTION_IMAGE".into(),
+                            message: format!("Image effective resolution is {:.0} PPI (below 300 PPI press minimum).", dpi),
+                            spread_index: spread_idx,
+                            page_number: Some(page_num),
+                            element_id: Some(img.id.clone()),
+                            action_label: None,
+                        });
+                }
+            }
+            let touches_edge = img.x < 1.0
+                || img.y < 1.0
+                || img.x + img.width > page_w - 1.0
+                || img.y + img.height > page_h - 1.0;
+            if bleed_mm > 0.0
+                && touches_edge
+                && (img.x > -bleed_mm + 0.5 || img.y > -bleed_mm + 0.5)
+            {
+                issues.push(PreflightIssue {
+                    id: format!("preflight-bleed-{spread_idx}-{}", img.id),
+                    severity: "warning".into(),
+                    code: "INSUFFICIENT_BLEED".into(),
+                    message: "Edge image stops near trim without extending to full bleed box."
+                        .into(),
+                    spread_index: spread_idx,
+                    page_number: Some(page_num),
+                    element_id: Some(img.id.clone()),
+                    action_label: None,
+                });
+            }
+        }
+        _ => {}
     }
-    issues
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -361,6 +390,33 @@ pub fn print_readiness(state: &ProjectState) -> PrintReadinessReport {
 mod tests {
     use super::*;
     use crate::model::defaults::initial_editorial_state;
+
+    #[test]
+    fn overset_estimate_matches_character_and_line_thresholds() {
+        for text in [
+            "",
+            "short",
+            "one\ntwo\n\nthree\n",
+            "Жёлтая ёлка\n文字🌿",
+            "🍎🍎🍎",
+        ] {
+            for lines in [1.0, 2.0, 5.0] {
+                for per_line in [2.0, 5.0, 10.0] {
+                    let capacity = lines * per_line;
+                    let characters = text.chars().count() as f64;
+                    let used: f64 = text
+                        .split('\n')
+                        .map(|line| (line.chars().count() as f64 / per_line).ceil().max(1.0))
+                        .sum();
+                    let expected = (used > lines && characters > capacity * 1.15).then(|| {
+                        ((used - lines) as usize)
+                            .max(((characters - capacity) / per_line).ceil() as usize)
+                    });
+                    assert_eq!(estimated_overset_lines(text, lines, per_line), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn computes_cmyk_and_hex_tac_and_preflights_state() {

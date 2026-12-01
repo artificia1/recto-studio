@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 
-use recto_core::layout::pagination::{footnote_columns, Note, NotePlacement};
+use recto_core::layout::pagination::{Note, NotePlacement, footnote_columns};
 use recto_core::model::types::{
     BaselineGridSettings, CanvasElement, CharacterStyle, DocumentSettings, Footnote, Page,
     ParagraphStyle, ProjectState, Spread, StoryContent, StoryParagraph, StoryRun, TableCell,
@@ -1272,22 +1272,57 @@ fn clip_paragraph(
     start: usize,
     end: usize,
 ) -> StoryParagraph {
-    let mut clipped = para.clone();
+    // Copy the paragraph metadata and only the runs that intersect the slice.
+    // A single source paragraph can extend across many threaded frames.
+    let mut clipped = StoryParagraph {
+        id: para.id.clone(),
+        style_id: para.style_id.clone(),
+        source_style: para.source_style.clone(),
+        condition_id: para.condition_id.clone(),
+        language: para.language.clone(),
+        formatting: para.formatting.clone(),
+        runs: Vec::new(),
+    };
     let mut run_start = offset;
-    clipped.runs.retain_mut(|run| {
+    for run in &para.runs {
         let length = run.text.chars().count();
         let first = start.saturating_sub(run_start).min(length);
         let last = end.saturating_sub(run_start).min(length);
         run_start += length;
-        if last > first {
-            if first != 0 || last != length {
-                run.text = run.text.chars().skip(first).take(last - first).collect();
-            }
-            true
-        } else {
-            length == 0 && (start..=end).contains(&run_start)
+        if first == 0 && last == length && (length > 0 || (start..=end).contains(&run_start)) {
+            clipped.runs.push(run.clone());
+        } else if last > first {
+            let mut selected = StoryRun {
+                character_style_id: run.character_style_id.clone(),
+                note_id: run.note_id.clone(),
+                index_id: run.index_id.clone(),
+                reference: run.reference.clone(),
+                bold: run.bold,
+                italic: run.italic,
+                underline: run.underline,
+                font_family: run.font_family.clone(),
+                font_size_pt: run.font_size_pt,
+                color: run.color.clone(),
+                text: String::new(),
+            };
+            let mut boundaries = run
+                .text
+                .char_indices()
+                .map(|(byte, _)| byte)
+                .chain(std::iter::once(run.text.len()));
+            let start_byte = boundaries.nth(first).expect("valid run range");
+            let end_byte = if last == length {
+                run.text.len()
+            } else {
+                boundaries.nth(last - first - 1).expect("valid run range")
+            };
+            selected.text = run.text[start_byte..end_byte].to_owned();
+            clipped.runs.push(selected);
         }
-    });
+        if run_start > end {
+            break;
+        }
+    }
     if clipped.runs.is_empty() {
         clipped.runs.push(StoryRun::default());
     }
@@ -1335,6 +1370,50 @@ impl<'a> StoryParagraphIndex<'a> {
         self.paragraph_range(start, end)
             .map(|index| clip_paragraph(&self.paragraphs[index], self.ranges[index].0, start, end))
             .collect()
+    }
+
+    /// Reflow a thread when the caller needs styled slices, rather than
+    /// positioned lines or a second plain-text copy of each frame.
+    pub fn reflow_ranges(
+        &self,
+        thread: &[impl std::borrow::Borrow<TextElement>],
+        styles: &[ParagraphStyle],
+        characters: &[CharacterStyle],
+        fonts: &FontManager,
+    ) -> Vec<std::ops::Range<usize>> {
+        let env = ComposeEnv {
+            styles,
+            characters,
+            fonts,
+            options: &StoryLayoutOptions {
+                position_text: false,
+                ..StoryLayoutOptions::default()
+            },
+        };
+        let mut cursor = 0;
+        thread
+            .iter()
+            .map(|frame| {
+                let start = cursor;
+                cursor = self.compose_frame_end(start, frame.borrow(), &env).0;
+                start..cursor
+            })
+            .collect()
+    }
+
+    fn compose_frame_end(
+        &self,
+        start: usize,
+        frame: &TextElement,
+        env: &ComposeEnv<'_>,
+    ) -> (usize, StoryCompositionResult) {
+        let composed = self.compose_from(start, usize::MAX, frame, env);
+        let end = if composed.overset {
+            (start + composed.consumed).min(self.length)
+        } else {
+            self.length
+        };
+        (end, composed)
     }
 
     fn compose_from(
@@ -1524,12 +1603,7 @@ pub fn reflow_story_frames(
 
     for (idx, frame) in thread.iter().enumerate() {
         let frame = frame.borrow();
-        let composed = indexed.compose_from(cursor, usize::MAX, frame, &env);
-        let end = if composed.overset {
-            (cursor + composed.consumed).min(full_len)
-        } else {
-            full_len
-        };
+        let (end, composed) = indexed.compose_frame_end(cursor, frame, &env);
         let frame_text: String = full_chars[cursor..end].iter().collect();
         let overset = composed.overset || (idx + 1 == thread.len() && end < full_len);
         out.push(FrameStoryLayout {
@@ -2119,8 +2193,9 @@ mod tests {
             ],
         };
 
+        let thread = [frame1, frame2];
         let flowed = reflow_story_frames(
-            &[frame1, frame2],
+            &thread,
             &content,
             &[],
             &[],
@@ -2131,5 +2206,12 @@ mod tests {
         assert!(!flowed[0].lines.is_empty());
         assert!(!flowed[1].text.is_empty());
         assert!(!flowed[1].overset);
+        assert_eq!(
+            StoryParagraphIndex::new(&content).reflow_ranges(&thread, &[], &[], &fonts),
+            flowed
+                .iter()
+                .map(|frame| frame.start..frame.end)
+                .collect::<Vec<_>>()
+        );
     }
 }
