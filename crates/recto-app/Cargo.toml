@@ -20,7 +20,10 @@ image.workspace = true
 rfd.workspace = true
 arboard.workspace = true
 
-[target.'cfg(not(target_os = "windows"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { workspace = true, features = ["wayland", "x11"] }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "windows")))'.dependencies]
 eframe.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
