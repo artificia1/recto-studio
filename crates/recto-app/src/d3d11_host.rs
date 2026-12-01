@@ -9,9 +9,9 @@ use windows::core::{s, Interface, PCSTR};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{
-    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP,
-    D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0,
-    D3D_SRV_DIMENSION_TEXTURE2D,
+    D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE,
+    D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
+    D3D_FEATURE_LEVEL_11_0, D3D_SRV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDeviceAndSwapChain, ID3D11BlendState, ID3D11Buffer, ID3D11Device,
@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     IDXGIDevice, IDXGIFactory, IDXGISwapChain, DXGI_MWA_NO_ALT_ENTER, DXGI_PRESENT,
     DXGI_SWAP_CHAIN_DESC, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_DISCARD,
-    DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -232,7 +232,7 @@ impl D3D11Renderer {
             BufferCount: 2,
             OutputWindow: hwnd,
             Windowed: true.into(),
-            SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             Flags: 0,
         };
 
@@ -241,50 +241,61 @@ impl D3D11Renderer {
             D3D_FEATURE_LEVEL_10_1,
             D3D_FEATURE_LEVEL_10_0,
         ];
-        let mut swap_chain = None;
-        let mut device = None;
-        let mut ctx = None;
-        let mut feature_level = D3D_FEATURE_LEVEL_10_0;
-        let mut driver_kind = "Hardware";
-
-        let hw_res = unsafe {
-            D3D11CreateDeviceAndSwapChain(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                Default::default(),
-                D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&swap_desc),
-                Some(&mut swap_chain),
-                Some(&mut device),
-                Some(&mut feature_level),
-                Some(&mut ctx),
-            )
-        };
-        if let Err(hw_err) = hw_res {
-            driver_kind = "Software WARP";
+        let create = |driver: D3D_DRIVER_TYPE, desc: &DXGI_SWAP_CHAIN_DESC| {
+            let mut swap_chain = None;
+            let mut device = None;
+            let mut ctx = None;
+            let mut feature_level = D3D_FEATURE_LEVEL_10_0;
             unsafe {
                 D3D11CreateDeviceAndSwapChain(
                     None,
-                    D3D_DRIVER_TYPE_WARP,
+                    driver,
                     Default::default(),
                     D3D11_CREATE_DEVICE_FLAG(0),
                     Some(&levels),
                     D3D11_SDK_VERSION,
-                    Some(&swap_desc),
+                    Some(desc),
                     Some(&mut swap_chain),
                     Some(&mut device),
                     Some(&mut feature_level),
                     Some(&mut ctx),
                 )
             }
-            .map_err(|warp_err| format!("D3D11 init failed (hw: {hw_err}; warp: {warp_err})"))?;
-        }
-
-        let swap_chain = swap_chain.ok_or("Missing DXGI swap chain")?;
-        let device = device.ok_or("Missing D3D11 device")?;
-        let ctx = ctx.ok_or("Missing D3D11 immediate context")?;
+            .map_err(|error| error.to_string())?;
+            Ok::<_, String>((
+                swap_chain.ok_or("Missing DXGI swap chain")?,
+                device.ok_or("Missing D3D11 device")?,
+                ctx.ok_or("Missing D3D11 immediate context")?,
+                feature_level,
+            ))
+        };
+        // Use flip presentation to share buffers with the Windows compositor.
+        // Keep hardware rendering available on drivers that only support blt.
+        let (resources, driver_kind, presentation) = match create(
+            D3D_DRIVER_TYPE_HARDWARE,
+            &swap_desc,
+        ) {
+            Ok(resources) => (resources, "Hardware", "flip"),
+            Err(flip_error) => {
+                let legacy_desc = DXGI_SWAP_CHAIN_DESC {
+                    SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                    ..swap_desc
+                };
+                match create(D3D_DRIVER_TYPE_HARDWARE, &legacy_desc) {
+                        Ok(resources) => (resources, "Hardware", "blt"),
+                        Err(hardware_error) => (
+                            create(D3D_DRIVER_TYPE_WARP, &legacy_desc).map_err(|warp_error| {
+                                format!(
+                                    "D3D11 init failed (flip: {flip_error}; blt: {hardware_error}; WARP: {warp_error})"
+                                )
+                            })?,
+                            "Software WARP",
+                            "blt",
+                        ),
+                    }
+            }
+        };
+        let (swap_chain, device, ctx, feature_level) = resources;
 
         let mut adapter_name = String::from("GPU");
         if let Ok(dxgi_device) = device.cast::<IDXGIDevice>() {
@@ -307,7 +318,7 @@ impl D3D11Renderer {
             feature_level_label(feature_level)
         );
         if std::env::var_os("RECTO_LOG_GPU").is_some() {
-            eprintln!("[recto-gpu] {adapter_summary}");
+            eprintln!("[recto-gpu] {adapter_summary} · {presentation} presentation");
         }
 
         let vs_code = compile_hlsl(s!("vs_main"), s!("vs_4_0"))?;

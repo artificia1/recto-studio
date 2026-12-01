@@ -3097,12 +3097,8 @@ impl StudioApp {
     fn record_control_edit(&mut self, ui: &egui::Ui, message: &'static str) {
         if ui.input(|input| input.pointer.primary_down()) {
             self.session.dirty = true;
-            if matches!(
-                message,
-                "Updated output ink settings." | "Updated document setup."
-            ) {
-                self.session.invalidate_layout();
-            }
+            // Paper guides follow their live values. Defer document-wide layout
+            // and preflight invalidation until the user finishes the edit.
             self.pending_control_edit = Some(message);
         } else {
             self.commit_control_edit(message);
@@ -3839,7 +3835,10 @@ impl StudioApp {
                         )
                     {
                         CanvasMotion::LayoutPreview
-                    } else if self.pending_control_edit.is_some() {
+                    } else if matches!(
+                        self.pending_control_edit,
+                        Some("Updated opacity." | "Updated image fit.")
+                    ) {
                         CanvasMotion::Edit
                     } else {
                         CanvasMotion::Idle

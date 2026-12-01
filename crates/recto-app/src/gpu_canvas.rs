@@ -11,12 +11,13 @@ use egui::{
     StrokeKind, TextureHandle, TextureOptions, Vec2,
 };
 use recto_core::model::types::{
-    BaselineGridSettings, CanvasElement, CharacterStyle, ImageElement, Layer, ParagraphStyle,
-    ProjectState, ShapeElement, Spread, TableElement, TextElement, VectorPathElement,
+    BaselineGridSettings, CanvasElement, CharacterStyle, ImageElement, Layer, PageMargins,
+    ParagraphStyle, ProjectState, ShapeElement, Spread, TableElement, TextElement,
+    VectorPathElement,
 };
 use recto_layout::fonts::FontManager;
 use recto_layout::story_layout::{
-    layout_story_paragraphs, StoryCompositionResult, StoryLayoutOptions,
+    layout_story_paragraphs, StoryCompositionResult, StoryLayoutOptions, StoryLine,
 };
 
 use crate::canvas::{
@@ -97,8 +98,34 @@ struct CachedStory {
     size: (u64, u64),
     comp: StoryCompositionResult,
     line_font_sizes: Vec<f64>,
+    max_line_font_size: f64,
+    line_runs: Vec<std::ops::Range<usize>>,
     paint_scale: Option<(u32, u32)>,
     text: HashMap<usize, PreparedLine>,
+}
+
+fn line_baseline(line: &StoryLine) -> f64 {
+    line.y + line.height * 0.72
+}
+
+fn vertical_line_runs(lines: &[StoryLine]) -> Vec<std::ops::Range<usize>> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    // Columns can return to the top. Index each run without changing paint order.
+    for (index, pair) in lines.windows(2).enumerate() {
+        if line_baseline(&pair[1]) < line_baseline(&pair[0]) {
+            runs.push(start..index + 1);
+            start = index + 1;
+        }
+    }
+    if start < lines.len() {
+        runs.push(start..lines.len());
+    }
+    runs
+}
+
+fn text_line_padding(font_size_pt: f64, scale: f32) -> f32 {
+    (font_size_pt as f32 * PT_TO_MM as f32 * scale).max(2.5) * 2.0 + 2.0
 }
 
 #[derive(Clone, PartialEq)]
@@ -146,6 +173,22 @@ struct CanvasMeshes {
     coverage: Rect,
     meshes: Vec<CachedMesh>,
     foreground: Vec<CachedMesh>,
+}
+
+#[derive(PartialEq)]
+struct PaperGuides {
+    bleed_mm: f64,
+    margins: PageMargins,
+    column_count: u32,
+    gutter_mm: f64,
+    baseline: BaselineGridSettings,
+}
+
+struct PaperMeshes {
+    view: CanvasView,
+    guides: Option<PaperGuides>,
+    coverage: Rect,
+    meshes: Vec<CachedMesh>,
 }
 
 struct TranslatedFrame {
@@ -368,7 +411,7 @@ pub struct GpuRenderCache {
     stories: HashMap<String, CachedStory>,
     recent_spreads: VecDeque<RecentSpread>,
     canvas_meshes: Option<CanvasMeshes>,
-    paper_meshes: Option<CanvasMeshes>,
+    paper_meshes: Option<PaperMeshes>,
     translated_frame: Option<TranslatedFrame>,
     ruler_meshes: Option<RulerMeshes>,
     text_prep_pending: bool,
@@ -687,7 +730,7 @@ impl GpuRenderCache {
         if let Some(draw) = &mut self.element_draw {
             draw.shapes.remove(&id);
         }
-        let line_font_sizes = comp
+        let line_font_sizes: Vec<_> = comp
             .lines
             .iter()
             .map(|line| {
@@ -697,12 +740,16 @@ impl GpuRenderCache {
                     .fold(0.0, f64::max)
             })
             .collect();
+        let max_line_font_size = line_font_sizes.iter().copied().fold(0.0, f64::max);
+        let line_runs = vertical_line_runs(&comp.lines);
         self.stories.insert(
             id,
             CachedStory {
                 size,
                 comp,
                 line_font_sizes,
+                max_line_font_size,
+                line_runs,
                 paint_scale: None,
                 text: HashMap::new(),
             },
@@ -1055,6 +1102,14 @@ pub fn paint_spread_gpu(
         let content_rect = canvas_content_rect(canvas_rect);
         let mut paper_view = view.clone();
         paper_view.live_element = None;
+        let settings = &session.state.settings;
+        let paper_guides = view.guides.then(|| PaperGuides {
+            bleed_mm: settings.bleed_mm,
+            margins: settings.margins.clone(),
+            column_count: settings.column_count,
+            gutter_mm: settings.column_gutter_mm,
+            baseline: settings.baseline_grid.clone(),
+        });
         if cache.paper_meshes.as_ref().is_none_or(|paper| {
             let offset = Vec2::new(
                 paper.view.pan[0] - view.pan[0],
@@ -1063,7 +1118,7 @@ pub fn paint_spread_gpu(
             paper.view.spread != paper_view.spread
                 || paper.view.rect != paper_view.rect
                 || paper.view.scale != paper_view.scale
-                || paper.view.guides != paper_view.guides
+                || paper.guides != paper_guides
                 || paper.view.pixels_per_point != paper_view.pixels_per_point
                 || paper.view.revision != paper_view.revision
                 || !paper.coverage.contains_rect(content_rect.translate(offset))
@@ -1086,12 +1141,11 @@ pub fn paint_spread_gpu(
             } else {
                 Rect::EVERYTHING
             };
-            cache.paper_meshes = Some(CanvasMeshes {
+            cache.paper_meshes = Some(PaperMeshes {
                 view: paper_view,
-                atlas_size,
+                guides: paper_guides,
                 coverage,
                 meshes: record_canvas_meshes(ctx, layer, view.pixels_per_point),
-                foreground: Vec::new(),
             });
         }
         if let Some(paper) = &cache.paper_meshes {
@@ -2067,10 +2121,21 @@ fn paint_text_content(
     let clipped = painter.with_clip_rect(visible);
     let opacity = t.opacity.clamp(0.0, 1.0) as f32;
     let mut pending = false;
-    for (index, line) in story.comp.lines.iter().enumerate() {
-        let baseline = (line.y + line.height * 0.72) as f32 * px_per_mm;
-        let largest_font = story.line_font_sizes[index];
-        let padding = (largest_font as f32 * PT_TO_MM as f32 * px_per_mm).max(2.5) * 2.0 + 2.0;
+    let max_padding = text_line_padding(story.max_line_font_size, px_per_mm);
+    let visible_indices = story.line_runs.iter().flat_map(|run| {
+        let lines = &story.comp.lines[run.clone()];
+        let above = lines.partition_point(|line| {
+            tl.y + line_baseline(line) as f32 * px_per_mm + max_padding < visible.top()
+        });
+        let through = lines.partition_point(|line| {
+            tl.y + line_baseline(line) as f32 * px_per_mm - max_padding <= visible.bottom()
+        });
+        run.start + above..run.start + through
+    });
+    for index in visible_indices {
+        let line = &story.comp.lines[index];
+        let baseline = line_baseline(line) as f32 * px_per_mm;
+        let padding = text_line_padding(story.line_font_sizes[index], px_per_mm);
         if tl.y + baseline + padding < visible.top() || tl.y + baseline - padding > visible.bottom()
         {
             continue;
@@ -2562,7 +2627,7 @@ mod tests {
 
     #[test]
     fn tall_frame_prepares_text_near_the_viewport_and_reuses_previous_lines() {
-        use recto_layout::story_layout::{RunStyle, StoryLine, StorySegment};
+        use recto_layout::story_layout::{RunStyle, StorySegment};
         let ctx = egui::Context::default();
         let session = StudioSession::default();
         let mut cache = GpuRenderCache::default();
@@ -2587,22 +2652,22 @@ mod tests {
             text.id.clone(),
             frame_size(&text),
             StoryCompositionResult {
-                lines: (0..1000)
+                lines: (0..2000)
                     .map(|index| StoryLine {
                         segments: vec![StorySegment {
                             text: format!("Line {index}"),
-                            x: 0.0,
+                            x: if index < 1000 { 0.0 } else { 100.0 },
                             width: 60.0,
                             style: style.clone(),
                         }],
-                        y: index as f64 * 12.0,
+                        y: (index % 1000) as f64 * 12.0,
                         height: 10.0,
                         start: 0,
                         end: 0,
-                        column: 0,
+                        column: index / 1000,
                     })
                     .collect(),
-                consumed: 1000,
+                consumed: 2000,
                 overset: false,
             },
         );
@@ -2624,8 +2689,10 @@ mod tests {
         paint(&mut cache, 6000.0);
         let lines = &cache.stories[&text.id].text;
         assert!(lines.contains_key(&500));
-        assert!(lines.len() < 20);
+        assert!(lines.contains_key(&1500));
+        assert!(lines.len() < 32);
         assert!(!lines.contains_key(&0));
+        assert!(!lines.contains_key(&1000));
         let galley = Arc::clone(&lines[&500].segments[0].galley);
         paint(&mut cache, 0.0);
         paint(&mut cache, 6000.0);
@@ -2664,7 +2731,9 @@ mod tests {
             output.textures_delta.clear();
         };
         drag(&mut cache, -6_000.0);
-        assert!(cache.stories[&text.id].text.len() < 70);
+        let prepared = &cache.stories[&text.id].text;
+        assert!(prepared.keys().filter(|&&index| index < 1000).count() < 70);
+        assert!(prepared.keys().filter(|&&index| index >= 1000).count() < 70);
         let cached_origin = cache.translated_frame.as_ref().unwrap().origin;
         drag(&mut cache, -6_030.0);
         assert_eq!(
@@ -2673,8 +2742,10 @@ mod tests {
         );
         drag(&mut cache, -9_000.0);
         assert_eq!(cache.translated_frame.as_ref().unwrap().origin.y, -9_000.0);
-        assert!(cache.stories[&text.id].text.contains_key(&750));
-        assert!(cache.stories[&text.id].text.len() < 130);
+        let prepared = &cache.stories[&text.id].text;
+        assert!(prepared.contains_key(&750));
+        assert!(prepared.contains_key(&1750));
+        assert!(prepared.len() < 2 * 130);
     }
 
     #[test]
@@ -2805,6 +2876,19 @@ mod tests {
             cache.paper_meshes.as_ref().unwrap().view.pan,
             session.pan_px
         );
+
+        let artwork = Arc::clone(&cache.canvas_meshes.as_ref().unwrap().meshes[0].mesh);
+        let paper = Arc::clone(&cache.paper_meshes.as_ref().unwrap().meshes[0].mesh);
+        session.state.settings.column_gutter_mm += 2.0;
+        paint(&session, &mut cache);
+        assert!(Arc::ptr_eq(
+            &artwork,
+            &cache.canvas_meshes.as_ref().unwrap().meshes[0].mesh
+        ));
+        assert!(!Arc::ptr_eq(
+            &paper,
+            &cache.paper_meshes.as_ref().unwrap().meshes[0].mesh
+        ));
     }
 
     #[test]
