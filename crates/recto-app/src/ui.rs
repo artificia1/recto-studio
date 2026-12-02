@@ -5335,7 +5335,7 @@ mod tests {
             )),
             variations: None,
         }]);
-        fixture
+        let selected = fixture
             .add_text_frame(20.0, 40.0, 20.0, 15.0, &"Overset copy. ".repeat(80))
             .unwrap();
         fixture.save_project_path(&path).unwrap();
@@ -5355,6 +5355,7 @@ mod tests {
         }
         assert_eq!(app.session.current_file.as_ref(), Some(&path));
         assert_eq!(app.session.preflight_issues(), expected.as_slice());
+        assert_eq!(app.session.first_selected_id(), Some(selected.as_str()));
         assert_eq!(previous_fonts.generation(), previous_generation);
         let embedded = app.session.fonts.get_font("Project Fixture Sans").unwrap();
         assert_eq!(embedded.family, "Project Fixture Sans");
@@ -6700,6 +6701,98 @@ mod tests {
                 times[times.len() * 95 / 100],
                 times.last().unwrap(),
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "measures editor responsiveness during a large project open"]
+    fn report_large_project_open_times() {
+        use recto_core::model::types::TextElement;
+        use std::time::{Duration, Instant};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let path = fixture.path().join("large-publication.recto");
+        let mut document = StudioSession::default();
+        let template = document.state.spreads[0].clone();
+        document.state.spreads = (0..256)
+            .map(|index| {
+                let mut spread = template.clone();
+                spread.id = format!("benchmark-spread-{index}");
+                spread.spread_index = index;
+                spread.pages.truncate(1);
+                let page = &mut spread.pages[0];
+                page.id = format!("benchmark-page-{index}");
+                page.page_number = index as u32 + 1;
+                spread.elements = (0..16)
+                    .map(|frame| {
+                        CanvasElement::from(TextElement {
+                            id: format!("benchmark-frame-{}", 16 * index + frame),
+                            page_id: page.id.clone(),
+                            x: 15.0 + f64::from(frame % 4) * 45.0,
+                            y: 20.0 + f64::from(frame / 4) * 60.0,
+                            width: 40.0,
+                            height: 54.0,
+                            opacity: 1.0,
+                            text: "An editable line from the publication. ".repeat(64),
+                            ..Default::default()
+                        })
+                    })
+                    .collect();
+                spread
+            })
+            .collect();
+        document.state.active_spread_index = 0;
+        document.save_project_path(&path).unwrap();
+        let bytes = std::fs::metadata(&path).unwrap().len();
+        drop(document);
+
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        app.gpu_cache.start_story_worker(&ctx);
+        let mut sections = Vec::new();
+        let mut paint = |app: &mut StudioApp| {
+            sections.clear();
+            let start = Instant::now();
+            let mut output = ctx.run_ui(desktop_input(), |ui| {
+                app.render_ui_frame(ui);
+                sections.extend(app.take_frame_timings());
+            });
+            let ui_time = start.elapsed();
+            let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+            output.textures_delta.clear();
+            (
+                start.elapsed(),
+                ui_time,
+                output.platform_output.num_completed_passes,
+            )
+        };
+        for _ in 0..3 {
+            paint(&mut app);
+        }
+        app.measure_frame_sections = true;
+        let start = Instant::now();
+        app.start_project_load(&ctx, path);
+        let queued = start.elapsed();
+        let mut max_during_load = Duration::ZERO;
+        let (activated, activate_ui, passes) = loop {
+            let timing = paint(&mut app);
+            if app.project_load.is_none() {
+                break timing;
+            }
+            max_during_load = max_during_load.max(timing.0);
+            assert!(start.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(8));
+        };
+        assert_eq!(app.session.state.spreads.len(), 256);
+        assert!(app.session.first_selected_id().is_none());
+        let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
+        println!(
+            "256-page project open ({bytes} bytes): queued {:.2} ms, slowest waiting frame {:.2} ms, activation frame {:.2} ms, total {:.2} ms",
+            ms(queued), ms(max_during_load), ms(activated), ms(start.elapsed())
+        );
+        println!("  UI {:.2} ms across {passes} passes", ms(activate_ui));
+        for (section, elapsed) in sections {
+            println!("  {section}: {:.2} ms", ms(elapsed));
         }
     }
 

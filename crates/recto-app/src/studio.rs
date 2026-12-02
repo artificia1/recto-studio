@@ -1191,15 +1191,11 @@ impl StudioSession {
         self.history.push(publication.initial_snapshot);
         self.current_file = path;
         self.dirty = false;
-        self.selected_ids.clear();
-        if let Some(sp) = self.active_spread() {
-            if let Some(el) = sp
-                .elements
-                .iter()
-                .find(|el| element_is_selectable(el, &self.state.layers))
-            {
-                self.selected_ids.push(el.id().to_string());
-            }
+        self.selected_ids
+            .clone_from(&self.state.selected_element_ids);
+        if self.selected_ids.is_empty() {
+            self.selected_ids
+                .extend(self.state.selected_element_id.iter().cloned());
         }
         self.retain_selectable_frames();
         self.preflight_issues = publication.preflight_issues;
