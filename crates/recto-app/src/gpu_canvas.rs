@@ -22,7 +22,7 @@ use recto_layout::story_layout::{
 
 use crate::canvas::{
     decode_canvas_image_rgba, element_is_selectable, element_is_visible, element_z_index,
-    SpreadGeometry,
+    looks_like_svg, SpreadGeometry,
 };
 use crate::font_bridge::egui_font_id_for_style;
 use crate::snap::SnapGuide;
@@ -813,7 +813,7 @@ impl GpuRenderCache {
         }
         let source = im.src.trim_start();
         let is_svg = source.starts_with("data:image/svg")
-            || source.starts_with("<svg")
+            || looks_like_svg(source.as_bytes())
             || source
                 .get(source.len().saturating_sub(4)..)
                 .is_some_and(|suffix| suffix.eq_ignore_ascii_case(".svg"));

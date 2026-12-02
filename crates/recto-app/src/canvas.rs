@@ -344,10 +344,10 @@ fn percent_decode_bytes(input: &str) -> Vec<u8> {
     out
 }
 
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let head = std::str::from_utf8(&bytes[..bytes.len().min(512)]).unwrap_or("");
-    let trimmed = head.trim_start();
-    trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+pub(crate) fn looks_like_svg(bytes: &[u8]) -> bool {
+    let head = bytes[..bytes.len().min(512)].trim_ascii_start();
+    head.starts_with(b"<svg")
+        || (head.starts_with(b"<?xml") && head.windows(4).any(|part| part == b"<svg"))
 }
 
 pub fn decode_image_source_rgba(

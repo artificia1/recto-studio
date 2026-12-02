@@ -11,7 +11,7 @@ use recto_core::persistence::RecoveryJournal;
 use recto_core::story::plain_story;
 use rfd::FileDialog;
 
-use crate::canvas::{element_layer_id, element_z_index, page_offset_mm};
+use crate::canvas::{element_layer_id, element_z_index, looks_like_svg, page_offset_mm};
 use crate::color_wheel::{ColorTarget, ColorWheelState};
 use crate::gpu_canvas::{
     canvas_content_rect, hit_test_resize_handle, paint_cached_meshes, paint_spread_gpu,
@@ -38,6 +38,11 @@ fn spread_label(index: usize, spread: &Spread) -> String {
         (Some(first), _) => format!("Spread {} · p. {}", index + 1, first.page_number),
         _ => format!("Spread {}", index + 1),
     }
+}
+
+fn is_embedded_artwork(source: &str) -> bool {
+    let source = source.trim_start();
+    source.starts_with("data:") || looks_like_svg(source.as_bytes())
 }
 
 #[derive(Clone, Copy)]
@@ -1878,7 +1883,7 @@ impl StudioApp {
         else {
             return;
         };
-        let source = if image.src.starts_with("data:") {
+        let source = if is_embedded_artwork(&image.src) {
             "Embedded artwork"
         } else if image.src.is_empty() {
             "Empty image frame"
@@ -2471,7 +2476,7 @@ impl StudioApp {
                                 continue;
                             };
                             let name = image.name.as_deref().unwrap_or(&image.id);
-                            let status = if image.src.starts_with("data:") {
+                            let status = if is_embedded_artwork(&image.src) {
                                 "Embedded"
                             } else if image.src.is_empty() {
                                 "No artwork"
@@ -5565,6 +5570,22 @@ mod tests {
     fn image_inspector_shows_image_controls_instead_of_text_or_fill_controls() {
         let mut app = StudioApp::new_headless();
         app.session.state.active_spread_index = 1;
+        let image = app
+            .session
+            .active_spread_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find_map(|element| match element {
+                CanvasElement::Image(image) if image.id == "elem-img-left" => Some(image),
+                _ => None,
+            })
+            .unwrap();
+        image.src = format!(
+            "<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"12\" height=\"12\"><desc>{}</desc></svg>",
+            "é".repeat(256 * 1024)
+        )
+        .into();
         app.session.select_single(Some("elem-img-left"));
         let ctx = egui::Context::default();
         let output = render_test_frame(&ctx, &mut app);
@@ -5578,6 +5599,7 @@ mod tests {
             .collect();
         assert!(text.contains(&"Place or relink image…"), "{text:?}");
         assert!(text.contains(&"Alternative text"));
+        assert!(text.contains(&"Embedded artwork"));
         assert!(!text.contains(&"Live Color Wheel"));
     }
 

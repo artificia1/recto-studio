@@ -1,5 +1,6 @@
 use crate::canvas::{element_is_selectable, element_is_visible, element_z_index, page_offset_mm};
 use recto_core::model::types::{CanvasElement, DocumentSettings, Layer, Spread};
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapGuide {
@@ -33,24 +34,55 @@ pub(crate) struct SnapTargets {
 struct SnapTarget {
     coord: f64,
     order: usize,
-    label: String,
+    label: SnapLabel,
 }
 
-fn sorted_targets(targets: Vec<(f64, String)>) -> Vec<SnapTarget> {
-    let mut sorted: Vec<_> = targets
-        .into_iter()
-        .enumerate()
-        .filter(|(_, (coord, _))| coord.is_finite())
-        .map(|(order, (coord, label))| SnapTarget {
-            coord,
-            order,
-            label,
-        })
-        .collect();
-    // Stable sorting keeps the original guide priority at coincident coordinates.
-    sorted.sort_by(|a, b| a.coord.partial_cmp(&b.coord).expect("finite coordinates"));
-    sorted.dedup_by(|a, b| a.coord == b.coord);
-    sorted
+enum SnapLabel {
+    Guide(String),
+    Frame(&'static str, char),
+}
+
+impl From<String> for SnapLabel {
+    fn from(value: String) -> Self {
+        Self::Guide(value)
+    }
+}
+
+impl From<&str> for SnapLabel {
+    fn from(value: &str) -> Self {
+        Self::Guide(value.to_owned())
+    }
+}
+
+impl SnapLabel {
+    fn text(&self) -> String {
+        match self {
+            Self::Guide(label) => label.clone(),
+            Self::Frame(kind, edge) => format!("{kind} {edge}"),
+        }
+    }
+}
+
+impl SnapTarget {
+    fn add(targets: &mut Vec<Self>, coord: f64, label: SnapLabel) {
+        if coord.is_finite() {
+            targets.push(Self {
+                coord,
+                order: targets.len(),
+                label,
+            });
+        }
+    }
+
+    fn sort(targets: &mut Vec<Self>) {
+        targets.sort_unstable_by(|a, b| {
+            a.coord
+                .partial_cmp(&b.coord)
+                .expect("finite coordinates")
+                .then_with(|| a.order.cmp(&b.order))
+        });
+        targets.dedup_by(|a, b| a.coord == b.coord);
+    }
 }
 
 fn nearest_target(targets: &[SnapTarget], position: f64) -> Option<&SnapTarget> {
@@ -101,7 +133,7 @@ fn snap_axis(
         .map(|coord_mm| SnapGuide {
             vertical,
             coord_mm,
-            label: target.label.clone(),
+            label: target.label.text(),
         });
     (snapped, guide)
 }
@@ -113,8 +145,10 @@ impl SnapTargets {
         layers: &[Layer],
         selected_ids: &[String],
     ) -> Self {
-        let mut x_targets: Vec<(f64, String)> = Vec::new();
-        let mut y_targets: Vec<(f64, String)> = Vec::new();
+        let mut x_targets = Vec::new();
+        let mut y_targets = Vec::new();
+        let mut add_x = |coord, label| SnapTarget::add(&mut x_targets, coord, label);
+        let mut add_y = |coord, label| SnapTarget::add(&mut y_targets, coord, label);
 
         for (pi, page) in spread.pages.iter().enumerate() {
             let px0 = pi as f64 * settings.width_mm;
@@ -129,23 +163,29 @@ impl SnapTargets {
             } else {
                 settings.margins.outside_mm
             };
-            x_targets.push((px0, format!("Page {} Left", page.page_number)));
-            x_targets.push((
+            add_x(px0, format!("Page {} Left", page.page_number).into());
+            add_x(
                 px0 + settings.width_mm * 0.5,
-                format!("Page {} Center", page.page_number),
-            ));
-            x_targets.push((px1, format!("Page {} Right", page.page_number)));
-            x_targets.push((px0 + left_m, format!("Page {} Margin L", page.page_number)));
-            x_targets.push((px1 - right_m, format!("Page {} Margin R", page.page_number)));
+                format!("Page {} Center", page.page_number).into(),
+            );
+            add_x(px1, format!("Page {} Right", page.page_number).into());
+            add_x(
+                px0 + left_m,
+                format!("Page {} Margin L", page.page_number).into(),
+            );
+            add_x(
+                px1 - right_m,
+                format!("Page {} Margin R", page.page_number).into(),
+            );
 
-            y_targets.push((0.0, "Top Trim".into()));
-            y_targets.push((settings.margins.top_mm, "Top Margin".into()));
-            y_targets.push((settings.height_mm * 0.5, "Vertical Center".into()));
-            y_targets.push((
+            add_y(0.0, "Top Trim".into());
+            add_y(settings.margins.top_mm, "Top Margin".into());
+            add_y(settings.height_mm * 0.5, "Vertical Center".into());
+            add_y(
                 settings.height_mm - settings.margins.bottom_mm,
                 "Bottom Margin".into(),
-            ));
-            y_targets.push((settings.height_mm, "Bottom Trim".into()));
+            );
+            add_y(settings.height_mm, "Bottom Trim".into());
 
             if settings.column_count > 1 {
                 let content_w = (px1 - right_m) - (px0 + left_m);
@@ -154,14 +194,22 @@ impl SnapTargets {
                     / settings.column_count as f64;
                 for c in 1..settings.column_count {
                     let cx = px0 + left_m + c as f64 * (col_w + gutter) - gutter;
-                    x_targets.push((cx, format!("Col {c}")));
-                    x_targets.push((cx + gutter, format!("Col {}", c + 1)));
+                    add_x(cx, format!("Col {c}").into());
+                    add_x(cx + gutter, format!("Col {}", c + 1).into());
                 }
             }
         }
 
+        let selection: Option<HashSet<&str>> =
+            (selected_ids.len() > 1).then(|| selected_ids.iter().map(String::as_str).collect());
+        let selected = |id: &str| {
+            selection.as_ref().map_or_else(
+                || selected_ids.first().is_some_and(|selected| selected == id),
+                |selection| selection.contains(id),
+            )
+        };
         for el in &spread.elements {
-            if selected_ids.iter().any(|id| id == el.id()) || !element_is_visible(el, layers) {
+            if selected(el.id()) || !element_is_visible(el, layers) {
                 continue;
             }
             let ex = el.x() + page_offset_mm(spread, settings.width_mm, el.page_id());
@@ -169,17 +217,19 @@ impl SnapTargets {
             let ew = el.width();
             let eh = el.height();
             let tag = el.element_type();
-            x_targets.push((ex, format!("{tag} L")));
-            x_targets.push((ex + ew * 0.5, format!("{tag} C")));
-            x_targets.push((ex + ew, format!("{tag} R")));
-            y_targets.push((ey, format!("{tag} T")));
-            y_targets.push((ey + eh * 0.5, format!("{tag} M")));
-            y_targets.push((ey + eh, format!("{tag} B")));
+            add_x(ex, SnapLabel::Frame(tag, 'L'));
+            add_x(ex + ew * 0.5, SnapLabel::Frame(tag, 'C'));
+            add_x(ex + ew, SnapLabel::Frame(tag, 'R'));
+            add_y(ey, SnapLabel::Frame(tag, 'T'));
+            add_y(ey + eh * 0.5, SnapLabel::Frame(tag, 'M'));
+            add_y(ey + eh, SnapLabel::Frame(tag, 'B'));
         }
 
+        SnapTarget::sort(&mut x_targets);
+        SnapTarget::sort(&mut y_targets);
         Self {
-            x: sorted_targets(x_targets),
-            y: sorted_targets(y_targets),
+            x: x_targets,
+            y: y_targets,
         }
     }
 
@@ -234,7 +284,11 @@ mod tests {
             (12.0, "duplicate"),
             (0.0, "trim"),
         ];
-        let targets = sorted_targets(source.map(|(coord, label)| (coord, label.into())).to_vec());
+        let mut targets = Vec::new();
+        for (coord, label) in source {
+            SnapTarget::add(&mut targets, coord, label.into());
+        }
+        SnapTarget::sort(&mut targets);
         for step in -20..=80 {
             let start = f64::from(step) / 4.0;
             let span = 4.0;
@@ -257,5 +311,40 @@ mod tests {
                 expected.map(|(_, label)| label)
             );
         }
+    }
+
+    #[test]
+    fn frame_edge_labels_and_selection_exclusions_survive_indexing() {
+        use recto_core::model::types::{ProjectState, ShapeElement};
+
+        let state = ProjectState::default();
+        let mut spread = state.spreads[0].clone();
+        let page_id = spread.pages[0].id.clone();
+        spread.elements = [("selected-a", 37.0), ("selected-b", 38.0), ("target", 39.0)]
+            .into_iter()
+            .map(|(id, x)| {
+                CanvasElement::from(ShapeElement {
+                    id: id.into(),
+                    page_id: page_id.clone(),
+                    x,
+                    y: 77.0,
+                    width: 5.0,
+                    height: 5.0,
+                    ..Default::default()
+                })
+            })
+            .collect::<Vec<_>>()
+            .into();
+
+        let result = snap_move_bounds(
+            &spread,
+            &state.settings,
+            &["selected-a".into(), "selected-b".into()],
+            [37.7, 76.6, 30.0, 12.0],
+            1.4,
+        );
+        assert_eq!((result.x_mm, result.y_mm), (39.0, 77.0));
+        assert_eq!(result.guides[0].label, "shape L");
+        assert_eq!(result.guides[1].label, "shape T");
     }
 }
