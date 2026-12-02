@@ -19,7 +19,8 @@ use crate::gpu_canvas::{
 };
 use crate::snap::hit_test_selectable_element;
 use crate::studio::{
-    LinkedTextEdit, ModalDialog, PublicationExport, RightTab, StudioSession, ToolMode,
+    LinkedTextEdit, ModalDialog, PreparedPublication, PublicationExport, RightTab, StudioSession,
+    ToolMode,
 };
 use crate::theme_icons::{
     apply_studio_style, paint_tool_icon, parse_color32, ACCENT_BLEED, ACCENT_CYAN, ACCENT_WARM,
@@ -135,6 +136,7 @@ fn typeface_picker(
 
 struct ProjectLoad {
     revision: u64,
+    font_generation: u64,
     result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
 }
 
@@ -147,7 +149,7 @@ struct PendingLinkedEdit {
 }
 
 struct LoadedProject {
-    state: recto_core::model::types::ProjectState,
+    publication: PreparedPublication,
     save_path: Option<std::path::PathBuf>,
     message: String,
 }
@@ -4303,7 +4305,7 @@ impl StudioApp {
             let state = StudioSession::read_project_path(&path)?;
             let message = format!("Opened {}.", path.display());
             Ok(LoadedProject {
-                state,
+                publication: PreparedPublication::new(state),
                 save_path: Some(path),
                 message,
             })
@@ -4484,7 +4486,7 @@ impl StudioApp {
                 let (state, message) =
                     StudioSession::read_manuscript_path(&path, settings, embedded_fonts, &fonts)?;
                 Ok(LoadedProject {
-                    state,
+                    publication: PreparedPublication::new(state),
                     save_path: None,
                     message,
                 })
@@ -4518,16 +4520,24 @@ impl StudioApp {
         }
         let (send, result) = std::sync::mpsc::sync_channel(1);
         let ctx = ctx.clone();
+        let fonts = std::sync::Arc::clone(&self.session.fonts);
+        let font_generation = fonts.generation();
+        let system_fonts = self.session.system_fonts.clone();
         match std::thread::Builder::new()
             .name("recto-open-project".into())
             .spawn(move || {
-                let _ = send.send(load());
+                let loaded = load().map(|mut project| {
+                    project.publication.prepare_fonts(&fonts, &system_fonts);
+                    project
+                });
+                let _ = send.send(loaded);
                 ctx.request_repaint();
             }) {
             Ok(_) => {
                 self.session.status_message = message;
                 self.project_load = Some(ProjectLoad {
                     revision: self.session.canvas_revision,
+                    font_generation,
                     result,
                 });
             }
@@ -4552,6 +4562,7 @@ impl StudioApp {
         match result {
             Ok(project)
                 if self.session.canvas_revision == pending.revision
+                    && self.session.fonts.generation() == pending.font_generation
                     && !self.title_edited
                     && self.pending_control_edit.is_none()
                     && self.drag_move.is_none()
@@ -4559,8 +4570,11 @@ impl StudioApp {
                     && self.canvas_text_edit.is_none()
                     && self.linked_edit.is_none() =>
             {
-                self.session
-                    .replace_state(project.state, project.save_path, project.message);
+                self.session.replace_prepared_publication(
+                    project.publication,
+                    project.save_path,
+                    project.message,
+                );
                 self.show_spread_overview = false;
                 self.session.pan_px = [0.0; 2];
             }
@@ -5305,6 +5319,54 @@ mod tests {
         assert_eq!(app.session.state.settings.title, "Newer title");
         assert_eq!(app.session.current_file.as_ref(), Some(&path));
         assert!(app.session.dirty);
+    }
+
+    #[test]
+    fn project_worker_adopts_fonts_preflight_and_initial_history() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("publication.recto");
+        let mut fixture = StudioSession::default();
+        fixture.state.settings.title = "Prepared publication".into();
+        fixture.state.embedded_fonts = Some(vec![FontAsset {
+            family: "Project Fixture Sans".into(),
+            file_name: "OpenSans-Regular.ttf".into(),
+            data: recto_layout::fonts::encode_base64(include_bytes!(
+                "../../recto-export/tests/fixtures/fonts/OpenSans-Regular.ttf"
+            )),
+            variations: None,
+        }]);
+        fixture
+            .add_text_frame(20.0, 40.0, 20.0, 15.0, &"Overset copy. ".repeat(80))
+            .unwrap();
+        fixture.save_project_path(&path).unwrap();
+        let expected = recto_core::preflight::run_editor_preflight(&fixture.state);
+        assert!(expected.iter().any(|issue| issue.code == "OVERSET_TEXT"));
+
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        let previous_fonts = std::sync::Arc::clone(&app.session.fonts);
+        let previous_generation = previous_fonts.generation();
+        app.start_project_load(&ctx, path.clone());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.project_load.is_some() {
+            app.finish_project_load();
+            assert!(std::time::Instant::now() < deadline, "project load stalled");
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        assert_eq!(app.session.current_file.as_ref(), Some(&path));
+        assert_eq!(app.session.preflight_issues(), expected.as_slice());
+        assert_eq!(previous_fonts.generation(), previous_generation);
+        let embedded = app.session.fonts.get_font("Project Fixture Sans").unwrap();
+        assert_eq!(embedded.family, "Project Fixture Sans");
+        assert!(app
+            .session
+            .font_defs
+            .font_data
+            .contains_key("emb_project fixture sans"));
+        app.session.state.settings.title = "Edited publication".into();
+        app.session.commit_title_edit();
+        assert!(app.session.undo());
+        assert_eq!(app.session.state.settings.title, "Prepared publication");
     }
 
     #[test]

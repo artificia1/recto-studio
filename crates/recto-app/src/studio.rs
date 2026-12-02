@@ -196,6 +196,56 @@ pub(crate) struct StudioSnapshot {
     spreads: Vec<Arc<Spread>>,
 }
 
+pub(crate) struct PreparedPublication {
+    state: ProjectState,
+    initial_snapshot: StudioSnapshot,
+    next_id: u64,
+    preflight_issues: Vec<PreflightIssue>,
+    preflight_errors: usize,
+    fonts: Option<PreparedFonts>,
+}
+
+struct PreparedFonts {
+    manager: Arc<FontManager>,
+    definitions: egui::FontDefinitions,
+}
+
+impl PreparedPublication {
+    pub(crate) fn new(mut state: ProjectState) -> Self {
+        let next_id = next_document_id(&state);
+        let preflight_issues = run_editor_preflight(&state);
+        let preflight_errors = count_preflight_errors(&preflight_issues);
+        let initial_snapshot = StudioSnapshot::capture(&mut state, None, None);
+        Self {
+            state,
+            initial_snapshot,
+            next_id,
+            preflight_issues,
+            preflight_errors,
+            fonts: None,
+        }
+    }
+
+    pub(crate) fn prepare_fonts(&mut self, current: &FontManager, system: &SystemFontBlobs) {
+        let manager = Arc::new(current.snapshot());
+        let definitions = prepare_editor_fonts(&self.state, system, &manager);
+        self.fonts = Some(PreparedFonts {
+            manager,
+            definitions,
+        });
+    }
+}
+
+fn prepare_editor_fonts(
+    state: &ProjectState,
+    system: &SystemFontBlobs,
+    manager: &FontManager,
+) -> egui::FontDefinitions {
+    let embedded = state.embedded_fonts.as_deref().unwrap_or_default();
+    manager.restore_fonts(embedded);
+    build_egui_font_definitions(system, embedded, manager)
+}
+
 pub(crate) enum PublicationExport {
     Pdf(PdfExportOptions),
     SpreadPng {
@@ -1007,13 +1057,7 @@ impl StudioSession {
     }
 
     pub fn sync_fonts_after_state_load(&mut self) {
-        self.fonts
-            .restore_fonts(self.state.embedded_fonts.as_deref().unwrap_or(&[]));
-        self.font_defs = build_egui_font_definitions(
-            &self.system_fonts,
-            self.state.embedded_fonts.as_deref().unwrap_or(&[]),
-            &self.fonts,
-        );
+        self.font_defs = prepare_editor_fonts(&self.state, &self.system_fonts, &self.fonts);
         self.fonts_dirty = true;
     }
 
@@ -1124,13 +1168,27 @@ impl StudioSession {
         path: Option<PathBuf>,
         msg: impl Into<String>,
     ) {
+        self.replace_prepared_publication(PreparedPublication::new(next), path, msg);
+    }
+
+    pub(crate) fn replace_prepared_publication(
+        &mut self,
+        publication: PreparedPublication,
+        path: Option<PathBuf>,
+        msg: impl Into<String>,
+    ) {
         self.document_generation += 1;
-        self.state = next;
-        self.next_id_seq = self.next_id_seq.max(next_document_id(&self.state));
-        self.sync_fonts_after_state_load();
+        self.state = publication.state;
+        self.next_id_seq = self.next_id_seq.max(publication.next_id);
+        if let Some(fonts) = publication.fonts {
+            self.fonts = fonts.manager;
+            self.font_defs = fonts.definitions;
+            self.fonts_dirty = true;
+        } else {
+            self.sync_fonts_after_state_load();
+        }
         self.history = StateHistory::new(80);
-        self.history
-            .push(StudioSnapshot::capture(&mut self.state, None, None));
+        self.history.push(publication.initial_snapshot);
         self.current_file = path;
         self.dirty = false;
         self.selected_ids.clear();
@@ -1144,7 +1202,8 @@ impl StudioSession {
             }
         }
         self.retain_selectable_frames();
-        self.refresh_preflight();
+        self.preflight_issues = publication.preflight_issues;
+        self.preflight_errors = publication.preflight_errors;
         self.invalidate_layout();
         self.status_message = msg.into();
     }
