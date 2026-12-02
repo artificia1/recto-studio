@@ -23,7 +23,8 @@ use recto_core::model::types::{
 };
 use recto_core::model::validation::{parse_project, validate_project_value};
 use recto_core::persistence::{
-    create_project_archive, persist_file, persist_file_with, read_project_archive, RecoveryJournal,
+    create_project_archive, persist_file, persist_file_with, read_project_archive_from_reader,
+    RecoveryJournal,
 };
 use recto_core::preflight::{run_editor_preflight, run_frame_preflight, run_spread_preflight};
 use recto_core::references::publication_headings;
@@ -1242,9 +1243,9 @@ impl StudioSession {
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("rectoarchive"))
         {
-            let bytes =
-                std::fs::read(path).map_err(|error| format!("Failed reading project: {error}"))?;
-            return read_project_archive(&bytes);
+            let file = std::fs::File::open(path)
+                .map_err(|error| format!("Failed reading project: {error}"))?;
+            return read_project_archive_from_reader(std::io::BufReader::new(file));
         }
         let file = std::fs::File::open(path)
             .map_err(|error| format!("Failed reading project: {error}"))?;

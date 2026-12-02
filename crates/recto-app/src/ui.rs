@@ -1876,6 +1876,21 @@ impl StudioApp {
         ui.strong(title);
     }
 
+    fn property_row<T>(
+        ui: &mut egui::Ui,
+        label: &str,
+        control: impl FnOnce(&mut egui::Ui, egui::Id) -> T,
+    ) -> T {
+        ui.horizontal(|ui| {
+            let label = ui.add_sized(
+                [84.0, 22.0],
+                egui::Label::new(egui::RichText::new(label).weak()).truncate(),
+            );
+            control(ui, label.id)
+        })
+        .inner
+    }
+
     fn ui_image_properties(&mut self, ui: &mut egui::Ui, id: &str) {
         Self::properties_section(ui, "Image");
         let Some(CanvasElement::Image(image)) = self
@@ -1983,56 +1998,50 @@ impl StudioApp {
         let mut family = frame.font_family.clone();
         let mut size = frame.font_size_pt;
         let mut leading = frame.line_height;
-        let mut typography_changed = false;
         Self::properties_section(ui, "Typography");
-        egui::Grid::new("frame_typography")
-            .num_columns(2)
-            .show(ui, |ui| {
-                let label = ui.label("Typeface");
-                let width = (ui.available_width() - 68.0).clamp(76.0, 170.0);
-                let (family_changed, response) = typeface_picker(
-                    ui,
-                    "frame_typeface",
-                    width,
-                    &mut family,
-                    self.session
-                        .state
-                        .embedded_fonts
-                        .as_deref()
-                        .unwrap_or_default(),
-                );
-                typography_changed |= family_changed;
-                response.labelled_by(label.id);
-                ui.end_row();
-                for (label, control) in [
-                    (
-                        "Size",
-                        egui::DragValue::new(&mut size)
-                            .range(4.0..=180.0)
-                            .speed(0.25)
-                            .suffix(" pt"),
-                    ),
-                    (
-                        "Line spacing",
-                        egui::DragValue::new(&mut leading)
-                            .range(0.8..=3.0)
-                            .speed(0.02)
-                            .suffix(" ×"),
-                    ),
-                ] {
-                    let label = ui.label(label);
-                    typography_changed |= ui
-                        .add_sized(
-                            [72.0, 22.0],
-                            control
-                                .update_while_editing(false)
-                                .clamp_existing_to_range(false),
-                        )
-                        .labelled_by(label.id)
-                        .changed();
-                    ui.end_row();
-                }
+        let mut typography_changed = Self::property_row(ui, "Typeface", |ui, label| {
+            let width = ui.available_width().clamp(56.0, 170.0);
+            let (changed, response) = typeface_picker(
+                ui,
+                "frame_typeface",
+                width,
+                &mut family,
+                self.session
+                    .state
+                    .embedded_fonts
+                    .as_deref()
+                    .unwrap_or_default(),
+            );
+            response.labelled_by(label);
+            changed
+        });
+        for (label, control) in [
+            (
+                "Size",
+                egui::DragValue::new(&mut size)
+                    .range(4.0..=180.0)
+                    .speed(0.25)
+                    .suffix(" pt"),
+            ),
+            (
+                "Line spacing",
+                egui::DragValue::new(&mut leading)
+                    .range(0.8..=3.0)
+                    .speed(0.02)
+                    .suffix(" ×"),
+            ),
+        ] {
+            typography_changed |= Self::property_row(ui, label, |ui, label| {
+                ui.add_sized(
+                    [72.0, 22.0],
+                    control
+                        .update_while_editing(false)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label)
+                .changed()
             });
+        }
         Self::properties_section(ui, "Text layout");
         let mut columns = frame.columns;
         let mut gutter = frame.column_gutter_mm;
@@ -2062,18 +2071,13 @@ impl StudioApp {
                     .suffix(" mm"),
             ),
         ];
-        egui::Grid::new("text_layout_controls")
-            .num_columns(2)
-            .show(ui, |ui| {
-                for (label, control) in controls {
-                    let label = ui.label(label);
-                    changed |= ui
-                        .add_sized([72.0, 22.0], control.update_while_editing(false))
-                        .labelled_by(label.id)
-                        .changed();
-                    ui.end_row();
-                }
+        for (label, control) in controls {
+            changed |= Self::property_row(ui, label, |ui, label| {
+                ui.add_sized([72.0, 22.0], control.update_while_editing(false))
+                    .labelled_by(label)
+                    .changed()
             });
+        }
         let previous = frame.prev_frame_id.clone();
         let next = frame.next_frame_id.clone();
         if changed || typography_changed {
@@ -6742,6 +6746,10 @@ mod tests {
             })
             .collect();
         document.state.active_spread_index = 0;
+        let selection = std::env::var_os("RECTO_BENCHMARK_OPEN_WITH_SELECTION")
+            .is_some()
+            .then_some("benchmark-frame-0");
+        document.select_single(selection);
         document.save_project_path(&path).unwrap();
         let bytes = std::fs::metadata(&path).unwrap().len();
         drop(document);
@@ -6784,7 +6792,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(8));
         };
         assert_eq!(app.session.state.spreads.len(), 256);
-        assert!(app.session.first_selected_id().is_none());
+        assert_eq!(app.session.first_selected_id(), selection);
         let ms = |time: Duration| time.as_secs_f64() * 1_000.0;
         println!(
             "256-page project open ({bytes} bytes): queued {:.2} ms, slowest waiting frame {:.2} ms, activation frame {:.2} ms, total {:.2} ms",

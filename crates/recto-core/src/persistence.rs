@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -511,10 +511,21 @@ pub fn create_project_archive(source: &ProjectState) -> Result<Vec<u8>, String> 
 }
 
 pub fn read_project_archive(bytes: &[u8]) -> Result<ProjectState, String> {
-    if bytes.len() as u64 > MAX_FILE_BYTES {
+    read_project_archive_from_reader(Cursor::new(bytes))
+}
+
+/// Opens an archive without buffering its compressed contents in memory.
+pub fn read_project_archive_from_reader(
+    mut reader: impl Read + Seek,
+) -> Result<ProjectState, String> {
+    let length = reader
+        .seek(SeekFrom::End(0))
+        .map_err(|error| error.to_string())?;
+    if length > MAX_FILE_BYTES {
         return Err("The editable archive exceeds the 128 MB file limit.".into());
     }
-    let mut archive = ZipArchive::new(Cursor::new(bytes))
+    reader.rewind().map_err(|error| error.to_string())?;
+    let mut archive = ZipArchive::new(reader)
         .map_err(|_| "The editable project archive is incomplete or invalid.".to_string())?;
     if archive.len() != 2 {
         return Err(
@@ -534,7 +545,7 @@ pub fn read_project_archive(bytes: &[u8]) -> Result<ProjectState, String> {
     }
 
     let manifest_bytes = {
-        let mut f = archive
+        let f = archive
             .by_name(ARCHIVE_MANIFEST_NAME)
             .map_err(|e| e.to_string())?;
         if f.size() == 0 || f.size() > 4096 {
@@ -543,7 +554,12 @@ pub fn read_project_archive(bytes: &[u8]) -> Result<ProjectState, String> {
             );
         }
         let mut buf = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        f.take(4097)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() > 4096 {
+            return Err("The editable project archive manifest is invalid.".into());
+        }
         buf
     };
     let manifest: ArchiveManifest = serde_json::from_slice(&manifest_bytes)
@@ -553,14 +569,19 @@ pub fn read_project_archive(bytes: &[u8]) -> Result<ProjectState, String> {
     }
 
     let project_bytes = {
-        let mut f = archive
+        let f = archive
             .by_name(ARCHIVE_PROJECT_NAME)
             .map_err(|e| e.to_string())?;
         if f.size() == 0 || f.size() > MAX_FILE_BYTES {
             return Err("The editable project archive exceeds the 128 MB limit.".into());
         }
         let mut buf = Vec::with_capacity(f.size() as usize);
-        f.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        f.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() as u64 > MAX_FILE_BYTES {
+            return Err("The editable project archive exceeds the 128 MB limit.".into());
+        }
         buf
     };
     if project_bytes.len() != manifest.project_bytes
