@@ -24,18 +24,23 @@ pub fn plain_story(text: &str, style_id: Option<&str>) -> StoryContent {
 }
 
 pub fn story_text(content: &StoryContent) -> String {
-    content
-        .paragraphs
-        .iter()
-        .map(|p| {
-            p.runs
-                .iter()
-                .map(|r| r.text.as_str())
-                .collect::<Vec<_>>()
-                .join("")
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    let bytes = content.paragraphs.len().saturating_sub(1)
+        + content
+            .paragraphs
+            .iter()
+            .flat_map(|paragraph| &paragraph.runs)
+            .map(|run| run.text.len())
+            .sum::<usize>();
+    let mut text = String::with_capacity(bytes);
+    for (index, paragraph) in content.paragraphs.iter().enumerate() {
+        if index != 0 {
+            text.push('\n');
+        }
+        for run in &paragraph.runs {
+            text.push_str(&run.text);
+        }
+    }
+    text
 }
 
 pub fn compact_runs(runs: Vec<StoryRun>) -> Vec<StoryRun> {
@@ -74,26 +79,38 @@ pub fn compact_runs(runs: Vec<StoryRun>) -> Vec<StoryRun> {
 /// Applies plain-text replacement across a formatted StoryContent while keeping paragraph styles & run styling where intact.
 pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
     let prev = story_text(content);
-    let normalized = next_text.replace("\r\n", "\n").replace('\r', "\n");
-    if prev == normalized {
+    let normalized = if next_text.contains('\r') {
+        std::borrow::Cow::Owned(next_text.replace("\r\n", "\n").replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(next_text)
+    };
+    if prev == normalized.as_ref() {
         return content.clone();
     }
     let edit = crate::layout::manuscript::manuscript_edit_range(&prev, &normalized)
         .expect("changed story text");
+    apply_story_edit(content, edit)
+}
+
+/// Apply a validated edit in story-wide Unicode scalar offsets.
+pub fn apply_story_edit(
+    content: &StoryContent,
+    edit: crate::layout::manuscript::EditRange,
+) -> StoryContent {
     let insert_slice = edit.replacement;
     let del_start = edit.start;
     let del_end = edit.end;
 
     let paragraphs = &content.paragraphs;
     if paragraphs.is_empty() {
-        return plain_story(&normalized, None);
+        return plain_story(&insert_slice, None);
     }
 
     // Flatten with paragraph break tracking at char indices
     let mut char_cursor = 0usize;
-    let mut result_paras: Vec<StoryParagraph> = Vec::new();
+    let mut result_paras = Vec::with_capacity(paragraphs.len());
     let mut current_runs: Vec<StoryRun> = Vec::new();
-    let mut current_meta = paragraphs[0].clone();
+    let mut current_meta = paragraphs[0].without_runs();
     let mut inserted = false;
 
     for (p_idx, para) in paragraphs.iter().enumerate() {
@@ -114,7 +131,7 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
             if keep_break {
                 current_meta.runs = compact_runs(std::mem::take(&mut current_runs));
                 result_paras.push(current_meta);
-                current_meta = para.clone();
+                current_meta = para.without_runs();
             }
         }
         for run in &para.runs {
@@ -131,9 +148,7 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
             if !inserted && del_start <= r_end && del_start >= r_start {
                 let before_len = del_start - r_start;
                 if before_len > 0 {
-                    let mut r = run.clone();
-                    r.text = run.text[..byte_at(before_len)].to_owned();
-                    current_runs.push(r);
+                    current_runs.push(run.with_text(run.text[..byte_at(before_len)].to_owned()));
                 }
                 inserted = true;
                 let template_run = if del_start < r_end || before_len > 0 {
@@ -150,20 +165,15 @@ pub fn edit_story(content: &StoryContent, next_text: &str) -> StoryContent {
                 );
                 if del_end < r_end {
                     let after_idx = del_end - r_start;
-                    let mut r = run.clone();
-                    r.text = run.text[byte_at(after_idx)..].to_owned();
-                    current_runs.push(r);
+                    current_runs.push(run.with_text(run.text[byte_at(after_idx)..].to_owned()));
                 }
             } else if r_end <= del_start || r_start >= del_end {
                 current_runs.push(run.clone());
             } else if r_start < del_start && r_end > del_start {
-                let mut r = run.clone();
-                r.text = run.text[..byte_at(del_start - r_start)].to_owned();
-                current_runs.push(r);
+                current_runs
+                    .push(run.with_text(run.text[..byte_at(del_start - r_start)].to_owned()));
             } else if r_start < del_end && r_end > del_end {
-                let mut r = run.clone();
-                r.text = run.text[byte_at(del_end - r_start)..].to_owned();
-                current_runs.push(r);
+                current_runs.push(run.with_text(run.text[byte_at(del_end - r_start)..].to_owned()));
             }
         }
     }
@@ -194,17 +204,22 @@ fn push_inserted_text(
     if inserted.is_empty() {
         return;
     }
-    let parts: Vec<&str> = inserted.split('\n').collect();
-    for (i, part) in parts.iter().enumerate() {
+    for (i, part) in inserted.split('\n').enumerate() {
         if i > 0 {
-            let mut finished = current_meta.clone();
+            let mut finished = current_meta.without_runs();
             finished.runs = compact_runs(std::mem::take(current_runs));
             result_paras.push(finished);
             current_meta.id = None;
         }
         if !part.is_empty() {
-            let mut r = template.cloned().unwrap_or_default();
-            r.text = (*part).to_string();
+            let text = part.to_owned();
+            let mut r = match template {
+                Some(run) => run.with_text(text),
+                None => StoryRun {
+                    text,
+                    ..Default::default()
+                },
+            };
             r.note_id = None;
             r.reference = None;
             r.index_id = None;
@@ -532,6 +547,26 @@ mod tests {
             assert_eq!(story_text(&edited), revised);
             assert_eq!(edited.paragraphs[0].style_id.as_deref(), Some("style-body"));
         }
+    }
+
+    #[test]
+    fn explicit_story_edit_preserves_identical_text_in_other_styled_runs() {
+        let mut content = plain_story("猫\n猫", None);
+        content.paragraphs[0].id = Some("first".into());
+        content.paragraphs[1].id = Some("second".into());
+        content.paragraphs[1].runs[0].bold = Some(true);
+        let revised = apply_story_edit(
+            &content,
+            crate::layout::manuscript::EditRange {
+                start: 2,
+                end: 3,
+                replacement: "魚".into(),
+            },
+        );
+        assert_eq!(story_text(&revised), "猫\n魚");
+        assert_eq!(revised.paragraphs[0], content.paragraphs[0]);
+        assert_eq!(revised.paragraphs[1].id.as_deref(), Some("second"));
+        assert_eq!(revised.paragraphs[1].runs[0].bold, Some(true));
     }
 
     #[test]

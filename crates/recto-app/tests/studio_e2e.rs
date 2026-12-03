@@ -404,7 +404,6 @@ fn pan_and_frame_drag_reuse_the_canvas_meshes() {
 
     let selected = spread.elements.last().unwrap();
     let id = selected.id().to_owned();
-    let (x, y) = (selected.x(), selected.y());
     *session.active_spread_mut().unwrap() = spread;
     session.select_single(Some(&id));
     let spread = session.active_spread().unwrap();
@@ -415,13 +414,8 @@ fn pan_and_frame_drag_reuse_the_canvas_meshes() {
         session.zoom,
         session.pan_px,
     );
-    let before = paint(&session, spread, CanvasMotion::Move);
-    assert!(session.move_selected_live_mm(x + 6.0, y + 3.0, false));
-    let after = paint(
-        &session,
-        session.active_spread().unwrap(),
-        CanvasMotion::Move,
-    );
+    let before = paint(&session, spread, CanvasMotion::Move((0.0, 0.0)));
+    let after = paint(&session, spread, CanvasMotion::Move((6.0, 3.0)));
     assert!(
         reused_with_translation(&before, &after, egui::vec2(6.0, 3.0) * scale),
         "dragging should translate the frame's existing mesh"

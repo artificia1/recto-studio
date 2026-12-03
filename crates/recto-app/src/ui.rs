@@ -5,13 +5,16 @@ use egui::{
 use recto_core::appearance::{Accent, ButtonStyle, PasteboardTone, Theme};
 use recto_core::export::imposition::plan_imposition;
 use recto_core::model::types::{
-    page_preset_dimension, CanvasElement, FontAsset, PagePreset, Spread, SpreadElements,
+    page_preset_dimension, CanvasElement, ColumnRuleSettings, FontAsset, PagePreset, Spread,
+    SpreadElements, TextWrapSettings,
 };
 use recto_core::persistence::RecoveryJournal;
-use recto_core::story::plain_story;
 use rfd::FileDialog;
 
-use crate::canvas::{element_layer_id, element_z_index, looks_like_svg, page_offset_mm};
+use crate::canvas::{
+    element_layer_id, element_layout_editable, element_z_index, looks_like_svg, page_offset_mm,
+    FrameLock,
+};
 use crate::color_wheel::{ColorTarget, ColorWheelState};
 use crate::gpu_canvas::{
     canvas_content_rect, hit_test_resize_handle, paint_cached_meshes, paint_spread_gpu,
@@ -19,8 +22,8 @@ use crate::gpu_canvas::{
 };
 use crate::snap::hit_test_selectable_element;
 use crate::studio::{
-    LinkedTextEdit, ModalDialog, PreparedPublication, PublicationExport, RightTab, StudioSession,
-    ToolMode,
+    ImportedFont, LinkedTextEdit, ModalDialog, PreparedPublication, PublicationExport, RightTab,
+    StudioSession, TextFit, TextFitResult, ToolMode,
 };
 use crate::theme_icons::{
     apply_studio_style, paint_tool_icon, parse_color32, ACCENT_BLEED, ACCENT_CYAN, ACCENT_WARM,
@@ -46,11 +49,39 @@ fn is_embedded_artwork(source: &str) -> bool {
     source.starts_with("data:") || looks_like_svg(source.as_bytes())
 }
 
-#[derive(Clone, Copy)]
 struct DragMoveOrigin {
+    id: String,
+    spread: usize,
+    revision: u64,
     start_pointer_mm: (f64, f64),
     start_elem_mm: (f64, f64),
-    moved: bool,
+    position_mm: (f64, f64),
+}
+
+impl DragMoveOrigin {
+    fn new(session: &StudioSession, id: String, pointer: (f64, f64), position: (f64, f64)) -> Self {
+        Self {
+            id,
+            spread: session.state.active_spread_index,
+            revision: session.canvas_revision,
+            start_pointer_mm: pointer,
+            start_elem_mm: position,
+            position_mm: position,
+        }
+    }
+
+    fn is_current(&self, session: &StudioSession) -> bool {
+        self.spread == session.state.active_spread_index
+            && self.revision == session.canvas_revision
+            && session.first_selected_id() == Some(self.id.as_str())
+    }
+
+    fn translation(&self) -> Option<(f64, f64)> {
+        (self.position_mm != self.start_elem_mm).then_some((
+            self.position_mm.0 - self.start_elem_mm.0,
+            self.position_mm.1 - self.start_elem_mm.1,
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -65,6 +96,101 @@ struct CanvasTextEdit {
     id: String,
     text: String,
     focus: bool,
+    focus_click: Option<Pos2>,
+    selection_anchor: Option<egui::text::CCursor>,
+}
+
+fn canvas_edit_line_x(line: &recto_layout::story_layout::StoryLine, index: usize) -> f32 {
+    let line_chars = line.end.saturating_sub(line.start);
+    let drawn_chars: usize = line
+        .segments
+        .iter()
+        .map(|segment| segment.text.chars().count())
+        .sum();
+    let mut offset = index.saturating_sub(line.start).min(line_chars) as f64 * drawn_chars as f64
+        / line_chars.max(1) as f64;
+    for segment in &line.segments {
+        let count = segment.text.chars().count();
+        if count != 0 && offset <= count as f64 {
+            return (segment.x + segment.width * offset / count as f64) as f32;
+        }
+        offset -= count as f64;
+    }
+    line.segments
+        .last()
+        .map_or(0.0, |segment| (segment.x + segment.width) as f32)
+}
+
+fn canvas_edit_hit(
+    lines: &[recto_layout::story_layout::StoryLine],
+    point: Pos2,
+) -> Option<egui::text::CCursor> {
+    for line in lines {
+        let Some(cap) = line
+            .segments
+            .first()
+            .filter(|segment| segment.baseline_offset_mm > 0.0)
+        else {
+            continue;
+        };
+        if (cap.x..=cap.x + cap.width).contains(&f64::from(point.x))
+            && (line.y..=line.bottom()).contains(&f64::from(point.y))
+        {
+            let before = f64::from(point.x) < cap.x + cap.width / 2.0;
+            let index = if before {
+                line.start
+            } else {
+                line.start + cap.text.chars().count()
+            };
+            let mut caret = egui::text::CCursor::new(index);
+            caret.prefer_next_row = before;
+            return Some(caret);
+        }
+    }
+    let line = lines.iter().min_by(|a, b| {
+        let distance = |line: &recto_layout::story_layout::StoryLine| {
+            let left = canvas_edit_line_x(line, line.start);
+            let right = canvas_edit_line_x(line, line.end);
+            let vertical = (line.y as f32 - point.y)
+                .max(point.y - (line.y + line.height) as f32)
+                .max(0.0);
+            let horizontal = (left - point.x).max(point.x - right).max(0.0);
+            vertical * vertical + horizontal * horizontal
+        };
+        distance(a).total_cmp(&distance(b))
+    })?;
+    // Find the insertion boundary nearest the click without walking every
+    // character in a long line.
+    let mut first = line.start;
+    let mut last = line.end;
+    while first < last {
+        let mid = first + (last - first) / 2;
+        let center = (canvas_edit_line_x(line, mid) + canvas_edit_line_x(line, mid + 1)) * 0.5;
+        if point.x < center {
+            last = mid;
+        } else {
+            first = mid + 1;
+        }
+    }
+    let mut caret = egui::text::CCursor::new(first);
+    caret.prefer_next_row = first == line.start;
+    Some(caret)
+}
+
+fn canvas_edit_line_index(
+    lines: &[recto_layout::story_layout::StoryLine],
+    caret: egui::text::CCursor,
+) -> Option<usize> {
+    let index: usize = caret.index.into();
+    let current = lines
+        .partition_point(|line| line.start <= index)
+        .saturating_sub(1);
+    let previous = current.checked_sub(1);
+    if !caret.prefer_next_row && previous.is_some_and(|i| lines[i].end == index) {
+        previous
+    } else {
+        (!lines.is_empty()).then_some(current)
+    }
 }
 
 fn zoom_canvas_at(session: &mut StudioSession, factor: f32, anchor: Vec2) {
@@ -138,6 +264,18 @@ struct ProjectLoad {
     revision: u64,
     font_generation: u64,
     result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
+}
+
+struct PendingTextFit {
+    revision: u64,
+    spread: usize,
+    font_generation: u64,
+    result: std::sync::mpsc::Receiver<Result<TextFitResult, String>>,
+}
+
+struct PendingFontImport {
+    document: u64,
+    result: std::sync::mpsc::Receiver<Result<ImportedFont, String>>,
 }
 
 struct PendingLinkedEdit {
@@ -309,6 +447,9 @@ pub struct StudioApp {
     process_ink_percent: [u8; 4],
     title_edited: bool,
     project_load: Option<ProjectLoad>,
+    text_fit: Option<PendingTextFit>,
+    font_import: Option<PendingFontImport>,
+    footnote_draft: Option<(u64, String, String)>,
     linked_edit: Option<PendingLinkedEdit>,
     ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
@@ -361,6 +502,9 @@ impl StudioApp {
             process_ink_percent: [0, 0, 0, 100],
             title_edited: false,
             project_load: None,
+            text_fit: None,
+            font_import: None,
+            footnote_draft: None,
             linked_edit: None,
             ui_context: None,
             project_save: None,
@@ -388,58 +532,68 @@ impl StudioApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
-        let (undo, redo, save, find, quick, del, copy, key_tool, toggle_guides) = ctx.input(|i| {
-            use egui::Key;
-            let (mut undo, mut redo, mut save, mut find, mut quick) =
-                (false, false, false, false, false);
-            let (mut del, mut copy, mut tool, mut guides) = (false, false, None, false);
-            // A full chord can arrive in one frame, including modifier release.
-            for event in &i.events {
-                if matches!(event, egui::Event::Copy) && !wants_kb {
-                    copy = true;
-                }
-                let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } = event
-                else {
-                    continue;
-                };
-                if modifiers.alt {
-                    continue;
-                }
-                if modifiers.ctrl || modifiers.mac_cmd || modifiers.command {
-                    match key {
-                        Key::Z if !modifiers.shift => undo = true,
-                        Key::Y | Key::Z => redo = true,
-                        Key::S => save = true,
-                        Key::F => find = true,
-                        Key::K => quick = true,
-                        Key::C if !wants_kb => copy = true,
-                        _ => {}
+        let (undo, redo, save, find, quick, del, copy, key_tool, toggle_guides, fit_frame) = ctx
+            .input(|i| {
+                use egui::Key;
+                let (mut undo, mut redo, mut save, mut find, mut quick) =
+                    (false, false, false, false, false);
+                let (mut del, mut copy, mut tool, mut guides) = (false, false, None, false);
+                let mut fit_frame = false;
+                // A full chord can arrive in one frame, including modifier release.
+                for event in &i.events {
+                    if matches!(event, egui::Event::Copy) && !wants_kb {
+                        copy = true;
                     }
-                } else if !wants_kb {
-                    match key {
-                        Key::Delete => del = true,
-                        Key::W => guides = true,
-                        Key::V => tool = Some(ToolMode::Select),
-                        Key::A => tool = Some(ToolMode::DirectSelect),
-                        Key::T => tool = Some(ToolMode::Text),
-                        Key::R => tool = Some(ToolMode::Rectangle),
-                        Key::O => tool = Some(ToolMode::Ellipse),
-                        Key::L => tool = Some(ToolMode::Line),
-                        Key::P => tool = Some(ToolMode::Pen),
-                        Key::I => tool = Some(ToolMode::Eyedropper),
-                        Key::H => tool = Some(ToolMode::Hand),
-                        Key::Z => tool = Some(ToolMode::Zoom),
-                        _ => {}
+                    let egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    else {
+                        continue;
+                    };
+                    if modifiers.alt {
+                        if !wants_kb
+                            && *key == Key::C
+                            && (modifiers.ctrl || modifiers.mac_cmd || modifiers.command)
+                        {
+                            fit_frame = true;
+                        }
+                        continue;
+                    }
+                    if modifiers.ctrl || modifiers.mac_cmd || modifiers.command {
+                        match key {
+                            Key::Z if !modifiers.shift => undo = true,
+                            Key::Y | Key::Z => redo = true,
+                            Key::S => save = true,
+                            Key::F => find = true,
+                            Key::K => quick = true,
+                            Key::C if !wants_kb => copy = true,
+                            _ => {}
+                        }
+                    } else if !wants_kb {
+                        match key {
+                            Key::Delete => del = true,
+                            Key::W => guides = true,
+                            Key::V => tool = Some(ToolMode::Select),
+                            Key::A => tool = Some(ToolMode::DirectSelect),
+                            Key::T => tool = Some(ToolMode::Text),
+                            Key::R => tool = Some(ToolMode::Rectangle),
+                            Key::O => tool = Some(ToolMode::Ellipse),
+                            Key::L => tool = Some(ToolMode::Line),
+                            Key::P => tool = Some(ToolMode::Pen),
+                            Key::I => tool = Some(ToolMode::Eyedropper),
+                            Key::H => tool = Some(ToolMode::Hand),
+                            Key::Z => tool = Some(ToolMode::Zoom),
+                            _ => {}
+                        }
                     }
                 }
-            }
-            (undo, redo, save, find, quick, del, copy, tool, guides)
-        });
+                (
+                    undo, redo, save, find, quick, del, copy, tool, guides, fit_frame,
+                )
+            });
         if undo && !wants_kb {
             self.finish_title_edit();
             self.session.undo();
@@ -475,6 +629,18 @@ impl StudioApp {
         if toggle_guides {
             self.session.show_guides = !self.session.show_guides;
         }
+        if fit_frame {
+            if let Some(id) = self.session.first_selected_id().map(str::to_owned) {
+                self.start_text_fit(ctx, &id, TextFit::Frame);
+            }
+        }
+    }
+
+    fn displayed_frame_position(&self, element: &CanvasElement) -> (f64, f64) {
+        self.drag_move
+            .as_ref()
+            .filter(|drag| drag.id == element.id() && drag.is_current(&self.session))
+            .map_or((element.x(), element.y()), |drag| drag.position_mm)
     }
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -922,13 +1088,6 @@ impl StudioApp {
                     if ui.button("+ Page").clicked() {
                         self.session.add_page();
                     }
-                    if ui
-                        .selectable_label(self.show_spread_overview, "All Spreads")
-                        .on_hover_text("Spatial Spreads Grid View")
-                        .clicked()
-                    {
-                        self.toggle_spread_overview();
-                    }
                     ui.separator();
                     if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
                         self.session.undo();
@@ -948,6 +1107,13 @@ impl StudioApp {
                         self.session.modal = Some(ModalDialog::Appearance);
                     }
                     ui.menu_button("View", |ui| {
+                        if ui
+                            .selectable_label(self.show_spread_overview, "All spreads")
+                            .clicked()
+                        {
+                            self.toggle_spread_overview();
+                            ui.close();
+                        }
                         if ui
                             .selectable_label(self.show_inspector, "Inspector")
                             .clicked()
@@ -1094,8 +1260,11 @@ impl StudioApp {
                     );
                     ui.separator();
 
-                    let mut x = el.x();
-                    let mut y = el.y();
+                    if !element_layout_editable(el, &self.session.state.layers) {
+                        ui.weak("Layout locked");
+                        return;
+                    }
+                    let (mut x, mut y) = self.displayed_frame_position(el);
                     let mut w = el.width();
                     let mut h = el.height();
                     let mut geom_changed = false;
@@ -1706,7 +1875,8 @@ impl StudioApp {
             CanvasElement::Path(frame) => frame.opacity,
             CanvasElement::Table(frame) => frame.opacity,
         } * 100.0;
-        let (mut x, mut y, mut w, mut h) = (el.x(), el.y(), el.width(), el.height());
+        let (mut x, mut y) = self.displayed_frame_position(el);
+        let (mut w, mut h) = (el.width(), el.height());
         let kind = match el {
             CanvasElement::Text(_) => "Text frame",
             CanvasElement::Image(_) => "Image frame",
@@ -1715,7 +1885,26 @@ impl StudioApp {
             CanvasElement::Table(_) => "Table",
         };
         let is_text = matches!(el, CanvasElement::Text(_));
+        let mut blend = match el {
+            CanvasElement::Text(frame) => &frame.blend_mode,
+            CanvasElement::Image(frame) => &frame.blend_mode,
+            CanvasElement::Shape(frame) => &frame.blend_mode,
+            CanvasElement::Path(frame) => &frame.blend_mode,
+            CanvasElement::Table(frame) => &frame.blend_mode,
+        }
+        .as_deref()
+        .unwrap_or("normal")
+        .to_owned();
         let is_image = matches!(el, CanvasElement::Image(_));
+        let wrap = crate::canvas::text_wrap(el).cloned();
+        let reading_order = match el {
+            CanvasElement::Text(frame) => frame.reading_order,
+            CanvasElement::Image(frame) => frame.reading_order,
+            CanvasElement::Shape(frame) => frame.reading_order,
+            CanvasElement::Path(frame) => frame.reading_order,
+            CanvasElement::Table(frame) => frame.reading_order,
+        };
+        let lock = FrameLock::of(el);
         let frame_name = match el {
             CanvasElement::Text(frame) => &frame.name,
             CanvasElement::Image(frame) => &frame.name,
@@ -1737,9 +1926,51 @@ impl StudioApp {
         if edit_story {
             self.open_story_editor(sel_id.clone());
         }
+        ui.add_space(4.0);
+        let protection = Frame::new()
+            .fill(ui.visuals().faint_bg_color)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(6)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let editorial = ui
+                        .add(egui::Button::selectable(
+                            lock == FrameLock::Editorial,
+                            "Editorial lock",
+                        ))
+                        .on_hover_text("Protect frame layout while allowing text edits.")
+                        .clicked();
+                    let full = ui
+                        .button("Full lock")
+                        .on_hover_text("Protect the entire frame. Unlock it in Layers.")
+                        .clicked();
+                    if editorial {
+                        Some(if lock == FrameLock::Editorial {
+                            FrameLock::Unlocked
+                        } else {
+                            FrameLock::Editorial
+                        })
+                    } else {
+                        full.then_some(FrameLock::Full)
+                    }
+                })
+                .inner
+            })
+            .inner;
+        if let Some(protection) = protection {
+            self.finish_canvas_text_edit();
+            self.session.set_frame_lock(&sel_id, protection);
+            ui.ctx().request_repaint();
+            return;
+        }
+        if lock == FrameLock::Editorial {
+            ui.weak("Layout protected. Text remains editable.");
+            ui.disable();
+        }
         ui.add_space(5.0);
         ui.separator();
-        ui.strong("Transform · mm");
+        ui.strong("Geometry & Transform · mm");
         let mut geometry_changed = false;
         let available_width = ui.available_width() - 16.0;
         let spacing = ui.spacing().item_spacing.x;
@@ -1793,49 +2024,126 @@ impl StudioApp {
         if geometry_changed && self.session.resize_selected_live_mm(x, y, w, h) {
             self.record_control_edit(ui, "Updated geometry.");
         }
-        Self::properties_section(ui, "Appearance");
-        let opacity_changed = ui
-            .scope(|ui| {
-                ui.spacing_mut().slider_width = (ui.available_width() - 58.0).clamp(42.0, 170.0);
-                let label = ui.label("Opacity");
-                ui.add(
-                    egui::Slider::new(&mut opacity, 0.0..=100.0)
-                        .clamping(egui::SliderClamping::Edits)
-                        .update_while_editing(false)
-                        .suffix("%")
-                        .fixed_decimals(0),
-                )
-                .labelled_by(label.id)
-                .changed()
-            })
-            .inner;
-        if opacity_changed {
-            if let Some(el) = self.session.state.spreads[sp_idx]
-                .elements
-                .iter_mut()
-                .find(|element| element.id() == sel_id)
-            {
-                let value = opacity / 100.0;
-                match el {
-                    CanvasElement::Text(frame) => frame.opacity = value,
-                    CanvasElement::Image(frame) => frame.opacity = value,
-                    CanvasElement::Shape(frame) => frame.opacity = value,
-                    CanvasElement::Path(frame) => frame.opacity = value,
-                    CanvasElement::Table(frame) => frame.opacity = value,
-                }
-                self.record_control_edit(ui, "Updated opacity.");
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Bring to front").clicked() {
+                self.session.arrange_frame(&sel_id, true);
             }
-        }
+            if ui.button("Send to back").clicked() {
+                self.session.arrange_frame(&sel_id, false);
+            }
+        });
+        Self::property_row(ui, "EPUB order", |ui, label| {
+            let mut order = reading_order.unwrap_or(0);
+            if ui
+                .add(
+                    egui::DragValue::new(&mut order)
+                        .range(0..=u32::MAX)
+                        .update_while_editing(false)
+                        .custom_formatter(|value, _| {
+                            if value == 0.0 { "Auto".into() } else { format!("{value:.0}") }
+                        })
+                        .custom_parser(|value| {
+                            if value.eq_ignore_ascii_case("Auto") { Some(0.0) } else { value.parse().ok() }
+                        }),
+                )
+                .labelled_by(label)
+                .on_hover_text("Set the frame's reading position on this page. Zero uses its position on the page.")
+                .changed()
+            {
+                self.session.set_frame_reading_order(&sel_id, (order != 0).then_some(order));
+            }
+        });
+        Self::property_group(ui, "Appearance", true, |ui| {
+            let blend_changed = Self::property_row(ui, "Object blend", |ui, label| {
+                let modes = [
+                    ("normal", "Normal"),
+                    ("multiply", "Multiply"),
+                    ("screen", "Screen"),
+                    ("overlay", "Overlay"),
+                ];
+                let caption = modes
+                    .iter()
+                    .find(|(key, _)| *key == blend)
+                    .map_or("Unsupported blend", |(_, name)| *name);
+                let response = egui::ComboBox::from_id_salt("object_blend")
+                    .selected_text(caption)
+                    .width(ui.available_width())
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        let mut changed = false;
+                        for (key, name) in modes {
+                            changed |= ui
+                                .selectable_value(&mut blend, key.to_owned(), name)
+                                .changed();
+                        }
+                        changed
+                    });
+                response
+                    .response
+                    .labelled_by(label)
+                    .on_hover_text("Blend mode is visible in PDF Proof and PDF export.");
+                response.inner.unwrap_or(false)
+            });
+            if blend_changed {
+                self.session
+                    .set_frame_blend(&sel_id, (blend != "normal").then_some(blend.clone()));
+            }
+            if blend != "normal" && ui.button("Preview blend in PDF Proof").clicked() {
+                self.session.pdf_proof_mode = true;
+            }
+            let opacity_changed = ui
+                .scope(|ui| {
+                    ui.spacing_mut().slider_width =
+                        (ui.available_width() - 58.0).clamp(42.0, 170.0);
+                    let label = ui.label("Opacity");
+                    ui.add(
+                        egui::Slider::new(&mut opacity, 0.0..=100.0)
+                            .clamping(egui::SliderClamping::Edits)
+                            .update_while_editing(false)
+                            .suffix("%")
+                            .fixed_decimals(0),
+                    )
+                    .labelled_by(label.id)
+                    .changed()
+                })
+                .inner;
+            if opacity_changed {
+                if let Some(el) = self.session.state.spreads[sp_idx]
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id() == sel_id)
+                {
+                    let value = opacity / 100.0;
+                    match el {
+                        CanvasElement::Text(frame) => frame.opacity = value,
+                        CanvasElement::Image(frame) => frame.opacity = value,
+                        CanvasElement::Shape(frame) => frame.opacity = value,
+                        CanvasElement::Path(frame) => frame.opacity = value,
+                        CanvasElement::Table(frame) => frame.opacity = value,
+                    }
+                    self.record_control_edit(ui, "Updated opacity.");
+                }
+            }
+        });
         if is_image {
             self.ui_image_properties(ui, &sel_id);
         } else {
             if is_text {
+                Self::property_group(ui, "Frame colors", true, |ui| {
+                    self.ui_text_frame_colors(ui, &sel_id);
+                });
                 self.ui_text_frame_properties(ui, &sel_id);
             }
             ui.push_id(&sel_id, |ui| {
-                ui.collapsing("Color", |ui| self.render_color_wheel_widget(ui));
+                Self::property_group(ui, "Color", false, |ui| self.render_color_wheel_widget(ui));
             });
         }
+        Self::property_group(
+            ui,
+            "Text wrap",
+            wrap.as_ref().is_some_and(|wrap| wrap.mode != "none"),
+            |ui| self.ui_text_wrap(ui, &sel_id, wrap.as_ref()),
+        );
         let issue_count = self
             .session
             .selected_spread_preflight()
@@ -1869,11 +2177,214 @@ impl StudioApp {
         }
     }
 
+    fn ui_text_frame_colors(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(CanvasElement::Text(frame)) = self
+            .session
+            .active_spread()
+            .and_then(|spread| spread.elements.iter().find(|element| element.id() == id))
+        else {
+            return;
+        };
+        let mut updates = [None, None];
+        let mut invalid = false;
+        for (index, (caption, saved)) in [
+            ("Text color", frame.color.as_str()),
+            ("Background", frame.background_color.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            Self::property_row(ui, caption, |ui, label| {
+                let field_id = ui.make_persistent_id(("frame_color", index));
+                let saved = if saved.is_empty() {
+                    "transparent"
+                } else {
+                    saved
+                };
+                let mut draft = ui.data_mut(|data| {
+                    data.get_temp::<(String, String)>(field_id)
+                        .filter(|(source, _)| source == saved)
+                        .map_or_else(|| saved.to_owned(), |(_, draft)| draft)
+                });
+                let (swatch, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                let edge = ui.visuals().widgets.noninteractive.bg_stroke;
+                ui.painter().rect_filled(
+                    swatch,
+                    3,
+                    parse_color32(saved, 1.0).unwrap_or(ui.visuals().extreme_bg_color),
+                );
+                ui.painter()
+                    .rect_stroke(swatch, 3, edge, StrokeKind::Inside);
+                let response = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut draft)
+                            .id(field_id)
+                            .desired_width(ui.available_width())
+                            .char_limit(96),
+                    )
+                    .labelled_by(label)
+                    .on_hover_text(
+                        "Enter #RRGGBB or cmyk(0, 0, 0, 100). Background also accepts transparent.",
+                    );
+                if response.lost_focus() && draft != saved {
+                    let value = draft.trim();
+                    let rgb = value.strip_prefix('#').is_some_and(|hex| {
+                        matches!(hex.len(), 3 | 6)
+                            && hex.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    });
+                    if rgb
+                        || recto_layout::color::explicit_cmyk(value).is_some()
+                        || (index == 1 && value.eq_ignore_ascii_case("transparent"))
+                    {
+                        updates[index] = Some(value.to_owned());
+                    } else {
+                        invalid = true;
+                    }
+                    ui.data_mut(|data| data.remove_temp::<(String, String)>(field_id));
+                } else if response.changed() {
+                    ui.data_mut(|data| data.insert_temp(field_id, (saved.to_owned(), draft)));
+                }
+            });
+        }
+        let mut spot = frame.spot_color.clone();
+        if invalid {
+            self.session.status_message = "Enter a hex or process CMYK color.".into();
+        }
+        let spot_changed = Self::property_row(ui, "Spot ink", |ui, label| {
+            let mut changed = false;
+            let caption = spot.as_deref().unwrap_or("Process color");
+            egui::ComboBox::from_id_salt("frame_spot_ink")
+                .selected_text(caption)
+                .width(ui.available_width())
+                .truncate()
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut spot, None, "Process color")
+                        .changed();
+                    for ink in recto_layout::color::FREETONE_PALETTE {
+                        changed |= ui
+                            .selectable_value(&mut spot, Some(ink.name.into()), ink.name)
+                            .changed();
+                    }
+                })
+                .response
+                .labelled_by(label)
+                .on_hover_text("Apply a named spot separation to the frame’s body text.");
+            changed
+        });
+        let [text_color, background] = updates;
+        if text_color.is_none() && background.is_none() && !spot_changed {
+            return;
+        }
+        if let Some(CanvasElement::Text(frame)) =
+            self.session.active_spread_mut().and_then(|spread| {
+                spread
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id() == id)
+            })
+        {
+            let changes_text = text_color.is_some();
+            if spot_changed {
+                frame.spot_color = spot;
+            }
+            if let Some(color) = text_color {
+                frame.color = color;
+            }
+            if let Some(color) = background {
+                frame.background_color = color;
+            }
+            if changes_text {
+                self.session
+                    .commit_frame_typography("Updated frame colors.");
+                self.gpu_cache.finish_frame_text_change(&self.session, id);
+            } else {
+                self.session
+                    .commit_frame_appearance(id, "Updated frame colors.");
+                self.gpu_cache.finish_frame_geometry_edit(&self.session);
+            }
+        }
+    }
+
+    fn ui_text_wrap(&mut self, ui: &mut egui::Ui, id: &str, wrap: Option<&TextWrapSettings>) {
+        let mut mode = wrap.map_or("none", |wrap| wrap.mode.as_str());
+        let mut gap = wrap.map_or(3.0, |wrap| wrap.standoff_mm);
+        let mut changed = Self::property_row(ui, "Wrap around", |ui, label| {
+            let choices = [
+                ("none", "None"),
+                ("boundingBox", "Bounding box"),
+                ("contour", "Contour"),
+            ];
+            let current = choices
+                .iter()
+                .find(|(value, _)| *value == mode)
+                .map_or(mode, |(_, label)| label);
+            egui::ComboBox::from_id_salt("text_wrap_mode")
+                .selected_text(current)
+                .show_ui(ui, |ui| {
+                    for (value, label) in choices {
+                        ui.selectable_value(&mut mode, value, label);
+                    }
+                })
+                .response
+                .labelled_by(label);
+            mode != wrap.map_or("none", |wrap| wrap.mode.as_str())
+        });
+        if mode != "none" {
+            changed |= Self::property_row(ui, "Gap", |ui, label| {
+                ui.add(
+                    egui::DragValue::new(&mut gap)
+                        .range(0.0..=120.0)
+                        .speed(0.1)
+                        .suffix(" mm")
+                        .update_while_editing(false)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label)
+                .changed()
+            });
+        }
+        if changed {
+            if let Some(element) = self.session.active_spread_mut().and_then(|spread| {
+                spread
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id() == id)
+            }) {
+                let setting = match element {
+                    CanvasElement::Text(frame) => &mut frame.text_wrap,
+                    CanvasElement::Image(frame) => &mut frame.text_wrap,
+                    CanvasElement::Shape(frame) => &mut frame.text_wrap,
+                    CanvasElement::Table(frame) => &mut frame.text_wrap,
+                    CanvasElement::Path(frame) => &mut frame.text_wrap,
+                };
+                *setting = (mode != "none").then(|| TextWrapSettings {
+                    mode: mode.to_owned(),
+                    standoff_mm: gap,
+                });
+                self.record_control_edit(ui, "Updated text wrap.");
+            }
+        }
+    }
+
     fn properties_section(ui: &mut egui::Ui, title: &str) {
         ui.add_space(8.0);
         ui.separator();
         ui.add_space(3.0);
         ui.strong(title);
+    }
+
+    fn property_group(
+        ui: &mut egui::Ui,
+        title: &str,
+        default_open: bool,
+        body: impl FnOnce(&mut egui::Ui),
+    ) {
+        ui.add_space(6.0);
+        ui.separator();
+        egui::CollapsingHeader::new(egui::RichText::new(title).strong())
+            .default_open(default_open)
+            .show_unindented(ui, body);
     }
 
     fn property_row<T>(
@@ -1971,18 +2482,28 @@ impl StudioApp {
                 .commit_frame_metadata("Updated image alternative text.");
         }
         if ui.button("Place or relink image…").clicked() {
-            if let Some(path) = FileDialog::new()
-                .add_filter(
-                    "Image",
-                    &[
-                        "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp", "svg",
-                    ],
-                )
-                .pick_file()
-            {
-                if let Err(error) = self.session.relink_active_image(id, &path) {
-                    self.session.status_message = error;
-                }
+            self.choose_replacement_image(id);
+        }
+    }
+
+    fn choose_replacement_image(&mut self, id: &str) {
+        if !self.session.active_frame_layout_editable(id) {
+            self.session.status_message =
+                "Unlock the image frame before replacing its artwork.".into();
+            return;
+        }
+        if let Some(path) = FileDialog::new()
+            .set_title("Replace image in frame")
+            .add_filter(
+                "Image",
+                &[
+                    "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp", "svg", "psd",
+                ],
+            )
+            .pick_file()
+        {
+            if let Err(error) = self.session.relink_active_image(id, &path) {
+                self.session.status_message = error;
             }
         }
     }
@@ -1998,7 +2519,49 @@ impl StudioApp {
         let mut family = frame.font_family.clone();
         let mut size = frame.font_size_pt;
         let mut leading = frame.line_height;
+        let mut alignment = frame.alignment.clone();
+        let mut vertical_alignment = frame.vertical_align.as_deref();
+        let mut tracking = frame.letter_spacing_pt;
+        let mut snap_to_baseline = frame.snap_to_baseline.unwrap_or(false);
+        let mut optical_margins = frame.optical_margin_alignment.unwrap_or(false);
+        let mut drop_cap = frame.drop_cap_lines;
+        let mut paragraph_style = frame.paragraph_style_id.clone();
+        let threaded = frame.prev_frame_id.is_some() || frame.next_frame_id.is_some();
         Self::properties_section(ui, "Typography");
+        let style_changed = Self::property_row(ui, "Paragraph style", |ui, label| {
+            ui.add_enabled_ui(!threaded, |ui| {
+                let current = self
+                    .session
+                    .state
+                    .paragraph_styles
+                    .iter()
+                    .find(|style| Some(&style.id) == paragraph_style.as_ref())
+                    .map_or("Custom / None", |style| style.name.as_str());
+                let mut changed = false;
+                egui::ComboBox::from_id_salt(("frame_paragraph_style", id))
+                    .width(ui.available_width().max(56.0))
+                    .truncate()
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(&mut paragraph_style, None, "Custom / None")
+                            .changed();
+                        for style in &self.session.state.paragraph_styles {
+                            changed |= ui
+                                .selectable_value(
+                                    &mut paragraph_style,
+                                    Some(style.id.clone()),
+                                    &style.name,
+                                )
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
+                changed
+            })
+            .inner
+        });
         let mut typography_changed = Self::property_row(ui, "Typeface", |ui, label| {
             let width = ui.available_width().clamp(56.0, 170.0);
             let (changed, response) = typeface_picker(
@@ -2015,6 +2578,17 @@ impl StudioApp {
             response.labelled_by(label);
             changed
         });
+        let import_font = ui
+            .add_enabled(
+                self.font_import.is_none(),
+                egui::Button::new(if self.font_import.is_some() {
+                    "Importing font…"
+                } else {
+                    "Import font…"
+                }),
+            )
+            .on_hover_text("Embed a TTF, OTF, or WOFF font in this publication.")
+            .clicked();
         for (label, control) in [
             (
                 "Size",
@@ -2044,6 +2618,14 @@ impl StudioApp {
         }
         Self::properties_section(ui, "Text layout");
         let mut columns = frame.columns;
+        let mut span_columns = frame.span_columns.unwrap_or(false);
+        let mut split_columns = frame.split_columns;
+        let mut rule = frame.column_rule.clone().unwrap_or(ColumnRuleSettings {
+            enabled: false,
+            width_pt: None,
+            color: None,
+            inset_mm: None,
+        });
         let mut gutter = frame.column_gutter_mm;
         let mut inset = frame.padding_mm;
         let mut changed = false;
@@ -2078,8 +2660,196 @@ impl StudioApp {
                     .changed()
             });
         }
+        changed |= ui.checkbox(&mut span_columns, "Span columns").changed();
+        ui.add_enabled_ui(!span_columns, |ui| {
+            let mut split = split_columns.is_some();
+            if ui.checkbox(&mut split, "Use subcolumns").changed() {
+                split_columns = split.then_some(columns.max(2));
+                changed = true;
+            }
+            if let Some(count) = &mut split_columns {
+                changed |= Self::property_row(ui, "Subcolumns", |ui, label| {
+                    ui.add(
+                        egui::DragValue::new(count)
+                            .range(2..=16)
+                            .clamp_existing_to_range(false)
+                            .update_while_editing(false),
+                    )
+                    .labelled_by(label)
+                    .changed()
+                });
+            }
+        });
+        let rule_changed = ui
+            .add_enabled_ui(
+                !span_columns && split_columns.unwrap_or(columns) > 1,
+                |ui| {
+                    let mut changed = ui.checkbox(&mut rule.enabled, "Column dividers").changed();
+                    if rule.enabled {
+                        let mut width = rule.width_pt.unwrap_or(0.5);
+                        let mut inset = rule.inset_mm.unwrap_or(0.0);
+                        for (caption, value, range, unit) in [
+                            ("Rule width", &mut width, 0.05..=12.0, " pt"),
+                            ("Rule inset", &mut inset, 0.0..=120.0, " mm"),
+                        ] {
+                            changed |= Self::property_row(ui, caption, |ui, label| {
+                                ui.add(
+                                    egui::DragValue::new(value)
+                                        .range(range)
+                                        .suffix(unit)
+                                        .speed(0.1)
+                                        .clamp_existing_to_range(false)
+                                        .update_while_editing(false),
+                                )
+                                .labelled_by(label)
+                                .changed()
+                            });
+                        }
+                        if width != rule.width_pt.unwrap_or(0.5) {
+                            rule.width_pt = Some(width);
+                        }
+                        if inset != rule.inset_mm.unwrap_or(0.0) {
+                            rule.inset_mm = Some(inset);
+                        }
+                    }
+                    changed
+                },
+            )
+            .inner;
+        changed |= rule_changed;
+        ui.horizontal_wrapped(|ui| {
+            for (label, value) in [
+                ("Left", "left"),
+                ("Center", "center"),
+                ("Right", "right"),
+                ("Justify", "justify"),
+            ] {
+                if ui.selectable_label(alignment == value, label).clicked() {
+                    alignment = value.into();
+                    typography_changed = true;
+                }
+            }
+        });
+        let selected_vertical = match vertical_alignment {
+            Some("center" | "middle") => "middle",
+            Some("bottom") => "bottom",
+            _ => "top",
+        };
+        let vertical_changed = Self::property_row(ui, "Vertical align", |ui, label| {
+            let choices = [("top", "Top"), ("middle", "Middle"), ("bottom", "Bottom")];
+            let mut selected = selected_vertical;
+            let spacing = ui.spacing().item_spacing.x;
+            let padding = ui.spacing().button_padding.x;
+            let button_width: f32 = choices
+                .iter()
+                .map(|(_, title)| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            (*title).into(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            ui.visuals().text_color(),
+                        )
+                        .size()
+                        .x
+                        + 2.0 * padding
+                        + 2.0
+                })
+                .sum::<f32>()
+                + 2.0 * spacing;
+            if button_width <= ui.available_width() {
+                for (value, caption) in choices {
+                    ui.selectable_value(&mut selected, value, caption)
+                        .labelled_by(label);
+                }
+            } else {
+                let caption = choices
+                    .iter()
+                    .find(|(value, _)| *value == selected)
+                    .map_or("Top", |(_, caption)| *caption);
+                egui::ComboBox::from_id_salt("vertical_alignment")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(caption)
+                    .show_ui(ui, |ui| {
+                        for (value, caption) in choices {
+                            ui.selectable_value(&mut selected, value, caption);
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
+            }
+            if selected != selected_vertical {
+                vertical_alignment = (selected != "top").then_some(selected);
+                true
+            } else {
+                false
+            }
+        });
+        let vertical_alignment = vertical_changed.then(|| vertical_alignment.map(str::to_owned));
+        changed |= vertical_changed;
+        Self::properties_section(ui, "Microtypography");
+        let drop_cap_changed = Self::property_row(ui, "Drop cap", |ui, label| {
+            let caption = match drop_cap {
+                None => "From paragraph style".to_owned(),
+                Some(0 | 1) => "None".to_owned(),
+                Some(lines) => format!("{lines} lines"),
+            };
+            let mut changed = false;
+            egui::ComboBox::from_id_salt("drop_cap")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(caption)
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut drop_cap, None, "From paragraph style")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut drop_cap, Some(0), "None")
+                        .changed();
+                    for lines in 2..=8 {
+                        changed |= ui
+                            .selectable_value(&mut drop_cap, Some(lines), format!("{lines} lines"))
+                            .changed();
+                    }
+                })
+                .response
+                .labelled_by(label)
+                .on_hover_text("Enlarge the first letter of the opening paragraph.");
+            changed
+        });
+        let tracking_changed = Self::property_row(ui, "Tracking", |ui, label| {
+            ui.add_sized(
+                [72.0, 22.0],
+                egui::DragValue::new(&mut tracking)
+                    .range(-5.0..=20.0)
+                    .speed(0.05)
+                    .suffix(" pt")
+                    .update_while_editing(false)
+                    .clamp_existing_to_range(false),
+            )
+            .labelled_by(label)
+            .changed()
+        });
+        let baseline_changed = ui
+            .checkbox(&mut snap_to_baseline, "Snap to baseline")
+            .changed();
+        let optical_changed = ui
+            .checkbox(&mut optical_margins, "Optical margins")
+            .changed();
+        changed |= tracking_changed || baseline_changed || optical_changed || drop_cap_changed;
         let previous = frame.prev_frame_id.clone();
         let next = frame.next_frame_id.clone();
+        if import_font {
+            if let Some(path) = FileDialog::new()
+                .add_filter("Font files", &["ttf", "otf", "woff"])
+                .pick_file()
+            {
+                self.start_font_import(ui.ctx(), path);
+            }
+        }
+        if style_changed {
+            self.apply_properties_paragraph_style(id, paragraph_style);
+        }
         if changed || typography_changed {
             if let Some(CanvasElement::Text(frame)) =
                 self.session.active_spread_mut().and_then(|spread| {
@@ -2090,13 +2860,36 @@ impl StudioApp {
                 })
             {
                 frame.columns = columns;
+                if span_columns != frame.span_columns.unwrap_or(false) {
+                    frame.span_columns = Some(span_columns);
+                }
+                frame.split_columns = split_columns;
+                if rule_changed {
+                    frame.column_rule = Some(rule);
+                }
                 frame.column_gutter_mm = gutter;
                 frame.padding_mm = inset;
+                if let Some(alignment) = vertical_alignment {
+                    frame.vertical_align = alignment;
+                }
                 if typography_changed {
                     frame.font_family = family;
                     frame.font_size_pt = size;
                     frame.line_height = leading;
+                    frame.alignment = alignment;
                     frame.paragraph_style_id = None;
+                }
+                if tracking_changed {
+                    frame.letter_spacing_pt = tracking;
+                }
+                if baseline_changed {
+                    frame.snap_to_baseline = Some(snap_to_baseline);
+                }
+                if optical_changed {
+                    frame.optical_margin_alignment = Some(optical_margins);
+                }
+                if drop_cap_changed {
+                    frame.drop_cap_lines = drop_cap;
                 }
             }
             self.record_control_edit(
@@ -2108,45 +2901,177 @@ impl StudioApp {
                 },
             );
         }
-        Self::properties_section(ui, "Text thread");
-        if let Some(source) = self.thread_source.as_deref() {
-            let source = source.to_owned();
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(source != id, egui::Button::new("Link to this frame"))
-                    .clicked()
-                {
-                    match self.session.link_empty_text_frame(&source, id) {
-                        Ok(()) => self.thread_source = None,
-                        Err(error) => self.session.status_message = error,
+        Self::property_group(ui, "Fitting", false, |ui| {
+            let can_fit = previous.is_none() && next.is_none() && self.text_fit.is_none();
+            ui.add_enabled_ui(can_fit, |ui| {
+                for (label, mode, tip) in [
+                    (
+                        "Fit Frame to Content",
+                        TextFit::Frame,
+                        "Adjust frame height using the composed text.",
+                    ),
+                    (
+                        "Auto Copyfit",
+                        TextFit::Copy,
+                        "Fit text with small typography adjustments inside the current frame.",
+                    ),
+                ] {
+                    let button =
+                        egui::Button::new(label).min_size(Vec2::new(ui.available_width(), 24.0));
+                    if ui.add(button).on_hover_text(tip).clicked() {
+                        self.start_text_fit(ui.ctx(), id, mode);
                     }
                 }
-                if ui.button("Cancel link").clicked() {
-                    self.thread_source = None;
-                }
             });
-        } else if previous.is_none()
-            && next.is_none()
-            && ui.button("Link to another frame…").clicked()
-        {
-            self.thread_source = Some(id.to_owned());
-            self.session.status_message =
-                "Select an empty text frame, then choose Link to this frame.".into();
-        }
-        for (label, target) in [("Previous frame", previous), ("Next frame", next)] {
-            if let Some(target) = target {
-                if ui.button(label).clicked() {
-                    if let Some(index) = self.session.state.spreads.iter().position(|spread| {
-                        spread.elements.iter().any(|element| element.id() == target)
-                    }) {
-                        self.open_spread(index);
-                        self.session.select_single(Some(&target));
-                    } else {
-                        self.session.status_message =
-                            format!("The linked frame {target} is missing.");
+            if previous.is_some() || next.is_some() {
+                ui.weak("Fitting is available for unthreaded frames.");
+            }
+        });
+        Self::property_group(ui, "Footnotes", false, |ui| {
+            let notes = &self.session.state.settings.footnotes;
+            for note in notes
+                .iter()
+                .filter(|note| note.element_id.as_deref() == Some(id))
+            {
+                ui.add(egui::Label::new(format!("{}. {}", note.number, note.text)).truncate())
+                    .on_hover_text(&note.text);
+            }
+            if ui
+                .add_enabled(!threaded, egui::Button::new("Append footnote…"))
+                .clicked()
+            {
+                self.finish_canvas_text_edit();
+                self.footnote_draft = Some((
+                    self.session.document_generation,
+                    id.to_owned(),
+                    String::new(),
+                ));
+            }
+            ui.weak("Document footnote style");
+            let settings = self.session.state.settings.footnote_settings.as_ref();
+            let mut size = settings.and_then(|style| style.font_size_pt).unwrap_or(8.0);
+            let mut rule = settings
+                .and_then(|style| style.separator_rule_width_mm)
+                .unwrap_or(0.0);
+            let size_changed = Self::property_row(ui, "Note size", |ui, label| {
+                ui.add(
+                    egui::DragValue::new(&mut size)
+                        .range(4.0..=72.0)
+                        .suffix(" pt")
+                        .speed(0.1)
+                        .update_while_editing(false)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label)
+                .changed()
+            });
+            let rule_changed = Self::property_row(ui, "Rule length", |ui, label| {
+                ui.add(
+                    egui::DragValue::new(&mut rule)
+                        .range(0.0..=500.0)
+                        .suffix(" mm")
+                        .speed(0.2)
+                        .update_while_editing(false)
+                        .clamp_existing_to_range(false),
+                )
+                .labelled_by(label)
+                .on_hover_text("Set to zero to hide the separator.")
+                .changed()
+            });
+            if size_changed || rule_changed {
+                let settings = self
+                    .session
+                    .state
+                    .settings
+                    .footnote_settings
+                    .get_or_insert_with(Default::default);
+                if size_changed {
+                    settings.font_size_pt = Some(size);
+                }
+                if rule_changed {
+                    settings.separator_rule_width_mm = Some(rule);
+                }
+                self.record_control_edit(ui, "Updated footnote style.");
+            }
+        });
+        Self::property_group(ui, "Text thread", true, |ui| {
+            if let Some(source) = self.thread_source.as_deref() {
+                let source = source.to_owned();
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(source != id, egui::Button::new("Link to this frame"))
+                        .clicked()
+                    {
+                        match self.session.link_empty_text_frame(&source, id) {
+                            Ok(()) => self.thread_source = None,
+                            Err(error) => self.session.status_message = error,
+                        }
+                    }
+                    if ui.button("Cancel link").clicked() {
+                        self.thread_source = None;
+                    }
+                });
+            } else if previous.is_none()
+                && next.is_none()
+                && ui.button("Link to another frame…").clicked()
+            {
+                self.thread_source = Some(id.to_owned());
+                self.session.status_message =
+                    "Select an empty text frame, then choose Link to this frame.".into();
+            }
+            for (label, target) in [("Previous frame", previous), ("Next frame", next)] {
+                if let Some(target) = target {
+                    if ui.button(label).clicked() {
+                        if let Some(index) = self.session.state.spreads.iter().position(|spread| {
+                            spread.elements.iter().any(|element| element.id() == target)
+                        }) {
+                            self.open_spread(index);
+                            self.session.select_single(Some(&target));
+                        } else {
+                            self.session.status_message =
+                                format!("The linked frame {target} is missing.");
+                        }
                     }
                 }
             }
+        });
+    }
+
+    fn render_footnote_dialog(&mut self, ctx: &egui::Context) {
+        let Some((document, id, mut text)) = self.footnote_draft.take() else {
+            return;
+        };
+        if document != self.session.document_generation {
+            return;
+        }
+        let mut open = true;
+        let mut insert = false;
+        let mut cancel = false;
+        egui::Window::new("Append footnote")
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label("Add a note at the end of the text frame.");
+                ui.add(
+                    egui::TextEdit::multiline(&mut text)
+                        .desired_width(340.0)
+                        .desired_rows(5),
+                );
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Cancel").clicked();
+                    insert = ui
+                        .add_enabled(!text.trim().is_empty(), egui::Button::new("Insert"))
+                        .clicked();
+                });
+            });
+        if insert {
+            if let Err(error) = self.session.append_footnote(&id, &text) {
+                self.session.status_message = error;
+                self.footnote_draft = Some((document, id, text));
+            }
+        } else if open && !cancel {
+            self.footnote_draft = Some((document, id, text));
         }
     }
 
@@ -2356,6 +3281,31 @@ impl StudioApp {
             layer.locked = locked;
             self.session.retain_selectable_frames();
             self.session.commit_layer_change();
+        }
+        let mut unlock = None;
+        if let Some(spread) = self.session.active_spread() {
+            let mut locked = spread
+                .elements
+                .iter()
+                .filter(|element| FrameLock::of(element) == FrameLock::Full)
+                .peekable();
+            if locked.peek().is_some() {
+                Self::properties_section(ui, "Locked frames on this spread");
+                for frame in locked {
+                    ui.horizontal(|ui| {
+                        let width = (ui.available_width() - 63.0).max(24.0);
+                        ui.add_sized([width, 22.0], egui::Label::new(frame.id()).truncate())
+                            .on_hover_text(frame.id());
+                        if ui.button("Unlock").clicked() {
+                            unlock = Some(frame.id().to_owned());
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(id) = unlock {
+            self.session.set_frame_lock(&id, FrameLock::Unlocked);
+            self.session.select_single(Some(&id));
         }
     }
 
@@ -2588,29 +3538,15 @@ impl StudioApp {
             style_to_apply,
             self.session.first_selected_id().map(str::to_owned),
         ) {
-            if let Some(CanvasElement::Text(frame)) =
-                self.session.active_spread_mut().and_then(|spread| {
-                    spread
-                        .elements
-                        .iter_mut()
-                        .find(|element| element.id() == id)
-                })
-            {
-                if frame.prev_frame_id.is_some() || frame.next_frame_id.is_some() {
-                    self.session.status_message =
-                        "Use an unthreaded frame to apply a style to all its paragraphs.".into();
-                    return;
-                }
-                let mut content = recto_core::references::content_of(frame);
-                for paragraph in &mut content.paragraphs {
-                    paragraph.style_id = Some(style.clone());
-                }
-                frame.paragraph_style_id = Some(style);
-                frame.story_content = Some(content.clone());
-                frame.text_content = Some(content);
-                self.session
-                    .commit_active_spread("Applied paragraph style.");
-            }
+            self.apply_properties_paragraph_style(&id, Some(style));
+        }
+    }
+
+    fn apply_properties_paragraph_style(&mut self, id: &str, style: Option<String>) {
+        self.finish_canvas_text_edit();
+        match self.session.apply_frame_paragraph_style(id, style) {
+            Ok(()) => self.gpu_cache.finish_frame_text_change(&self.session, id),
+            Err(error) => self.session.status_message = error,
         }
     }
 
@@ -2867,6 +3803,7 @@ impl StudioApp {
     }
 
     fn finish_canvas_text_edit(&mut self) {
+        self.gpu_cache.clear_text_draft();
         if let Some(edit) = self.canvas_text_edit.take() {
             self.apply_text_edit(&edit.id, &edit.text);
         }
@@ -2893,10 +3830,13 @@ impl StudioApp {
                 id: id.to_owned(),
                 text: text.to_owned(),
                 focus: true,
+                focus_click: None,
+                selection_anchor: None,
             };
             let (send, result) = std::sync::mpsc::sync_channel(1);
             let frame_id = draft.id.clone();
             let revision_text = draft.text.clone();
+            let validated_head = self.session.validated_linked_head().map(str::to_owned);
             match std::thread::Builder::new()
                 .name("recto-story-reflow".into())
                 .spawn(move || {
@@ -2905,6 +3845,7 @@ impl StudioApp {
                         &fonts,
                         &frame_id,
                         &revision_text,
+                        validated_head.as_deref(),
                     ));
                     ctx.request_repaint();
                 }) {
@@ -3007,6 +3948,7 @@ impl StudioApp {
         );
         if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.canvas_text_edit = None;
+            self.gpu_cache.clear_text_draft();
             return;
         }
         if !edit.focus
@@ -3028,31 +3970,183 @@ impl StudioApp {
             (frame.font_size_pt as f32 * 25.4 / 72.0 * scale).max(6.0),
             &self.session.font_defs,
         );
-        let foreground = parse_color32(&frame.color, 1.0).unwrap_or(Color32::BLACK);
-        let background = parse_color32(&frame.background_color, 1.0).unwrap_or(Color32::WHITE);
         let mut editor = ui.new_child(
             egui::UiBuilder::new()
                 .id_salt("direct_story_edit")
                 .max_rect(bounds),
         );
         editor.set_clip_rect(ui.clip_rect().intersect(bounds));
-        editor.painter().rect_filled(bounds, 0, background);
+        editor.visuals_mut().text_cursor.stroke = Stroke::NONE;
+        editor.visuals_mut().text_cursor.preview = false;
+        editor.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
         let inner = bounds.shrink(2.0);
         if inner.is_positive() {
-            let response = editor.put(
-                inner,
-                egui::TextEdit::multiline(&mut edit.text)
-                    .font(font)
-                    .text_color(foreground)
-                    .frame(Frame::NONE)
-                    .desired_rows(1)
-                    .desired_width(inner.width()),
-            );
+            let input_id = egui::Id::unique(("canvas_story_input", &edit.id));
+            let lines = self.gpu_cache.editing_lines(&edit.id);
+            let mut moves = Vec::new();
+            if !lines.is_empty() && ui.memory(|memory| memory.has_focus(input_id)) {
+                ui.input_mut(|input| {
+                    input.events.retain(|event| {
+                        if let egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } = event
+                        {
+                            if !modifiers.command
+                                && !modifiers.ctrl
+                                && !modifiers.alt
+                                && matches!(
+                                    key,
+                                    egui::Key::ArrowUp
+                                        | egui::Key::ArrowDown
+                                        | egui::Key::Home
+                                        | egui::Key::End
+                                )
+                            {
+                                moves.push((*key, modifiers.shift));
+                                return false;
+                            }
+                        }
+                        true
+                    });
+                });
+            }
+            let mut output = editor
+                .scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                    egui::TextEdit::multiline(&mut edit.text)
+                        .id(input_id)
+                        .font(font)
+                        .text_color(Color32::TRANSPARENT)
+                        .frame(Frame::NONE)
+                        .desired_rows(1)
+                        .desired_width(inner.width())
+                        .show(ui)
+                })
+                .inner;
+            let cursor_at = |point: Pos2| {
+                let local = Pos2::ZERO + (point - bounds.min) / scale;
+                canvas_edit_hit(lines, local)
+                    .unwrap_or_else(|| output.galley.cursor_from_pos(point - output.galley_pos))
+            };
+            let mut range = output.cursor_range;
+            let (pressed, down, pointer, extend) = ui.input(|input| {
+                (
+                    input.pointer.primary_pressed(),
+                    input.pointer.primary_down(),
+                    input.pointer.interact_pos(),
+                    input.modifiers.shift,
+                )
+            });
             if std::mem::take(&mut edit.focus) {
-                response.request_focus();
+                output.response.request_focus();
+                let caret = edit
+                    .focus_click
+                    .take()
+                    .map_or_else(|| output.galley.end(), cursor_at);
+                range = Some(egui::text::CCursorRange::one(caret));
+            } else if let Some(point) = pointer.filter(|point| bounds.contains(*point)) {
+                if pressed {
+                    let caret = cursor_at(point);
+                    let anchor = range
+                        .filter(|_| extend)
+                        .map_or(caret, |range| range.secondary);
+                    edit.selection_anchor = Some(anchor);
+                }
+                if let Some(anchor) = edit.selection_anchor.filter(|_| pressed || down) {
+                    range = Some(egui::text::CCursorRange::two(anchor, cursor_at(point)));
+                }
+            }
+            if !down {
+                edit.selection_anchor = None;
+            }
+            if let Some(mut range) = range {
+                for (key, extend) in moves {
+                    let Some(index) = canvas_edit_line_index(lines, range.primary) else {
+                        break;
+                    };
+                    let line = &lines[index];
+                    let target = match key {
+                        egui::Key::ArrowUp => index.saturating_sub(1),
+                        egui::Key::ArrowDown => (index + 1).min(lines.len() - 1),
+                        _ => index,
+                    };
+                    let next = &lines[target];
+                    let left = canvas_edit_line_x(line, line.start);
+                    let preferred = range.h_pos.unwrap_or_else(|| {
+                        canvas_edit_line_x(line, range.primary.index.into()) - left
+                    });
+                    let index = match key {
+                        egui::Key::Home => line.start,
+                        egui::Key::End => line.end,
+                        _ => canvas_edit_hit(
+                            std::slice::from_ref(next),
+                            Pos2::new(
+                                canvas_edit_line_x(next, next.start) + preferred,
+                                next.y as f32,
+                            ),
+                        )
+                        .map(|caret| caret.index.into())
+                        .unwrap_or(next.start),
+                    };
+                    let mut caret = egui::text::CCursor::new(index);
+                    caret.prefer_next_row = index == next.start;
+                    if extend {
+                        range.primary = caret;
+                    } else {
+                        range = egui::text::CCursorRange::one(caret);
+                    }
+                    range.h_pos = matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown)
+                        .then_some(preferred);
+                }
+                output.state.cursor.set_char_range(Some(range));
+                output.state.store(ui.ctx(), output.response.id);
+                let painter = ui.painter_at(bounds);
+                let accent = ui.visuals().selection.stroke.color;
+                let start: usize = range.primary.index.min(range.secondary.index).into();
+                let end: usize = range.primary.index.max(range.secondary.index).into();
+                if start != end {
+                    for line in lines
+                        .iter()
+                        .filter(|line| line.start < end && line.end > start)
+                    {
+                        let left = canvas_edit_line_x(line, start.max(line.start));
+                        let right = canvas_edit_line_x(line, end.min(line.end));
+                        let top = line.y as f32;
+                        let bottom = (line.y + line.height) as f32;
+                        let min = bounds.min + Vec2::new(left, top) * scale;
+                        let max = bounds.min + Vec2::new(right, bottom) * scale;
+                        if right > left && bottom > top {
+                            painter.rect_filled(
+                                Rect::from_min_max(min, max),
+                                0,
+                                accent.gamma_multiply(0.24),
+                            );
+                        }
+                    }
+                }
+                let caret: usize = range.primary.index.into();
+                if let Some(line) =
+                    canvas_edit_line_index(lines, range.primary).map(|index| &lines[index])
+                {
+                    let x = canvas_edit_line_x(line, caret);
+                    let top = bounds.min + Vec2::new(x, line.y as f32) * scale;
+                    painter.line_segment(
+                        [top, top + Vec2::Y * (line.height as f32 * scale).max(3.0)],
+                        Stroke::new(1.0, accent),
+                    );
+                } else {
+                    let corner = bounds.min + Vec2::splat(frame.padding_mm as f32 * scale);
+                    painter
+                        .line_segment([corner, corner + Vec2::Y * 12.0], Stroke::new(1.0, accent));
+                }
+            }
+            if output.response.changed() || pressed {
                 ui.ctx().request_repaint();
             }
         }
+        self.gpu_cache.set_text_draft(frame, &edit.text);
         if ui.input(|input| {
             input.events.iter().any(|event| {
                 matches!(
@@ -3083,8 +4177,132 @@ impl StudioApp {
         }
     }
 
+    fn start_text_fit(&mut self, ctx: &egui::Context, id: &str, mode: TextFit) {
+        if self.text_fit.is_some() {
+            return;
+        }
+        self.finish_canvas_text_edit();
+        let request = match self.session.prepare_text_fit(id) {
+            Ok(request) => request,
+            Err(error) => {
+                self.session.status_message = error;
+                return;
+            }
+        };
+        let (send, result) = std::sync::mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        match std::thread::Builder::new()
+            .name("recto-text-fit".into())
+            .spawn(move || {
+                let _ = send.send(request.solve(mode));
+                ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.text_fit = Some(PendingTextFit {
+                    revision: self.session.canvas_revision,
+                    spread: self.session.state.active_spread_index,
+                    font_generation: self.session.fonts.generation(),
+                    result,
+                });
+                self.session.status_message = "Measuring composed text…".into();
+            }
+            Err(error) => {
+                self.session.status_message = format!("Could not start text fitting: {error}")
+            }
+        }
+    }
+
+    fn start_font_import(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        let (send, result) = std::sync::mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        match std::thread::Builder::new()
+            .name("recto-font-import".into())
+            .spawn(move || {
+                let _ = send.send(ImportedFont::read(&path));
+                ctx.request_repaint();
+            }) {
+            Ok(_) => {
+                self.font_import = Some(PendingFontImport {
+                    document: self.session.document_generation,
+                    result,
+                });
+                self.session.status_message = "Reading font…".into();
+            }
+            Err(error) => {
+                self.session.status_message = format!("Could not start font import: {error}")
+            }
+        }
+    }
+
+    fn finish_font_import(&mut self) {
+        let Some(pending) = &self.font_import else {
+            return;
+        };
+        if pending.document != self.session.document_generation {
+            self.font_import = None;
+            return;
+        }
+        if self.canvas_text_edit.is_some()
+            || self.linked_edit.is_some()
+            || self.drag_move.is_some()
+            || self.drag_resize.is_some()
+            || self.pending_control_edit.is_some()
+        {
+            return;
+        }
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("The font import worker stopped.".into())
+            }
+        };
+        self.font_import = None;
+        match result {
+            Ok(font) => self.session.add_document_font(font),
+            Err(error) => self.session.status_message = format!("Could not import font: {error}"),
+        }
+    }
+
+    fn finish_text_fit(&mut self) {
+        let Some(pending) = self.text_fit.as_ref() else {
+            return;
+        };
+        let result = match pending.result.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("The text fitting worker stopped.".into())
+            }
+        };
+        let pending = self.text_fit.take().expect("checked pending fit");
+        if pending.revision != self.session.canvas_revision
+            || pending.spread != self.session.state.active_spread_index
+            || pending.font_generation != self.session.fonts.generation()
+            || self.pending_control_edit.is_some()
+            || self.drag_move.is_some()
+            || self.drag_resize.is_some()
+            || self.canvas_text_edit.is_some()
+            || self.linked_edit.is_some()
+        {
+            self.session.status_message =
+                "Text fitting canceled because the document changed.".into();
+            return;
+        }
+        match result {
+            Ok(result) => {
+                if let Some(id) = self.session.apply_text_fit(result) {
+                    self.gpu_cache.finish_frame_text_change(&self.session, &id);
+                }
+            }
+            Err(error) => self.session.status_message = error,
+        }
+    }
+
     fn commit_control_edit(&mut self, message: &'static str) {
-        if matches!(
+        if message == "Updated footnote style." {
+            self.session.commit_footnote_style();
+        } else if matches!(
             message,
             "Updated output ink settings." | "Updated document setup."
         ) {
@@ -3094,10 +4312,10 @@ impl StudioApp {
             if let Some(id) = self.session.first_selected_id() {
                 self.gpu_cache.finish_frame_text_change(&self.session, id);
             }
-        } else if matches!(
-            message,
-            "Updated geometry." | "Updated opacity." | "Updated image fit."
-        ) {
+        } else if message == "Updated opacity." {
+            self.session.commit_frame_opacity();
+            self.gpu_cache.finish_frame_geometry_edit(&self.session);
+        } else if matches!(message, "Updated geometry." | "Updated image fit.") {
             self.session.commit_frame_geometry(message);
             self.gpu_cache.finish_frame_geometry_edit(&self.session);
         } else {
@@ -3470,9 +4688,14 @@ impl StudioApp {
                     )
                 };
 
-                // Hover cursor feedback over 8 resize handles
-                if let Some(mp) = mouse_pos {
-                    if content_rect.contains(mp) && matches!(self.session.tool, ToolMode::Select) {
+                // Keep the resize cursor steady, even when the pointer leaves the handle.
+                if let Some(resize) = &self.drag_resize {
+                    ctx.set_cursor_icon(resize.handle.cursor());
+                } else if self.drag_move.is_none()
+                    && self.pan_drag_position.is_none()
+                    && matches!(self.session.tool, ToolMode::Select | ToolMode::DirectSelect)
+                {
+                    if let Some(mp) = mouse_pos.filter(|pos| content_rect.contains(*pos)) {
                         if let Some((_, handle)) = hit_test_resize_handle(
                             spread,
                             &self.session.selected_ids,
@@ -3608,14 +4831,27 @@ impl StudioApp {
                                 y,
                             )
                         });
-                        if let Some(CanvasElement::Text(frame)) = hit {
-                            let edit = CanvasTextEdit {
-                                id: frame.id.clone(),
-                                text: frame.text.clone(),
-                                focus: true,
-                            };
-                            self.session.select_single(Some(&edit.id));
-                            self.canvas_text_edit = Some(edit);
+                        match hit {
+                            Some(CanvasElement::Text(frame)) => {
+                                let edit = CanvasTextEdit {
+                                    id: frame.id.clone(),
+                                    text: frame.text.clone(),
+                                    focus: true,
+                                    focus_click: Some(position),
+                                    selection_anchor: None,
+                                };
+                                self.session.select_single(Some(&edit.id));
+                                self.canvas_text_edit = Some(edit);
+                            }
+                            Some(CanvasElement::Image(frame))
+                                if self.session.tool != ToolMode::Text =>
+                            {
+                                let id = frame.id.clone();
+                                self.session.select_single(Some(&id));
+                                self.choose_replacement_image(&id);
+                                ctx.request_repaint();
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -3665,14 +4901,18 @@ impl StudioApp {
                                 let eid = el.id().to_string();
                                 let ex = el.x();
                                 let ey = el.y();
-                                if !self.session.selected_ids.contains(&eid) {
-                                    self.session.select_single(Some(&eid));
+                                let movable =
+                                    element_layout_editable(el, &self.session.state.layers);
+                                if self.session.first_selected_id() != Some(&eid) {
+                                    if movable {
+                                        self.session.focus_selected_frame(&eid);
+                                    } else if !self.session.selected_ids.contains(&eid) {
+                                        self.session.select_single(Some(&eid));
+                                    }
                                     ctx.request_repaint();
                                 }
-                                self.drag_move = Some(DragMoveOrigin {
-                                    start_pointer_mm: (mx, my),
-                                    start_elem_mm: (ex, ey),
-                                    moved: false,
+                                self.drag_move = movable.then(|| {
+                                    DragMoveOrigin::new(&self.session, eid, (mx, my), (ex, ey))
                                 });
                             }
                         } else if matches!(
@@ -3688,6 +4928,14 @@ impl StudioApp {
                     }
                 }
 
+                if self
+                    .drag_move
+                    .as_ref()
+                    .is_some_and(|drag| !drag.is_current(&self.session))
+                {
+                    self.drag_move = None;
+                    self.session.active_guides.clear();
+                }
                 let frame_drag = self.drag_move.is_some() || self.drag_resize.is_some();
                 // Windows can deliver the final pointer move and button release in one frame.
                 let drag_position = quick_drag
@@ -3760,12 +5008,10 @@ impl StudioApp {
                             let target_y = dm.start_elem_mm.1 + (my - dm.start_pointer_mm.1);
                             let snap = !quick_drag
                                 .map_or_else(|| ctx.input(|i| i.modifiers.alt), |(_, _, alt)| alt);
-                            if self
-                                .session
-                                .update_live_frame_position(target_x, target_y, snap)
-                                == Some(true)
+                            if let Some(position) =
+                                self.session.preview_frame_move(target_x, target_y, snap)
                             {
-                                dm.moved = true;
+                                dm.position_mm = position;
                             }
                         }
                     } else if self.draw_start_mm.is_some() {
@@ -3784,11 +5030,17 @@ impl StudioApp {
                             self.gpu_cache.finish_frame_geometry_edit(&self.session);
                         }
                     } else if let Some(dm) = self.drag_move.take() {
-                        self.session.active_guides.clear();
-                        if dm.moved {
+                        if dm.translation().is_some()
+                            && self.session.update_live_frame_position(
+                                dm.position_mm.0,
+                                dm.position_mm.1,
+                                false,
+                            ) == Some(true)
+                        {
                             self.session.commit_frame_move("Moved selected frame.");
-                            self.gpu_cache.finish_frame_geometry_edit(&self.session);
+                            self.gpu_cache.finish_frame_move(&self.session);
                         }
+                        self.session.active_guides.clear();
                     } else if let (Some((sx, sy)), Some(pos)) =
                         (self.draw_start_mm.take(), resp.interact_pointer_pos())
                     {
@@ -3835,8 +5087,12 @@ impl StudioApp {
                     &mut self.gpu_cache,
                     spread,
                     mouse_pos,
-                    if self.drag_move.as_ref().is_some_and(|drag| drag.moved) {
-                        CanvasMotion::Move
+                    if let Some(translation) = self
+                        .drag_move
+                        .as_ref()
+                        .and_then(DragMoveOrigin::translation)
+                    {
+                        CanvasMotion::Move(translation)
                     } else if self.drag_resize.as_ref().is_some_and(|drag| drag.resized)
                         || matches!(
                             self.pending_control_edit,
@@ -3846,10 +5102,12 @@ impl StudioApp {
                         )
                     {
                         CanvasMotion::LayoutPreview
-                    } else if matches!(
-                        self.pending_control_edit,
-                        Some("Updated opacity." | "Updated image fit.")
-                    ) {
+                    } else if self.canvas_text_edit.is_some()
+                        || matches!(
+                            self.pending_control_edit,
+                            Some("Updated opacity." | "Updated image fit.")
+                        )
+                    {
                         CanvasMotion::Edit
                     } else {
                         CanvasMotion::Idle
@@ -3881,10 +5139,11 @@ impl StudioApp {
                             .active_spread()
                             .and_then(|spread| spread.elements.iter().find(|e| e.id() == sel_id))
                         {
+                            let (x, y) = self.displayed_frame_position(el);
                             let txt = format!(
                                 "X {:.1}  Y {:.1}  W {:.1}  H {:.1} mm",
-                                el.x(),
-                                el.y(),
+                                x,
+                                y,
                                 el.width(),
                                 el.height()
                             );
@@ -3964,19 +5223,7 @@ impl StudioApp {
                                 if let Some(eid) =
                                     self.session.first_selected_id().map(str::to_string)
                                 {
-                                    let sp_idx = self.session.state.active_spread_index;
-                                    if let Some(CanvasElement::Text(t)) =
-                                        self.session.state.spreads.get_mut(sp_idx).and_then(|s| {
-                                            s.elements.iter_mut().find(|e| e.id() == eid)
-                                        })
-                                    {
-                                        t.paragraph_style_id = Some(sid.clone());
-                                        let txt = t.text.clone();
-                                        let story = plain_story(&txt, Some(&sid));
-                                        t.story_content = Some(story.clone());
-                                        t.text_content = Some(story);
-                                        self.session.commit_mutation(format!("Applied {sname}."));
-                                    }
+                                    self.apply_properties_paragraph_style(&eid, Some(sid));
                                 }
                             }
                         }
@@ -4373,6 +5620,7 @@ impl StudioApp {
         match std::thread::Builder::new()
             .name("recto-document-writer".into())
             .spawn(move || {
+                crate::lower_background_thread_priority();
                 let outcome = if let Some((options, fonts)) = export {
                     snapshot
                         .write_export(&destination, options, &fonts)
@@ -4441,6 +5689,7 @@ impl StudioApp {
                     && self.session.document_generation == save.document
                     && self.session.canvas_revision == save.revision
                     && !self.session.dirty
+                    && self.drag_move.is_none()
                 {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -4450,7 +5699,6 @@ impl StudioApp {
             {
                 let up_to_date = self.session.canvas_revision == save.revision
                     && !self.title_edited
-                    && self.drag_move.as_ref().is_none_or(|drag| !drag.moved)
                     && self.drag_resize.as_ref().is_none_or(|drag| !drag.resized)
                     && self.pending_control_edit.is_none()
                     && self.linked_edit.is_none()
@@ -4462,7 +5710,7 @@ impl StudioApp {
                     format!("Saved {}. Newer edits are unsaved.", save.path.display())
                 };
                 self.session.current_file = Some(save.path);
-                if save.close_after_save && up_to_date {
+                if save.close_after_save && up_to_date && self.drag_move.is_none() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             }
@@ -4486,11 +5734,17 @@ impl StudioApp {
             let settings = self.session.state.settings.clone();
             let embedded_fonts = self.session.state.embedded_fonts.clone();
             let fonts = std::sync::Arc::clone(&self.session.fonts);
+            let system = self.session.system_fonts.clone();
             self.start_publication_load(ctx, message, move || {
-                let (state, message) =
-                    StudioSession::read_manuscript_path(&path, settings, embedded_fonts, &fonts)?;
+                let (publication, message) = StudioSession::read_manuscript_path(
+                    &path,
+                    settings,
+                    embedded_fonts,
+                    fonts,
+                    &system,
+                )?;
                 Ok(LoadedProject {
-                    publication: PreparedPublication::new(state),
+                    publication,
                     save_path: None,
                     message,
                 })
@@ -4623,6 +5877,8 @@ impl StudioApp {
         self.finish_project_save(&ctx);
         self.finish_linked_edit();
         self.finish_project_load();
+        self.finish_text_fit();
+        self.finish_font_import();
         self.sync_theme_and_fonts(&ctx);
         if !ctx.input(|input| input.pointer.primary_down()) {
             if let Some(message) = self.pending_control_edit.take() {
@@ -4731,6 +5987,7 @@ impl StudioApp {
         log_section("inspector");
         self.render_center_canvas(&ctx, ui);
         self.render_modals(&ctx);
+        self.render_footnote_dialog(&ctx);
         log_section("canvas and dialogs");
         #[cfg(any(target_os = "windows", test))]
         if !timings.is_empty() {
@@ -4968,6 +6225,10 @@ mod tests {
     fn frame_drag_applies_pointer_movement_delivered_with_release() {
         let ctx = egui::Context::default();
         let mut app = StudioApp::new_headless();
+        let other_id = app
+            .session
+            .add_text_frame(65.0, 165.0, 80.0, 30.0, "Leave this frame in place")
+            .unwrap();
         let id = app
             .session
             .add_text_frame(65.0, 65.0, 80.0, 60.0, "Drag me")
@@ -4996,18 +6257,39 @@ mod tests {
         };
         let intermediate = origin + Vec2::new(12.0, 0.0);
         let end = origin + Vec2::new(64.0, 0.0);
-        for events in [
+        let before = app.session.active_spread().unwrap().elements.clone();
+        for (frame_number, events) in [
             vec![
                 egui::Event::PointerMoved(origin),
                 pointer_button(origin, true),
             ],
             vec![egui::Event::PointerMoved(intermediate)],
             vec![egui::Event::PointerMoved(end), pointer_button(end, false)],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut input = desktop_input();
             input.events = events;
             let mut output = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
             output.textures_delta.clear();
+            if frame_number == 1 {
+                let elements = &app.session.active_spread().unwrap().elements;
+                assert_eq!(
+                    elements.as_ptr(),
+                    before.as_ptr(),
+                    "drag copied the spread before release"
+                );
+                assert!(
+                    output.shapes.iter().any(|item| {
+                        matches!(&item.shape, egui::Shape::Rect(rect)
+                        if rect.stroke.color == ACCENT_CYAN
+                            && (rect.rect.center() - intermediate).length() < 4.0
+                            && rect.rect.width() > 50.0)
+                    }),
+                    "selection outline did not follow the drag preview"
+                );
+            }
         }
         let frame = app
             .session
@@ -5019,7 +6301,9 @@ mod tests {
             .unwrap();
         assert!(frame.x() > 80.0, "release position was lost: {}", frame.x());
         assert!(app.session.undo());
-        app.session.select_single(None);
+        app.session.select_single(Some(&other_id));
+        app.session.selected_ids.push(id.clone());
+        app.session.state.selected_element_ids = app.session.selected_ids.clone();
         let _ = render_test_frame(&ctx, &mut app);
         let mut input = desktop_input();
         input.events = vec![
@@ -5039,6 +6323,16 @@ mod tests {
             .find(|element| element.id() == id)
             .unwrap();
         assert!(frame.x() > 80.0, "same-frame drag was lost: {}", frame.x());
+        assert_eq!(app.session.selected_ids, [id, other_id.clone()]);
+        let other_frame = app
+            .session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|element| element.id() == other_id)
+            .unwrap();
+        assert_eq!(other_frame.x(), 65.0);
         assert!(app.session.undo());
 
         app.session.tool = ToolMode::Hand;
@@ -5759,6 +7053,39 @@ mod tests {
     }
 
     #[test]
+    fn vertical_alignment_remains_visible_in_a_narrow_properties_panel() {
+        let mut app = StudioApp::new_headless();
+        app.session.state.active_spread_index = 1;
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(205.0, 1000.0));
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| app.ui_text_frame_properties(ui, "elem-headline-right"),
+        );
+        output.textures_delta.clear();
+        for caption in ["Vertical align", "Top"] {
+            let (text, clip) = output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    egui::Shape::Text(text) if text.galley.text() == caption => {
+                        Some((text, item.clip_rect))
+                    }
+                    _ => None,
+                })
+                .expect(caption);
+            let bounds = Rect::from_min_size(text.pos, text.galley.size());
+            assert!(
+                clip.intersect(screen).expand(1.0).contains_rect(bounds),
+                "{caption} is clipped"
+            );
+        }
+    }
+
+    #[test]
     fn compact_inspector_keeps_transform_labels_inside_the_dock() {
         let mut app = StudioApp::new_headless();
         app.session.select_single(Some("elem-headline-right"));
@@ -5774,7 +7101,13 @@ mod tests {
             );
             output.textures_delta.clear();
             let mut dimensions_y = [0.0; 2];
-            for label in ["Transform · mm", "Width", "Height", "Opacity"] {
+            for label in [
+                "Geometry & Transform · mm",
+                "Width",
+                "Height",
+                "EPUB order",
+                "Opacity",
+            ] {
                 let (text, clip) = output
                     .shapes
                     .iter()
@@ -5972,6 +7305,68 @@ mod tests {
     }
 
     #[test]
+    fn double_click_types_into_the_composed_frame_without_replacing_its_copy() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_headless();
+        let id = app
+            .session
+            .add_text_frame(24.0, 50.0, 105.0, 55.0, "Visible copy")
+            .unwrap();
+        let _ = render_test_frame(&ctx, &mut app);
+        let output = render_test_frame(&ctx, &mut app);
+        let click = output
+            .shapes
+            .iter()
+            .find_map(|item| match &item.shape {
+                egui::Shape::Rect(shape)
+                    if shape.stroke.color == ACCENT_CYAN
+                        && shape.rect.width() > 70.0
+                        && shape.rect.height() > 35.0 =>
+                {
+                    Some(shape.rect.min + Vec2::new(15.0, 8.0))
+                }
+                _ => None,
+            })
+            .expect("text frame outline");
+        let send = |app: &mut StudioApp, events, time| {
+            let mut input = desktop_input();
+            input.time = Some(time);
+            input.events = events;
+            let mut output = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
+            output.textures_delta.clear();
+        };
+        for (step, pressed) in [true, false, true, false].into_iter().enumerate() {
+            send(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(click),
+                    egui::Event::PointerButton {
+                        pos: click,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                1.0 + step as f64 * 0.05,
+            );
+        }
+        assert_eq!(
+            app.canvas_text_edit.as_ref().map(|edit| edit.id.as_str()),
+            Some(id.as_str())
+        );
+        send(&mut app, vec![egui::Event::Text("X".into())], 1.3);
+        send(&mut app, Vec::new(), 1.4);
+        let draft = &app.canvas_text_edit.as_ref().unwrap().text;
+        assert!(draft.contains('X'), "typed character must be inserted");
+        assert_eq!(draft.replace('X', ""), "Visible copy");
+        assert!(app.gpu_cache.editing_lines(&id).iter().any(|line| {
+            line.segments
+                .iter()
+                .any(|segment| segment.text.contains('X'))
+        }));
+    }
+
+    #[test]
     fn native_text_is_painted_and_canvas_editor_commits_to_the_frame() {
         let mut app = StudioApp::new_headless();
         let id = app
@@ -5990,8 +7385,22 @@ mod tests {
             id: id.clone(),
             text: "Edited".into(),
             focus: true,
+            focus_click: None,
+            selection_anchor: None,
         });
         let _ = render_test_frame(&ctx, &mut app);
+        let input = egui::TextEdit::load_state(&ctx, egui::Id::unique(("canvas_story_input", &id)))
+            .unwrap();
+        assert!(input.cursor.char_range().unwrap().is_empty());
+        let _ = render_test_frame(&ctx, &mut app);
+        assert!(app
+            .gpu_cache
+            .editing_lines(&id)
+            .iter()
+            .any(|line| { line.segments.iter().any(|segment| segment.text == "Edited") }));
+        assert!(app.session.active_spread().unwrap().elements.iter().any(|element| {
+            matches!(element, CanvasElement::Text(frame) if frame.id == id && frame.text == "Visible")
+        }));
         app.finish_canvas_text_edit();
         assert!(!app.gpu_cache.has_prepared_text("Visible"));
         assert!(app
@@ -6052,6 +7461,37 @@ mod tests {
         assert!(app.session.active_spread().unwrap().elements.iter().any(|item| {
             matches!(item, CanvasElement::Text(frame) if frame.id == target && frame.columns == 1)
         }));
+    }
+
+    #[test]
+    fn clicking_below_the_first_line_on_a_drop_cap_positions_the_caret_in_the_initial() {
+        let story = recto_core::story::plain_story(
+            "The first letter occupies several lines. The text continues beside it.",
+            None,
+        );
+        let frame = recto_core::model::types::TextElement {
+            width: 70.0,
+            height: 60.0,
+            drop_cap_lines: Some(3),
+            ..Default::default()
+        };
+        let layout = recto_layout::layout_story_paragraphs(
+            &story.paragraphs,
+            &frame,
+            &[],
+            &[],
+            &recto_layout::fonts::FontManager::new(),
+            0.0,
+            &Default::default(),
+        );
+        let first = &layout.lines[0];
+        let cap = &first.segments[0];
+        let y = (first.y + cap.baseline_offset_mm) as f32;
+        for (fraction, expected) in [(0.2, 0), (0.8, 1)] {
+            let position = Pos2::new((cap.x + fraction * cap.width) as f32, y);
+            let caret = canvas_edit_hit(&layout.lines, position).unwrap();
+            assert_eq!(usize::from(caret.index), expected);
+        }
     }
 
     #[test]
@@ -6192,6 +7632,53 @@ mod tests {
                     app.session.status_message
                 );
                 let edit_ms = start.elapsed().as_secs_f64() * 1000.0;
+                let repeat = app
+                    .session
+                    .active_spread()
+                    .and_then(|spread| {
+                        spread.elements.iter().find_map(|element| match element {
+                            CanvasElement::Text(frame) if frame.id == frame_id => {
+                                Some(format!("Further revision. {}", frame.text))
+                            }
+                            _ => None,
+                        })
+                    })
+                    .expect("edited frame remains on the spread");
+                let trusted = app
+                    .session
+                    .validated_linked_head()
+                    .expect("first edit verified the story");
+                let prepare = |head| {
+                    StudioSession::prepare_linked_text_edit(
+                        &app.session.state,
+                        &app.session.fonts,
+                        &frame_id,
+                        &repeat,
+                        head,
+                    )
+                    .unwrap()
+                };
+                let mut timings = [Vec::new(), Vec::new()];
+                for sample in 0..3 {
+                    let mut results = [None, None];
+                    for mode in [sample % 2, 1 - sample % 2] {
+                        let start = std::time::Instant::now();
+                        let result = prepare((mode == 1).then_some(trusted));
+                        timings[mode].push(start.elapsed().as_secs_f64() * 1000.0);
+                        results[mode] = Some(result);
+                    }
+                    assert!(
+                        results[0] == results[1],
+                        "Incremental reflow differs from full reflow."
+                    );
+                }
+                timings
+                    .iter_mut()
+                    .for_each(|values| values.sort_by(f64::total_cmp));
+                println!(
+                    "Repeat linked edit preparation median: full {:.2} ms, incremental {:.2} ms",
+                    timings[0][1], timings[1][1],
+                );
                 let undo = std::time::Instant::now();
                 assert!(app.session.undo());
                 println!(
@@ -6251,11 +7738,12 @@ mod tests {
             .unwrap();
         let (x, y) = (item.x(), item.y());
         app.session.select_single(Some(id));
-        app.drag_move = Some(DragMoveOrigin {
-            start_pointer_mm: (x, y),
-            start_elem_mm: (x, y),
-            moved: true,
-        });
+        app.drag_move = Some(DragMoveOrigin::new(
+            &app.session,
+            id.to_owned(),
+            (x, y),
+            (x, y),
+        ));
         let ctx = egui::Context::default();
         if background {
             app.gpu_cache.start_story_worker(&ctx);
@@ -6274,8 +7762,11 @@ mod tests {
         let mut first_frame = 0.0;
         for step in 0..84 {
             let start = std::time::Instant::now();
-            app.session
-                .move_selected_live_mm(x + f64::from(step) * 0.35, y, true);
+            let position = app
+                .session
+                .preview_frame_move(x + f64::from(step) * 0.35, y, true)
+                .unwrap();
+            app.drag_move.as_mut().unwrap().position_mm = position;
             let after_move = start.elapsed();
             let output = render_test_frame(&ctx, &mut app);
             let after_ui = start.elapsed();
@@ -6304,9 +7795,12 @@ mod tests {
         );
         durations.sort_by(f64::total_cmp);
         let start = std::time::Instant::now();
-        app.drag_move = None;
+        let position = app.drag_move.take().unwrap().position_mm;
+        assert!(app
+            .session
+            .move_selected_live_mm(position.0, position.1, false));
         app.session.commit_frame_move("Moved selected frame.");
-        app.gpu_cache.finish_frame_geometry_edit(&app.session);
+        app.gpu_cache.finish_frame_move(&app.session);
         let output = render_test_frame(&ctx, &mut app);
         let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
         println!(
@@ -6581,17 +8075,20 @@ mod tests {
         let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
         let select_ms = selected_at.elapsed().as_secs_f64() * 1000.0;
         print_ui_timings(&mut app);
-        app.drag_move = Some(DragMoveOrigin {
-            start_pointer_mm: (10.0, 24.0),
-            start_elem_mm: (10.0, 24.0),
-            moved: true,
-        });
+        let position = (10.0, 24.0);
+        app.drag_move = Some(DragMoveOrigin::new(
+            &app.session,
+            "benchmark-artwork-0".into(),
+            position,
+            position,
+        ));
         let start = Instant::now();
         let mut frame_times = Vec::new();
         while app.gpu_cache.loaded_artwork_count() < 12 {
             let frame_start = Instant::now();
             let x = 10.0 + (frame_times.len() % 24) as f64 * 0.3;
-            assert!(app.session.move_selected_live_mm(x, 24.0, false));
+            app.drag_move.as_mut().unwrap().position_mm =
+                app.session.preview_frame_move(x, 24.0, false).unwrap();
             let output = render_test_frame(&ctx, &mut app);
             let before_mesh = frame_start.elapsed();
             let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
@@ -6823,6 +8320,8 @@ mod tests {
         let ctx = egui::Context::default();
         let mut durations = Vec::new();
         let mut paint_times = Vec::new();
+        #[cfg(target_os = "windows")]
+        let mut preparation_times = [Vec::new(), Vec::new()];
         for step in 0..144 {
             let start = std::time::Instant::now();
             let mut input = desktop_input();
@@ -6833,8 +8332,37 @@ mod tests {
             let mut out = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
             out.textures_delta.clear();
             let paint_time = start.elapsed().as_secs_f64() * 1000.0;
+            #[cfg(target_os = "windows")]
+            let measurements = {
+                let samples = [out.shapes.clone(), out.shapes.clone()];
+                let mut elapsed = [0.0; 2];
+                for (offset, shapes) in samples.into_iter().enumerate() {
+                    let index = (offset + step) % 2;
+                    let start = std::time::Instant::now();
+                    if index == 0 {
+                        let _ = ctx.tessellate(shapes, out.pixels_per_point);
+                    } else {
+                        let _ = crate::d3d11_host::prepare_frame_meshes(
+                            &ctx,
+                            shapes,
+                            out.pixels_per_point,
+                        );
+                    }
+                    elapsed[index] = start.elapsed().as_secs_f64() * 1000.0;
+                }
+                elapsed
+            };
+            #[cfg(not(target_os = "windows"))]
             let _meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
             if step >= 24 {
+                #[cfg(target_os = "windows")]
+                {
+                    durations.push(paint_time + measurements[1]);
+                    for (values, elapsed) in preparation_times.iter_mut().zip(measurements) {
+                        values.push(elapsed);
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
                 durations.push(start.elapsed().as_secs_f64() * 1000.0);
                 paint_times.push(paint_time);
             }
@@ -6845,6 +8373,18 @@ mod tests {
             paint_times[paint_times.len() * 95 / 100]
         );
         durations.sort_by(f64::total_cmp);
+        #[cfg(target_os = "windows")]
+        for (label, values) in ["egui tessellation", "Windows submission preparation"]
+            .into_iter()
+            .zip(&mut preparation_times)
+        {
+            values.sort_by(f64::total_cmp);
+            println!(
+                "{label}: p50 {:.2} ms, p95 {:.2} ms",
+                values[values.len() / 2],
+                values[values.len() * 95 / 100]
+            );
+        }
         println!(
             "256 spread pointer movement, CPU layout and tessellation, p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
             durations[durations.len() / 2],

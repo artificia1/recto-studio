@@ -10,6 +10,14 @@ use crate::pdf_writer::{encode_utf16be_hex, PdfObjectStore};
 
 pub type EncodedGlyphRun = (String, Vec<(u16, f64)>);
 
+const MAX_CACHED_RUNS: usize = 4096;
+const MAX_CACHED_RUN_BYTES: usize = 128;
+
+struct CachedRun {
+    glyphs: Vec<(u16, i32)>,
+    missing_glyph: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedGlyph {
     pub orig_gid: u16,
@@ -26,6 +34,7 @@ pub struct EmbeddedFontRecord {
     pub glyph_map: HashMap<(u16, String), EncodedGlyph>,
     pub cid_to_unicode: BTreeMap<u16, String>,
     pub cid_widths: BTreeMap<u16, u32>,
+    runs: HashMap<String, CachedRun>,
 }
 
 pub enum FontSelection<'a> {
@@ -43,6 +52,7 @@ pub struct PdfFontRegistry {
     embedded: HashMap<String, usize>,
     records: Vec<EmbeddedFontRecord>,
     std14_used: BTreeMap<String, &'static str>,
+    cached_runs: usize,
 }
 
 impl Default for PdfFontRegistry {
@@ -57,6 +67,7 @@ impl PdfFontRegistry {
             embedded: HashMap::new(),
             records: Vec::new(),
             std14_used: BTreeMap::new(),
+            cached_runs: 0,
         }
     }
 
@@ -99,6 +110,7 @@ impl PdfFontRegistry {
                 glyph_map: HashMap::new(),
                 cid_to_unicode: BTreeMap::new(),
                 cid_widths: BTreeMap::new(),
+                runs: HashMap::new(),
             });
             self.embedded.insert(key, idx);
         }
@@ -157,64 +169,71 @@ impl PdfFontRegistry {
         let Some(&idx) = self.embedded.get(&key) else {
             return Ok(None);
         };
-        let shaped = self.records[idx].loaded.shape(text);
-        if require_no_notdef && shaped.glyphs.iter().any(|g| g.glyph_id == 0) {
-            return Err(format!(
-                "The font “{family}” is missing a glyph used by this publication. Choose a font covering all characters."
-            ));
-        }
-
-        let upem = f64::from(self.records[idx].loaded.units_per_em.max(1));
-        let widths_1000: Vec<u32> = {
-            let font_ref = FontRef::from_index(&self.records[idx].loaded.sfnt_bytes, 0)
-                .map_err(|e| format!("Font metrics error: {e}"))?;
-            let hmtx = font_ref.hmtx().ok();
-            shaped
-                .glyphs
+        let rec = &mut self.records[idx];
+        let missing_glyph_error = || {
+            format!(
+            "The font “{family}” is missing a glyph used by this publication. Choose a font covering all characters."
+        )
+        };
+        let upem = f64::from(rec.loaded.units_per_em.max(1));
+        let scale = |run: &CachedRun| {
+            run.glyphs
                 .iter()
-                .map(|g| {
-                    let adv_units = hmtx
-                        .as_ref()
-                        .and_then(|h| h.advance(skrifa::GlyphId::from(g.glyph_id)))
-                        .unwrap_or(0);
-                    ((f64::from(adv_units) * 1000.0) / upem).round() as u32
-                })
+                .map(|&(cid, advance)| (cid, (f64::from(advance) / upem) * font_size_pt))
                 .collect()
         };
 
-        let rec = &mut self.records[idx];
-        let clusters: Vec<u32> = shaped.glyphs.iter().map(|g| g.cluster).collect();
-        let mut encoded = Vec::with_capacity(shaped.glyphs.len());
-
-        for (i, g) in shaped.glyphs.iter().enumerate() {
-            let start = g.cluster as usize;
-            let end = clusters
-                .get(i + 1)
-                .copied()
-                .map(|c| c as usize)
-                .unwrap_or(text.len())
-                .max(start)
-                .min(text.len());
-            let uni = if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                text[start..end].to_string()
-            } else {
-                " ".to_string()
-            };
-
-            let cid = if rec.can_subset {
-                rec.remapper.remap(g.glyph_id)
-            } else {
-                g.glyph_id
-            };
-
-            rec.cid_widths.insert(cid, widths_1000[i]);
-            if !uni.is_empty() {
-                rec.cid_to_unicode.entry(cid).or_insert(uni);
+        if let Some(cached) = rec.runs.get(text) {
+            if require_no_notdef && cached.missing_glyph {
+                return Err(missing_glyph_error());
             }
-            let adv_pt = (f64::from(g.x_advance) / upem) * font_size_pt;
-            encoded.push((cid, adv_pt));
+            return Ok(Some((rec.resource.clone(), scale(cached))));
         }
 
+        let shaped = rec.loaded.shape(text);
+        let missing_glyph = shaped.glyphs.iter().any(|glyph| glyph.glyph_id == 0);
+        if require_no_notdef && missing_glyph {
+            return Err(missing_glyph_error());
+        }
+        let font_ref = FontRef::from_index(&rec.loaded.sfnt_bytes, 0)
+            .map_err(|error| format!("Font metrics error: {error}"))?;
+        let hmtx = font_ref.hmtx().ok();
+        let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
+        for (index, glyph) in shaped.glyphs.iter().enumerate() {
+            let cid = if rec.can_subset {
+                rec.remapper.remap(glyph.glyph_id)
+            } else {
+                glyph.glyph_id
+            };
+            rec.cid_widths.entry(cid).or_insert_with(|| {
+                let width = hmtx
+                    .as_ref()
+                    .and_then(|metrics| metrics.advance(skrifa::GlyphId::from(glyph.glyph_id)))
+                    .unwrap_or(0);
+                ((f64::from(width) * 1000.0) / upem).round() as u32
+            });
+            rec.cid_to_unicode.entry(cid).or_insert_with(|| {
+                let start = glyph.cluster as usize;
+                let end = shaped
+                    .glyphs
+                    .get(index + 1)
+                    .map_or(text.len(), |next| (next.cluster as usize).min(text.len()));
+                text.get(start..end)
+                    .filter(|part| !part.is_empty())
+                    .unwrap_or(" ")
+                    .to_owned()
+            });
+            glyphs.push((cid, glyph.x_advance));
+        }
+        let run = CachedRun {
+            glyphs,
+            missing_glyph,
+        };
+        let encoded = scale(&run);
+        if self.cached_runs < MAX_CACHED_RUNS && text.len() <= MAX_CACHED_RUN_BYTES {
+            rec.runs.insert(text.to_owned(), run);
+            self.cached_runs += 1;
+        }
         Ok(Some((rec.resource.clone(), encoded)))
     }
 
@@ -379,4 +398,45 @@ pub fn encode_winansi_hex(text: &str) -> String {
 
 pub fn format_pdf_text_title(s: &str) -> String {
     encode_utf16be_hex(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cached_pdf_runs_scale_and_keep_strict_missing_glyph_checks() {
+        let fonts = FontManager::new();
+        let family = "Open Sans".to_owned();
+        let bytes = include_bytes!("../tests/fixtures/fonts/OpenSans-Regular.ttf");
+        fonts.register_font_bytes(&family, bytes.to_vec()).unwrap();
+        let mut registry = PdfFontRegistry::new();
+        registry
+            .register_manager_fonts(&fonts, std::slice::from_ref(&family), true)
+            .unwrap();
+
+        let (resource, small) = registry
+            .encode_text(&family, "office", 12.0, true)
+            .unwrap()
+            .unwrap();
+        assert!(!small.is_empty());
+        let (again, large) = registry
+            .encode_text(&family, "office", 24.0, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(registry.cached_runs, 1);
+        assert_eq!(resource, again);
+        assert_eq!(small.len(), large.len());
+        for ((small_cid, small_width), (large_cid, large_width)) in small.iter().zip(&large) {
+            assert_eq!(small_cid, large_cid);
+            assert_eq!(*small_width * 2.0, *large_width);
+        }
+        let missing = "\u{10FFFF}";
+        assert!(registry
+            .encode_text(&family, missing, 12.0, false)
+            .unwrap()
+            .is_some());
+        assert_eq!(registry.cached_runs, 2);
+        assert!(registry.encode_text(&family, missing, 12.0, true).is_err());
+    }
 }

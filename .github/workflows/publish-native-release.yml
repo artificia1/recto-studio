@@ -1,0 +1,53 @@
+name: Publish native release
+
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    uses: ./.github/workflows/windows-release.yml
+
+  linux:
+    uses: ./.github/workflows/linux-artifacts.yml
+
+  publish:
+    needs: [windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: recto-windows-x64
+          path: release-artifacts
+      - uses: actions/download-artifact@v4
+        with:
+          name: recto-linux-x64
+          path: release-artifacts
+      - name: Verify and publish both packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${RELEASE_TAG#v}
+          grep -Fxq "version = \"$version\"" Cargo.toml
+          awk -v section="## [$version]" '
+            /^## / { if (found) exit; if (index($0, section) == 1) found = 1; next }
+            found { print }
+          ' CHANGELOG.md > release-notes.md
+          grep -q '[^[:space:]]' release-notes.md
+          (
+            cd release-artifacts
+            sha256sum Recto-Studio-Windows-x64-portable.zip Recto-Studio-Linux-x64.tar.gz > SHA256SUMS.txt
+          )
+          gh release create "$RELEASE_TAG" --verify-tag \
+            --title "Recto Studio $version — Rust Edition" --notes-file release-notes.md \
+            release-artifacts/Recto-Studio-Windows-x64-portable.zip \
+            release-artifacts/Recto-Studio-Linux-x64.tar.gz release-artifacts/SHA256SUMS.txt

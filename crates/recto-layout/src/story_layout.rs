@@ -12,7 +12,7 @@ use recto_core::model::types::{
 };
 
 use crate::fonts::FontManager;
-use crate::hyphenation::{cjk_run_tokens, graphemes, hyphenate_language};
+use crate::hyphenation::{cjk_run_slices, graphemes, hyphenate_language};
 use crate::wrap_geometry::{available_text_interval, prepare_wrap_obstacles};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -35,7 +35,13 @@ pub struct StorySegment {
     pub text: String,
     pub x: f64,
     pub width: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub baseline_offset_mm: f64,
     pub style: RunStyle,
+}
+
+fn is_zero(value: &f64) -> bool {
+    *value == 0.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +53,17 @@ pub struct StoryLine {
     pub start: usize,
     pub end: usize,
     pub column: usize,
+}
+
+impl StoryLine {
+    pub fn bottom(&self) -> f64 {
+        self.y
+            + self.height
+            + self
+                .segments
+                .first()
+                .map_or(0.0, |segment| segment.baseline_offset_mm)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -92,6 +109,7 @@ pub struct ResolvedParagraphStyle {
     pub cjk_line_break: bool,
     pub bold: Option<bool>,
     pub italic: Option<bool>,
+    pub drop_cap_lines: Option<u32>,
 }
 
 pub fn resolve_paragraph_style(
@@ -117,6 +135,7 @@ pub fn resolve_paragraph_style(
             res.cjk_line_break = st.cjk_line_break.unwrap_or(false);
             res.bold = st.bold;
             res.italic = st.italic;
+            res.drop_cap_lines = st.drop_cap_lines;
         }
     }
     if let Some(fmt) = para.formatting.as_ref().and_then(|v| v.as_object()) {
@@ -397,6 +416,7 @@ fn compose_story_with_breaks(
     let mut offset = 0usize;
     let mut consumed = 0usize;
     let mut applied_breaks = HashSet::new();
+    let mut frame_cap_placed = false;
 
     for (pi, para) in paragraphs.iter().enumerate() {
         let pstyle = resolve_paragraph_style(para, styles);
@@ -415,6 +435,7 @@ fn compose_story_with_breaks(
         let mut line_start = offset;
         let mut avail_w = width;
         let mut inset = 0.0_f64;
+        let drop_cap = std::cell::Cell::new(None::<(usize, f64, f64)>);
 
         let pitch = if pstyle
             .snap_to_baseline
@@ -458,6 +479,21 @@ fn compose_story_with_breaks(
                 }
                 if *column >= cols || *y + line_h > bottom + 1e-4 {
                     return false;
+                }
+                if wrap_obstacles.is_empty() {
+                    *inset = drop_cap
+                        .get()
+                        .filter(|&(cap_column, cap_bottom, _)| {
+                            cap_column == *column && *y < cap_bottom - 1e-4
+                        })
+                        .map_or(0.0, |(_, _, inset)| inset);
+                    *avail_w = width - *inset;
+                    if width > 1.0 {
+                        return true;
+                    }
+                    // Match the obstacle path's advancement for an unusably narrow column.
+                    *y += line_h;
+                    continue;
                 }
                 let col_left = frame.x + padding + (*column as f64) * (width + gutter);
                 let space =
@@ -565,6 +601,7 @@ fn compose_story_with_breaks(
                                     text: part.to_string(),
                                     width: w,
                                     style: seg.style.clone(),
+                                    baseline_offset_mm: 0.0,
                                     x: padding
                                         + (*column as f64) * (width + gutter)
                                         + *inset
@@ -596,11 +633,15 @@ fn compose_story_with_breaks(
                             text: seg.text.clone(),
                             width: seg.width,
                             style: seg.style.clone(),
+                            baseline_offset_mm: seg.baseline_offset_mm,
                             x: padding
                                 + (*column as f64) * (width + gutter)
-                                + *inset
                                 + seg.x
-                                + shift,
+                                + if seg.baseline_offset_mm > 0.0 {
+                                    0.0
+                                } else {
+                                    *inset + shift
+                                },
                         });
                     }
                 }
@@ -624,7 +665,83 @@ fn compose_story_with_breaks(
         };
 
         let paragraph_start = offset;
+        let mut initial_bytes = 0;
+        let cap_lines = para
+            .formatting
+            .as_ref()
+            .and_then(|formatting| formatting.get("dropCapLines"))
+            .and_then(|value| value.as_u64())
+            .map(|value| value.min(8) as u32)
+            .or(frame
+                .drop_cap_lines
+                .map(|lines| if frame_cap_placed { 0 } else { lines }))
+            .or(pstyle.drop_cap_lines)
+            .unwrap_or(0)
+            .min(8);
+        if cap_lines >= 2 && wrap_obstacles.is_empty() && !pstyle.cjk_line_break {
+            if let Some((initial, run)) = para
+                .runs
+                .iter()
+                .find(|run| !run.text.is_empty())
+                .filter(|run| run.note_id.is_none())
+                .and_then(|run| {
+                    run.text
+                        .graphemes(true)
+                        .next()
+                        .map(|initial| (initial, run))
+                })
+                .filter(|(initial, _)| initial.starts_with(char::is_alphabetic))
+            {
+                let mut style = resolve_run_style(frame, &pstyle, run, characters);
+                let row_pitch = if pitch > 0.0 {
+                    (para_height / pitch - 1e-5).ceil().max(1.0) * pitch
+                } else {
+                    para_height
+                };
+                let baseline_offset_mm = (f64::from(cap_lines) - 1.0) * row_pitch;
+                style.font_size_pt *=
+                    1.0 + baseline_offset_mm / (0.88 * style.font_size_pt * PT_TO_MM);
+                let cap_width = measure_run(fonts, initial, &style);
+                let gap = (base_style.font_size_pt * PT_TO_MM * 0.2).max(0.5);
+                let cap_height = baseline_offset_mm + para_height;
+                if cap_width + gap <= width * 0.5 {
+                    if !prepare(
+                        false,
+                        line_start,
+                        &mut column,
+                        &mut y,
+                        &mut inset,
+                        &mut avail_w,
+                        cap_height,
+                        &mut applied_breaks,
+                    ) {
+                        return StoryCompositionResult {
+                            lines,
+                            consumed,
+                            overset: true,
+                        };
+                    }
+                    inset = cap_width + gap;
+                    avail_w = width - inset;
+                    drop_cap.set(Some((column, y + cap_height, inset)));
+                    frame_cap_placed = true;
+                    initial_bytes = initial.len();
+                    offset += initial.chars().count();
+                    has_text = true;
+                    if position_text {
+                        segments.push(StorySegment {
+                            text: initial.to_owned(),
+                            x: 0.0,
+                            width: cap_width,
+                            style,
+                            baseline_offset_mm,
+                        });
+                    }
+                }
+            }
+        }
         let planned_breaks = if wrap_obstacles.is_empty()
+            && initial_bytes == 0
             && pstyle.alignment.as_deref().unwrap_or(&frame.alignment) == "justify"
             && !pstyle.hyphenate
             && !pstyle.cjk_line_break
@@ -641,7 +758,7 @@ fn compose_story_with_breaks(
         };
         let cjk = pstyle.cjk_line_break;
         let cjk_items = if cjk {
-            cjk_run_tokens(&para.runs, |t, r| {
+            cjk_run_slices(&para.runs, |t, r| {
                 let mut rs = resolve_run_style(frame, &pstyle, r, characters);
                 if r.note_id.is_some() {
                     rs.font_size_pt *= 0.7;
@@ -651,17 +768,19 @@ fn compose_story_with_breaks(
         } else {
             Vec::new()
         };
-        let runs = cjk_items
-            .iter()
-            .map(|token| (&token.run, token.text.as_str(), token.group_width))
-            .chain(
-                para.runs
-                    .iter()
-                    .filter(|_| !cjk)
-                    .map(|run| (run, run.text.as_str(), None)),
-            );
+        let runs = cjk_items.into_iter().chain(
+            para.runs
+                .iter()
+                .filter(|_| !cjk)
+                .map(|run| (run, run.text.as_str(), None)),
+        );
 
         for (run, item_text, group_width) in runs {
+            let item_text = if !item_text.is_empty() && initial_bytes > 0 {
+                &item_text[std::mem::take(&mut initial_bytes)..]
+            } else {
+                item_text
+            };
             let mut run_style = resolve_run_style(frame, &pstyle, run, characters);
             let rendered = if run.note_id.is_some() {
                 run_style.font_size_pt *= 0.7;
@@ -763,19 +882,22 @@ fn compose_story_with_breaks(
                     continue;
                 }
 
+                let mut tok_w = measure_run(fonts, token, &run_style);
                 if !cjk && pstyle.hyphenate && token.chars().all(char::is_alphabetic) {
-                    while measure_run(fonts, token, &run_style) > avail_w - line_width + 1e-4 {
+                    while tok_w > avail_w - line_width + 1e-4 {
                         let syllables = hyphenate_language(token, pstyle.language.as_deref());
                         let mut prefix = String::new();
-                        let mut fitting = String::new();
+                        let mut fitting = None;
                         for part in syllables.iter().take(syllables.len().saturating_sub(1)) {
                             prefix.push_str(part);
-                            let cand = format!("{prefix}-");
-                            if measure_run(fonts, &cand, &run_style) <= avail_w - line_width {
-                                fitting = prefix.clone();
+                            prefix.push('-');
+                            let width = measure_run(fonts, &prefix, &run_style);
+                            prefix.pop();
+                            if width <= avail_w - line_width {
+                                fitting = Some((prefix.len(), width));
                             }
                         }
-                        if fitting.is_empty() {
+                        let Some((fit_bytes, hyp_w)) = fitting else {
                             if line_width == 0.0 {
                                 break;
                             }
@@ -811,25 +933,25 @@ fn compose_story_with_breaks(
                                 };
                             }
                             continue;
-                        }
-                        let hyp_text = format!("{fitting}-");
-                        let hyp_w = measure_run(fonts, &hyp_text, &run_style);
+                        };
                         if position_text {
                             segments.push(StorySegment {
-                                text: hyp_text,
+                                text: format!("{}-", &prefix[..fit_bytes]),
                                 x: line_width,
                                 width: hyp_w,
                                 style: run_style.clone(),
+                                baseline_offset_mm: 0.0,
                             });
                         }
                         has_text = true;
                         line_width += hyp_w;
-                        let fit_chars = fitting.chars().count();
+                        let fit_chars = prefix[..fit_bytes].chars().count();
                         offset += fit_chars;
                         token = token
                             .char_indices()
                             .nth(fit_chars)
                             .map_or("", |(index, _)| &token[index..]);
+                        tok_w = measure_run(fonts, token, &run_style);
                         if !flush(
                             false,
                             &mut has_text,
@@ -864,7 +986,6 @@ fn compose_story_with_breaks(
                     }
                 }
 
-                let tok_w = measure_run(fonts, token, &run_style);
                 if run.note_id.is_some() && tok_w > avail_w {
                     return StoryCompositionResult {
                         lines,
@@ -988,6 +1109,7 @@ fn compose_story_with_breaks(
                             x: line_width,
                             width: w,
                             style: run_style.clone(),
+                            baseline_offset_mm: 0.0,
                         });
                     }
                     has_text = true;
@@ -1022,12 +1144,72 @@ fn compose_story_with_breaks(
                 overset: true,
             };
         }
+        if let Some((cap_column, cap_bottom, _)) = drop_cap.get() {
+            if column == cap_column {
+                y = y.max(cap_bottom);
+            }
+        }
     }
 
     StoryCompositionResult {
         lines,
         consumed,
         overset: false,
+    }
+}
+
+/// Column divider geometry in frame-local millimeters, with stroke width in points.
+pub fn column_rules(frame: &TextElement) -> Option<ColumnRules<'_>> {
+    let rule = frame.column_rule.as_ref().filter(|rule| rule.enabled)?;
+    let columns = frame.split_columns.unwrap_or(frame.columns);
+    if frame.span_columns == Some(true) || !(2..=64).contains(&columns) {
+        return None;
+    }
+    let padding = frame.padding_mm.max(0.0);
+    let gap = frame.column_gutter_mm;
+    let width = (frame.width - 2.0 * padding - f64::from(columns - 1) * gap) / f64::from(columns);
+    let inset = rule.inset_mm.unwrap_or(0.0).max(0.0);
+    let top = padding + inset;
+    let bottom = frame.height - top;
+    let width_pt = rule.width_pt.unwrap_or(0.5);
+    let color = rule.color.as_deref().unwrap_or(&frame.color);
+    if ![gap, width, top, bottom, width_pt]
+        .iter()
+        .all(|value| value.is_finite())
+        || width <= 0.0
+        || gap < 0.0
+        || bottom <= top
+        || width_pt <= 0.0
+        || color.is_empty()
+        || matches!(color, "transparent" | "none")
+    {
+        return None;
+    }
+    Some(ColumnRules {
+        top,
+        bottom,
+        width_pt,
+        color,
+        columns,
+        first: padding + width + gap / 2.0,
+        step: width + gap,
+    })
+}
+
+pub struct ColumnRules<'a> {
+    pub top: f64,
+    pub bottom: f64,
+    pub width_pt: f64,
+    pub color: &'a str,
+    columns: u32,
+    first: f64,
+    step: f64,
+}
+
+impl ColumnRules<'_> {
+    pub fn positions(&self) -> impl Iterator<Item = f64> {
+        let (first, step) = (self.first, self.step);
+        (0..self.columns - 1).map(move |index| first + f64::from(index) * step)
     }
 }
 
@@ -1075,7 +1257,7 @@ fn layout_paragraph_source(
     // resolving keeps in a frame whose source is an entire threaded story.
     let mut para_bounds = Vec::new();
 
-    let mut full_cache: HashMap<usize, Vec<StoryLine>> = HashMap::new();
+    let mut full_cache: HashMap<usize, Vec<f64>> = HashMap::new();
     let cols_eff = if frame.span_columns.unwrap_or(false) {
         1.0
     } else {
@@ -1084,6 +1266,7 @@ fn layout_paragraph_source(
     let single_col_w = (frame.width - padding * 2.0 - (cols_eff - 1.0) * frame.column_gutter_mm)
         / cols_eff
         + padding * 2.0;
+    let probe = std::cell::OnceCell::new();
 
     let max_passes = (source.len() * 4 + 4).min(128);
     for _pass in 0..max_passes {
@@ -1127,42 +1310,49 @@ fn layout_paragraph_source(
             }
 
             let split = groups.len() > 1 || result.consumed < end;
-            let mut all_lines = |p_idx: usize| -> Vec<StoryLine> {
-                if let Some(cached) = full_cache.get(&p_idx) {
-                    return cached.clone();
-                }
-                let mut probe = frame.clone();
-                probe.columns = 1;
-                probe.split_columns = Some(1);
-                probe.span_columns = Some(true);
-                probe.width = single_col_w;
-                probe.height = frame.height.max(100_000.0);
-                let probe_opts = StoryLayoutOptions {
-                    obstacles: &[],
-                    position_text: false,
-                    baseline_grid: None,
-                };
-                let probe_env = ComposeEnv {
-                    styles,
-                    characters,
-                    fonts,
-                    options: &probe_opts,
-                };
-                let out = compose_story_with_breaks(
-                    ParagraphSource::borrowed(std::slice::from_ref(&source[p_idx])),
-                    &probe,
-                    &probe_env,
-                    0.0,
-                    &HashSet::new(),
-                )
-                .lines;
-                full_cache.insert(p_idx, out.clone());
-                out
+            let mut measure = |p_idx: usize, prefix: usize| -> (usize, f64) {
+                let heights = full_cache.entry(p_idx).or_insert_with(|| {
+                    // The probe has no obstacles or baseline grid. It only
+                    // needs column geometry and the frame's type defaults.
+                    let probe = probe.get_or_init(|| TextElement {
+                        width: single_col_w,
+                        height: frame.height.max(100_000.0),
+                        padding_mm: frame.padding_mm,
+                        span_columns: Some(true),
+                        font_family: frame.font_family.clone(),
+                        font_size_pt: frame.font_size_pt,
+                        line_height: frame.line_height,
+                        letter_spacing_pt: frame.letter_spacing_pt,
+                        color: frame.color.clone(),
+                        alignment: frame.alignment.clone(),
+                        drop_cap_lines: frame.drop_cap_lines,
+                        ..Default::default()
+                    });
+                    let probe_opts = StoryLayoutOptions {
+                        position_text: false,
+                        ..Default::default()
+                    };
+                    let probe_env = ComposeEnv {
+                        options: &probe_opts,
+                        ..env
+                    };
+                    compose_story_with_breaks(
+                        ParagraphSource::borrowed(std::slice::from_ref(&source[p_idx])),
+                        probe,
+                        &probe_env,
+                        0.0,
+                        &HashSet::new(),
+                    )
+                    .lines
+                    .into_iter()
+                    .map(|line| line.height)
+                    .collect()
+                });
+                (heights.len(), heights.iter().take(prefix).sum())
             };
 
             if split {
-                let full = all_lines(idx);
-                let full_h: f64 = full.iter().map(|l| l.height).sum();
+                let (line_count, full_h) = measure(idx, usize::MAX);
                 if pstyle.keep_together && full_h <= capacity && visible[0].y > padding + 0.001 {
                     move_break = Some(start);
                 }
@@ -1170,12 +1360,12 @@ fn layout_paragraph_source(
                 for col in &col_order {
                     let group = &groups[col];
                     shown += group.len();
-                    let remaining = full.len().saturating_sub(shown);
+                    let remaining = line_count.saturating_sub(shown);
                     if remaining == 0 {
                         continue;
                     }
-                    let orphans = pstyle.orphan_lines.max(1).min(full.len());
-                    let widows = pstyle.widow_lines.max(1).min(full.len());
+                    let orphans = pstyle.orphan_lines.max(1).min(line_count);
+                    let widows = pstyle.widow_lines.max(1).min(line_count);
                     if group.len() < orphans && group[0].y > padding + 0.001 {
                         move_break = Some(group[0].start);
                         break;
@@ -1218,12 +1408,8 @@ fn layout_paragraph_source(
                     }
                 }
                 if next_count < min_next {
-                    let full_h: f64 = all_lines(idx).iter().map(|l| l.height).sum();
-                    let next_h: f64 = all_lines(idx + 1)
-                        .into_iter()
-                        .take(min_next)
-                        .map(|l| l.height)
-                        .sum();
+                    let (_, full_h) = measure(idx, usize::MAX);
+                    let (_, next_h) = measure(idx + 1, min_next);
                     if full_h + next_h <= capacity && visible[0].y > padding + 0.001 {
                         move_break = Some(start);
                     }
@@ -1240,7 +1426,74 @@ fn layout_paragraph_source(
         result = compose_story_with_breaks(source, frame, &env, reserve_bottom, &breaks);
     }
 
+    if options.position_text && !result.overset {
+        align_frame_text(&mut result.lines, frame, reserve_bottom, options);
+    }
     result
+}
+
+fn align_frame_text(
+    lines: &mut [StoryLine],
+    frame: &TextElement,
+    reserve_bottom: f64,
+    options: &StoryLayoutOptions<'_>,
+) {
+    let factor = match frame.vertical_align.as_deref() {
+        Some("middle" | "center") => 0.5,
+        Some("bottom") => 1.0,
+        _ => return,
+    };
+    let Some(text_bottom) = lines.iter().map(StoryLine::bottom).reduce(f64::max) else {
+        return;
+    };
+    let padding = frame.padding_mm.max(0.0);
+    let mut shift = (frame.height - padding - reserve_bottom - text_bottom) * factor;
+    if let Some(grid) = options
+        .baseline_grid
+        .filter(|grid| grid.enabled && grid.increment_pt > 0.0)
+    {
+        // A whole number of grid increments preserves every snapped baseline,
+        // including lines whose paragraph style enables snapping.
+        let pitch = grid.increment_pt * PT_TO_MM;
+        shift = (shift / pitch).floor() * pitch;
+    }
+    if !shift.is_finite() || shift <= 0.0 {
+        return;
+    }
+
+    let obstacles = prepare_wrap_obstacles(options.obstacles, frame);
+    if !obstacles.is_empty() {
+        let columns = if frame.span_columns == Some(true) {
+            1
+        } else {
+            frame.split_columns.unwrap_or(frame.columns).max(1)
+        };
+        let gutter = frame.column_gutter_mm;
+        let width =
+            (frame.width - padding * 2.0 - f64::from(columns - 1) * gutter) / f64::from(columns);
+        // Keep the original legal composition if shifting it would cross an
+        // obstacle. A vertical offset cannot change where the words break.
+        if lines.iter().any(|line| {
+            let left = frame.x + padding + line.column as f64 * (width + gutter);
+            let interval = available_text_interval(
+                &obstacles,
+                left,
+                width,
+                frame.y + line.y + shift,
+                line.height,
+            );
+            line.segments.iter().any(|segment| {
+                let x = frame.x + segment.x;
+                x < interval.left - 0.001
+                    || x + segment.width > interval.left + interval.width + 0.001
+            })
+        }) {
+            return;
+        }
+    }
+    for line in lines {
+        line.y += shift;
+    }
 }
 
 pub fn slice_story_content(
@@ -1274,15 +1527,17 @@ fn clip_paragraph(
 ) -> StoryParagraph {
     // Copy the paragraph metadata and only the runs that intersect the slice.
     // A single source paragraph can extend across many threaded frames.
-    let mut clipped = StoryParagraph {
-        id: para.id.clone(),
-        style_id: para.style_id.clone(),
-        source_style: para.source_style.clone(),
-        condition_id: para.condition_id.clone(),
-        language: para.language.clone(),
-        formatting: para.formatting.clone(),
-        runs: Vec::new(),
-    };
+    let mut clipped = para.without_runs();
+    if start > offset {
+        // A continuation starts inside the original paragraph. Keep its style,
+        // but never enlarge the first character of the remaining text.
+        let formatting = clipped
+            .formatting
+            .get_or_insert_with(|| serde_json::json!({}));
+        if let Some(properties) = formatting.as_object_mut() {
+            properties.insert("dropCapLines".into(), 0.into());
+        }
+    }
     let mut run_start = offset;
     for run in &para.runs {
         let length = run.text.chars().count();
@@ -1292,19 +1547,6 @@ fn clip_paragraph(
         if first == 0 && last == length && (length > 0 || (start..=end).contains(&run_start)) {
             clipped.runs.push(run.clone());
         } else if last > first {
-            let mut selected = StoryRun {
-                character_style_id: run.character_style_id.clone(),
-                note_id: run.note_id.clone(),
-                index_id: run.index_id.clone(),
-                reference: run.reference.clone(),
-                bold: run.bold,
-                italic: run.italic,
-                underline: run.underline,
-                font_family: run.font_family.clone(),
-                font_size_pt: run.font_size_pt,
-                color: run.color.clone(),
-                text: String::new(),
-            };
             let mut boundaries = run
                 .text
                 .char_indices()
@@ -1316,8 +1558,9 @@ fn clip_paragraph(
             } else {
                 boundaries.nth(last - first - 1).expect("valid run range")
             };
-            selected.text = run.text[start_byte..end_byte].to_owned();
-            clipped.runs.push(selected);
+            clipped
+                .runs
+                .push(run.with_text(run.text[start_byte..end_byte].to_owned()));
         }
         if run_start > end {
             break;
@@ -1337,6 +1580,14 @@ pub struct StoryParagraphIndex<'a> {
 }
 
 impl<'a> StoryParagraphIndex<'a> {
+    pub fn len(&self) -> usize {
+        self.length
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.length == 0
+    }
+
     pub fn new(content: &'a StoryContent) -> Self {
         let mut length = 0;
         let ranges = content
@@ -1381,6 +1632,18 @@ impl<'a> StoryParagraphIndex<'a> {
         characters: &[CharacterStyle],
         fonts: &FontManager,
     ) -> Vec<std::ops::Range<usize>> {
+        self.reflow_ranges_from(0, thread, styles, characters, fonts)
+    }
+
+    /// Earlier frames must already be valid for this story and composition environment.
+    pub fn reflow_ranges_from(
+        &self,
+        offset: usize,
+        thread: &[impl std::borrow::Borrow<TextElement>],
+        styles: &[ParagraphStyle],
+        characters: &[CharacterStyle],
+        fonts: &FontManager,
+    ) -> Vec<std::ops::Range<usize>> {
         let env = ComposeEnv {
             styles,
             characters,
@@ -1390,7 +1653,7 @@ impl<'a> StoryParagraphIndex<'a> {
                 ..StoryLayoutOptions::default()
             },
         };
-        let mut cursor = 0;
+        let mut cursor = offset.min(self.length);
         thread
             .iter()
             .map(|frame| {
@@ -1399,6 +1662,15 @@ impl<'a> StoryParagraphIndex<'a> {
                 start..cursor
             })
             .collect()
+    }
+
+    /// Exclude the edited paragraph and its predecessor when reusing frame ranges.
+    /// Keep-with-next can measure that next paragraph before placing any of it.
+    pub fn reflow_lookbehind_start(&self, offset: usize) -> usize {
+        let paragraph = self.ranges.partition_point(|&(_, end)| end < offset);
+        self.ranges
+            .get(paragraph.saturating_sub(1))
+            .map_or(0, |&(start, _)| start)
     }
 
     fn compose_frame_end(
@@ -1643,6 +1915,33 @@ pub struct FootnoteComposition {
     pub overflow: bool,
 }
 
+/// Separator geometry in frame-local millimeters. Stroke width is in points.
+pub fn footnote_rule(
+    settings: Option<&recto_core::model::types::FootnoteSettings>,
+    frame: &TextElement,
+    note_x: f64,
+    note_top: f64,
+) -> Option<(f64, f64, f64)> {
+    let settings = settings?;
+    let width = settings.separator_rule_width_mm.unwrap_or(0.0);
+    let stroke = settings.separator_rule_thickness_pt.unwrap_or(0.5);
+    let columns = if frame.span_columns == Some(true) {
+        1
+    } else {
+        frame.split_columns.unwrap_or(frame.columns).max(1)
+    };
+    let available = (frame.width
+        - 2.0 * frame.padding_mm.max(0.0)
+        - frame.column_gutter_mm * f64::from(columns - 1))
+        / f64::from(columns);
+    let width = width.min(available);
+    (width.is_finite() && width > 0.0 && stroke.is_finite() && stroke > 0.0).then_some((
+        note_x + width,
+        note_top - 1.5,
+        stroke,
+    ))
+}
+
 pub fn wrap_footnote(
     text: &str,
     width: f64,
@@ -1701,14 +2000,29 @@ pub fn compose_footnotes(
     incoming: &[NoteContinuation],
     fonts: &FontManager,
 ) -> FootnoteComposition {
-    let fsize = settings
-        .footnote_settings
-        .as_ref()
-        .and_then(|s| s.font_size_pt)
-        .unwrap_or(8.0);
+    let by_id: HashMap<_, _> = notes.iter().map(|note| (note.id.as_str(), note)).collect();
+    compose_footnotes_with_lookup(
+        settings.footnote_settings.as_ref(),
+        frame,
+        content,
+        body_lines,
+        |id| by_id.get(id).copied(),
+        incoming,
+        fonts,
+    )
+}
+
+pub fn compose_footnotes_with_lookup<'a>(
+    settings: Option<&recto_core::model::types::FootnoteSettings>,
+    frame: &TextElement,
+    content: &StoryContent,
+    body_lines: &[StoryLine],
+    lookup: impl Fn(&str) -> Option<&'a Footnote>,
+    incoming: &[NoteContinuation],
+    fonts: &FontManager,
+) -> FootnoteComposition {
+    let fsize = settings.and_then(|s| s.font_size_pt).unwrap_or(8.0);
     let ffamily = settings
-        .footnote_settings
-        .as_ref()
         .and_then(|s| s.font_family.as_deref())
         .unwrap_or(&frame.font_family);
     let columns = if frame.span_columns.unwrap_or(false) {
@@ -1725,12 +2039,15 @@ pub fn compose_footnotes(
     let body_line_h = frame.font_size_pt * frame.line_height * PT_TO_MM;
     let mut anchor_bottom = padding + body_line_h;
 
-    let by_id: HashMap<&str, &Footnote> = notes.iter().map(|n| (n.id.as_str(), n)).collect();
     let mut at_column: Vec<Vec<NoteContinuation>> = vec![Vec::new(); columns];
     let mut offset = 0usize;
-    for para in &content.paragraphs {
+    let visible_end = body_lines.last().map_or(0, |line| line.end);
+    'paragraphs: for para in &content.paragraphs {
         for run in &para.runs {
-            if let Some(note) = run.note_id.as_deref().and_then(|id| by_id.get(id)) {
+            if offset >= visible_end {
+                break 'paragraphs;
+            }
+            if let Some(note) = run.note_id.as_deref().and_then(&lookup) {
                 if let Some(line) = body_lines
                     .iter()
                     .find(|l| offset >= l.start && offset < l.end)
@@ -2101,7 +2418,117 @@ pub fn layout_content_tables(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn vertical_alignment_preserves_line_breaks_and_reserved_note_space() {
+        let story = recto_core::story::plain_story("First line\nSecond line", None);
+        let mut frame = TextElement {
+            width: 100.0,
+            height: 80.0,
+            padding_mm: 4.0,
+            ..Default::default()
+        };
+        let fonts = FontManager::new();
+        let compose = |frame: &TextElement| {
+            layout_story_paragraphs(
+                &story.paragraphs,
+                frame,
+                &[],
+                &[],
+                &fonts,
+                14.0,
+                &StoryLayoutOptions::default(),
+            )
+        };
+        let top = compose(&frame);
+        frame.vertical_align = Some("middle".into());
+        let middle = compose(&frame);
+        frame.vertical_align = Some("bottom".into());
+        let bottom = compose(&frame);
+        assert!(!bottom.overset);
+        assert_eq!(top.consumed, bottom.consumed);
+        let last = bottom.lines.last().unwrap();
+        assert!((last.y + last.height - 62.0).abs() < 0.001);
+        for ((top, middle), bottom) in top.lines.iter().zip(&middle.lines).zip(&bottom.lines) {
+            assert_eq!((top.start, top.end), (bottom.start, bottom.end));
+            assert!((middle.y - (top.y + bottom.y) * 0.5).abs() < 0.001);
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn drop_cap_wrap_preserves_graphemes_and_thread_continuations() {
+        let manuscript =
+            "A\u{301} long opening paragraph with enough words to fill several lines. ".repeat(12);
+        let story = recto_core::story::plain_story(&manuscript, Some("opening"));
+        let styles = [ParagraphStyle {
+            id: "opening".into(),
+            drop_cap_lines: Some(3),
+            ..Default::default()
+        }];
+        let fonts = FontManager::new();
+        let frame = TextElement {
+            width: 60.0,
+            height: 28.0,
+            ..Default::default()
+        };
+        let compose = |paragraphs: &[StoryParagraph], frame: &TextElement| {
+            layout_story_paragraphs(
+                paragraphs,
+                frame,
+                &styles,
+                &[],
+                &fonts,
+                0.0,
+                &StoryLayoutOptions::default(),
+            )
+        };
+        let layout = compose(&story.paragraphs, &frame);
+        let first = &layout.lines[0];
+        let cap = &first.segments[0];
+        assert_eq!(cap.text, "A\u{301}");
+        assert_eq!(cap.baseline_offset_mm, 2.0 * first.height);
+        for line in &layout.lines[1..3] {
+            assert!(line.segments[0].x > cap.x + cap.width);
+        }
+        assert_eq!(layout.lines[3].segments[0].x, cap.x);
+
+        let index = StoryParagraphIndex::new(&story);
+        let ranges = index.reflow_ranges(&[&frame, &frame], &styles, &[], &fonts);
+        assert_eq!(ranges[0].end, layout.consumed);
+        let continuation = compose(&index.slice(ranges[1].start, ranges[1].end), &frame);
+        assert!(!continuation.lines.is_empty());
+        assert!(continuation
+            .lines
+            .iter()
+            .flat_map(|line| &line.segments)
+            .all(|segment| segment.baseline_offset_mm == 0.0));
+    }
+
+    #[test]
+    fn short_drop_cap_paragraph_keeps_the_next_paragraph_below_it() {
+        let story = recto_core::story::plain_story("A\nNext paragraph", None);
+        let frame = TextElement {
+            width: 90.0,
+            height: 80.0,
+            drop_cap_lines: Some(3),
+            ..Default::default()
+        };
+        let layout = layout_story_paragraphs(
+            &story.paragraphs,
+            &frame,
+            &[],
+            &[],
+            &FontManager::new(),
+            0.0,
+            &StoryLayoutOptions::default(),
+        );
+        assert!(!layout.overset);
+        assert!(layout.lines[0].segments[0].baseline_offset_mm > 0.0);
+        assert!(layout.lines[1].y >= layout.lines[0].bottom() - 1e-4);
+        assert_eq!(layout.lines[1].segments[0].baseline_offset_mm, 0.0);
+        assert_eq!(layout.consumed, "A\nNext paragraph".chars().count());
+    }
 
     #[test]
     fn indexed_story_ranges_match_existing_slices_and_composition() {

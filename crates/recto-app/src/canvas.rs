@@ -74,6 +74,22 @@ pub(crate) fn element_z_index(element: &CanvasElement) -> i32 {
     }
 }
 
+pub(crate) fn text_wrap(
+    element: &CanvasElement,
+) -> Option<&recto_core::model::types::TextWrapSettings> {
+    match element {
+        CanvasElement::Text(frame) => frame.text_wrap.as_ref(),
+        CanvasElement::Image(frame) => frame.text_wrap.as_ref(),
+        CanvasElement::Shape(frame) => frame.text_wrap.as_ref(),
+        CanvasElement::Table(frame) => frame.text_wrap.as_ref(),
+        CanvasElement::Path(frame) => frame.text_wrap.as_ref(),
+    }
+}
+
+pub(crate) fn has_text_wrap(element: &CanvasElement) -> bool {
+    text_wrap(element).is_some_and(|wrap| wrap.mode != "none")
+}
+
 pub(crate) fn element_is_visible(element: &CanvasElement, layers: &[Layer]) -> bool {
     element_layer_id(element).is_none_or(|id| {
         layers
@@ -83,21 +99,56 @@ pub(crate) fn element_is_visible(element: &CanvasElement, layers: &[Layer]) -> b
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameLock {
+    Unlocked,
+    Editorial,
+    Full,
+}
+
+impl FrameLock {
+    pub(crate) fn of(element: &CanvasElement) -> Self {
+        let (locked, editorial) = match element {
+            CanvasElement::Text(frame) => (frame.locked, frame.editorial_locked),
+            CanvasElement::Image(frame) => (frame.locked, frame.editorial_locked),
+            CanvasElement::Shape(frame) => (frame.locked, frame.editorial_locked),
+            CanvasElement::Table(frame) => (frame.locked, frame.editorial_locked),
+            CanvasElement::Path(frame) => (frame.locked, frame.editorial_locked),
+        };
+        if locked {
+            Self::Full
+        } else if editorial == Some(true) {
+            Self::Editorial
+        } else {
+            Self::Unlocked
+        }
+    }
+
+    pub(crate) fn apply(self, element: &mut CanvasElement) {
+        let (locked, editorial) = match element {
+            CanvasElement::Text(frame) => (&mut frame.locked, &mut frame.editorial_locked),
+            CanvasElement::Image(frame) => (&mut frame.locked, &mut frame.editorial_locked),
+            CanvasElement::Shape(frame) => (&mut frame.locked, &mut frame.editorial_locked),
+            CanvasElement::Table(frame) => (&mut frame.locked, &mut frame.editorial_locked),
+            CanvasElement::Path(frame) => (&mut frame.locked, &mut frame.editorial_locked),
+        };
+        *locked = self == Self::Full;
+        *editorial = (self == Self::Editorial).then_some(true);
+    }
+}
+
 pub(crate) fn element_is_selectable(element: &CanvasElement, layers: &[Layer]) -> bool {
-    let locked = match element {
-        CanvasElement::Text(item) => item.locked,
-        CanvasElement::Image(item) => item.locked,
-        CanvasElement::Shape(item) => item.locked,
-        CanvasElement::Table(item) => item.locked,
-        CanvasElement::Path(item) => item.locked,
-    };
-    !locked
+    FrameLock::of(element) != FrameLock::Full
         && element_layer_id(element).is_none_or(|id| {
             layers
                 .iter()
                 .find(|layer| layer.id == id)
                 .is_none_or(|layer| layer.visible && !layer.locked)
         })
+}
+
+pub(crate) fn element_layout_editable(element: &CanvasElement, layers: &[Layer]) -> bool {
+    FrameLock::of(element) == FrameLock::Unlocked && element_is_selectable(element, layers)
 }
 
 pub fn parse_hex_rgba(hex: &str, opacity: f64) -> Option<Color> {
@@ -641,8 +692,9 @@ fn draw_text_element(
     );
 
     for line in &comp.lines {
-        let base_y_px = ((oy + t.y + line.y + line.height * 0.72) * px_per_mm) as f32;
         for seg in &line.segments {
+            let base_y_px = ((oy + t.y + line.y + line.height * 0.72 + seg.baseline_offset_mm)
+                * px_per_mm) as f32;
             let color = parse_hex_rgba(&seg.style.color, t.opacity)
                 .unwrap_or_else(|| Color::from_rgba8(24, 24, 27, 255));
             let font_opt = if seg.style.bold {

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
@@ -434,80 +434,137 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn sanitize_archive_elements(elements: &mut [CanvasElement]) -> Result<(), String> {
-    for el in elements {
-        if let CanvasElement::Image(img) = el {
-            let original = img.src.clone();
-            if original.is_empty() && (img.asset_id.is_some() || img.proxy_src.is_some()) {
-                let label = img.name.as_deref().unwrap_or(&img.id);
-                return Err(format!(
-                    "Embed or relink “{label}” from a local file before saving an editable archive."
-                ));
-            }
-            if !original.is_empty() && !original.to_ascii_lowercase().starts_with("data:") {
-                let label = img.name.as_deref().unwrap_or(&img.id);
-                return Err(format!(
-                    "Embed or relink “{label}” from a local file before saving an editable archive."
-                ));
-            }
+fn archive_image_changes(elements: &[CanvasElement]) -> Result<Vec<(usize, bool)>, String> {
+    let is_data = |source: &str| {
+        source
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:"))
+    };
+    let mut changes = Vec::new();
+    for (index, element) in elements.iter().enumerate() {
+        let CanvasElement::Image(img) = element else {
+            continue;
+        };
+        let valid = if img.src.is_empty() {
+            img.asset_id.is_none() && img.proxy_src.is_none()
+        } else {
+            is_data(&img.src)
+        };
+        if !valid {
+            let label = img.name.as_deref().unwrap_or(&img.id);
+            return Err(format!(
+                "Embed or relink “{label}” from a local file before saving an editable archive."
+            ));
+        }
+        let remove_proxy = img
+            .proxy_src
+            .as_deref()
+            .is_some_and(|source| !is_data(source));
+        // Keep unchanged spreads shared with the editor's snapshot.
+        if img.asset_id.is_some() || remove_proxy {
+            changes.push((index, remove_proxy));
+        }
+    }
+    Ok(changes)
+}
+
+fn apply_archive_image_changes(elements: &mut [CanvasElement], changes: Vec<(usize, bool)>) {
+    for (index, remove_proxy) in changes {
+        if let CanvasElement::Image(img) = &mut elements[index] {
             img.asset_id = None;
-            if img
-                .proxy_src
-                .as_ref()
-                .is_some_and(|p| !p.to_ascii_lowercase().starts_with("data:"))
-            {
+            if remove_proxy {
                 img.proxy_src = None;
             }
         }
     }
-    Ok(())
 }
 
 pub fn create_project_archive(source: &ProjectState) -> Result<Vec<u8>, String> {
-    let mut state = source.clone();
-    for spread in &mut state.spreads {
-        sanitize_archive_elements(&mut spread.elements)?;
-    }
-    for master in &mut state.master_spreads {
-        sanitize_archive_elements(&mut master.elements)?;
+    let mut output = Cursor::new(Vec::new());
+    write_project_archive(source, &mut output)?;
+    Ok(output.into_inner())
+}
+
+struct ProjectEntryWriter<W> {
+    output: W,
+    digest: Sha256,
+    bytes: u64,
+}
+
+impl<W: Write> Write for ProjectEntryWriter<W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if data.len() as u64 > MAX_FILE_BYTES - self.bytes {
+            return Err(std::io::Error::other(
+                "The editable archive exceeds the 128 MB file limit.",
+            ));
+        }
+        let written = self.output.write(data)?;
+        self.digest.update(&data[..written]);
+        self.bytes += written as u64;
+        Ok(written)
     }
 
-    let project_bytes = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
-    if project_bytes.len() as u64 > MAX_FILE_BYTES {
-        return Err("The editable archive exceeds the 128 MB file limit.".into());
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.output.flush()
     }
+}
+
+/// Writes a version 1 editable archive to a new, empty seekable destination.
+pub fn write_project_archive(
+    source: &ProjectState,
+    output: impl Write + Seek,
+) -> Result<u64, String> {
+    let mut state = source.clone();
+    for spread in &mut state.spreads {
+        let changes = archive_image_changes(&spread.elements)?;
+        if !changes.is_empty() {
+            apply_archive_image_changes(&mut spread.elements, changes);
+        }
+    }
+    for master in &mut state.master_spreads {
+        let changes = archive_image_changes(&master.elements)?;
+        apply_archive_image_changes(&mut master.elements, changes);
+    }
+
+    let mut writer = ZipWriter::new(output);
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    writer
+        .start_file(ARCHIVE_PROJECT_NAME, options)
+        .map_err(|e| e.to_string())?;
+    let (project_bytes, sha256) = {
+        let entry = ProjectEntryWriter {
+            output: &mut writer,
+            digest: Sha256::new(),
+            bytes: 0,
+        };
+        let mut buffered = BufWriter::with_capacity(128 * 1024, entry);
+        serde_json::to_writer(&mut buffered, &state).map_err(|e| e.to_string())?;
+        buffered.flush().map_err(|e| e.to_string())?;
+        let entry = buffered.into_parts().0;
+        (
+            entry.bytes as usize,
+            format!("{:x}", entry.digest.finalize()),
+        )
+    };
     let manifest = ArchiveManifest {
         format: ARCHIVE_FORMAT.to_string(),
         version: 1,
-        project_bytes: project_bytes.len(),
-        sha256: sha256_hex(&project_bytes),
+        project_bytes,
+        sha256,
     };
-    let manifest_bytes = serde_json::to_vec(&manifest).map_err(|e| e.to_string())?;
-
-    let mut buffer = Cursor::new(Vec::new());
-    {
-        let mut writer = ZipWriter::new(&mut buffer);
-        let options =
-            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        writer
-            .start_file(ARCHIVE_MANIFEST_NAME, options)
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&manifest_bytes)
-            .map_err(|e| e.to_string())?;
-        writer
-            .start_file(ARCHIVE_PROJECT_NAME, options)
-            .map_err(|e| e.to_string())?;
-        writer
-            .write_all(&project_bytes)
-            .map_err(|e| e.to_string())?;
-        writer.finish().map_err(|e| e.to_string())?;
-    }
-    let zip_bytes = buffer.into_inner();
-    if zip_bytes.len() as u64 > MAX_FILE_BYTES {
+    writer
+        .start_file(ARCHIVE_MANIFEST_NAME, options)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut writer, &manifest).map_err(|e| e.to_string())?;
+    let length = writer
+        .finish()
+        .map_err(|e| e.to_string())?
+        .seek(SeekFrom::End(0))
+        .map_err(|e| e.to_string())?;
+    if length > MAX_FILE_BYTES {
         return Err("The editable archive exceeds the 128 MB file limit.".into());
     }
-    Ok(zip_bytes)
+    Ok(length)
 }
 
 pub fn read_project_archive(bytes: &[u8]) -> Result<ProjectState, String> {

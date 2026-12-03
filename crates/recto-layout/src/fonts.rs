@@ -9,7 +9,7 @@ use rustybuzz::{
 };
 use serde::{Deserialize, Serialize};
 use skrifa::outline::{DrawSettings, OutlinePen};
-use skrifa::raw::types::F2Dot14;
+use skrifa::raw::types::{F2Dot14, NameId};
 use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 
@@ -196,7 +196,7 @@ pub fn unpack_woff1_to_sfnt(woff: &[u8]) -> Result<Vec<u8>, String> {
     let flavor = read_u32_be(woff, 4).ok_or("Missing WOFF flavor")?;
     let num_tables = read_u16_be(woff, 12).ok_or("Missing WOFF numTables")? as usize;
     let dir_size = 12 + num_tables * 16;
-    if 44 + num_tables * 20 > woff.len() {
+    if !(1..=4095).contains(&num_tables) || 44 + num_tables * 20 > woff.len() {
         return Err("Truncated WOFF1 table directory.".into());
     }
 
@@ -209,19 +209,32 @@ pub fn unpack_woff1_to_sfnt(woff: &[u8]) -> Result<Vec<u8>, String> {
     let range_shift = (num_tables * 16).saturating_sub(search_range);
 
     let mut tables: Vec<([u8; 4], Vec<u8>)> = Vec::with_capacity(num_tables);
+    let mut total_size = dir_size;
     for i in 0..num_tables {
         let entry_off = 44 + i * 20;
         let tag: [u8; 4] = woff[entry_off..entry_off + 4].try_into().unwrap();
         let offset = read_u32_be(woff, entry_off + 4).unwrap() as usize;
         let comp_len = read_u32_be(woff, entry_off + 8).unwrap() as usize;
         let orig_len = read_u32_be(woff, entry_off + 12).unwrap() as usize;
+        // Bound both individual table inflation and the combined allocation.
+        const MAX_SFNT_BYTES: usize = 64 * 1024 * 1024;
+        if comp_len > orig_len || orig_len > MAX_SFNT_BYTES {
+            return Err("Invalid or oversized WOFF1 table.".into());
+        }
+        total_size += (orig_len + 3) & !3;
+        if total_size > MAX_SFNT_BYTES {
+            return Err("The decoded WOFF1 font exceeds 64 MiB.".into());
+        }
         let end = offset.checked_add(comp_len).ok_or("WOFF offset overflow")?;
         let slice = woff.get(offset..end).ok_or("WOFF table out of bounds")?;
         let raw = if comp_len < orig_len {
-            let mut dec = ZlibDecoder::new(slice);
-            let mut buf = Vec::with_capacity(orig_len);
+            let mut dec = ZlibDecoder::new(slice).take(orig_len as u64 + 1);
+            let mut buf = Vec::new();
             dec.read_to_end(&mut buf)
                 .map_err(|e| format!("WOFF inflate failed: {e}"))?;
+            if buf.len() != orig_len {
+                return Err("WOFF1 table length does not match its directory.".into());
+            }
             buf
         } else {
             slice.to_vec()
@@ -229,10 +242,6 @@ pub fn unpack_woff1_to_sfnt(woff: &[u8]) -> Result<Vec<u8>, String> {
         tables.push((tag, raw));
     }
 
-    let mut total_size = dir_size;
-    for (_, raw) in &tables {
-        total_size += (raw.len() + 3) & !3;
-    }
     let mut sfnt = vec![0u8; total_size];
     write_u32_be(&mut sfnt, 0, flavor);
     write_u16_be(&mut sfnt, 4, num_tables as u16);
@@ -335,6 +344,17 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
 }
 
 impl LoadedFont {
+    pub fn display_name(&self) -> Option<String> {
+        let font = FontRef::from_index(&self.sfnt_bytes, 0).ok()?;
+        font.localized_strings(NameId::FULL_NAME)
+            .english_or_first()
+            .or_else(|| {
+                font.localized_strings(NameId::FAMILY_NAME)
+                    .english_or_first()
+            })
+            .map(|name| name.to_string())
+    }
+
     pub fn from_bytes(
         family: String,
         bytes: Vec<u8>,
@@ -788,13 +808,25 @@ impl FontManager {
         warnings
     }
 
-    pub fn register_font_bytes(&self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
-        let loaded = LoadedFont::from_bytes(family.to_string(), bytes, HashMap::new())?;
+    /// Restore the document's exact face set, including removing faces on undo or open.
+    pub fn reset_document_fonts(&self, assets: &[FontAsset]) -> Vec<String> {
+        self.fonts.write().unwrap().clear();
+        *self.generation.write().unwrap() += 1;
+        self.load_system_fonts();
+        self.restore_fonts(assets)
+    }
+
+    pub fn register_loaded_font(&self, font: LoadedFont) {
         self.fonts
             .write()
             .unwrap()
-            .insert(family.to_ascii_lowercase(), Arc::new(loaded));
+            .insert(font.family.trim().to_ascii_lowercase(), Arc::new(font));
         *self.generation.write().unwrap() += 1;
+    }
+
+    pub fn register_font_bytes(&self, family: &str, bytes: Vec<u8>) -> Result<(), String> {
+        let loaded = LoadedFont::from_bytes(family.to_string(), bytes, HashMap::new())?;
+        self.register_loaded_font(loaded);
         Ok(())
     }
 
@@ -839,6 +871,13 @@ impl FontManager {
         None
     }
 
+    pub fn has_exact_family(&self, family: &str) -> bool {
+        self.fonts
+            .read()
+            .unwrap()
+            .contains_key(&family.trim().to_ascii_lowercase())
+    }
+
     pub fn measure_text(
         &self,
         text: &str,
@@ -881,6 +920,16 @@ impl FontManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn woff1_rejects_an_oversized_table_before_decoding() {
+        let mut header = vec![0; 64];
+        header[..4].copy_from_slice(b"wOFF");
+        header[12..14].copy_from_slice(&1u16.to_be_bytes());
+        header[56..60].copy_from_slice(&u32::MAX.to_be_bytes());
+        let error = super::unpack_woff1_to_sfnt(&header).unwrap_err();
+        assert!(error.contains("oversized"), "{error}");
+    }
+
     use super::*;
 
     #[test]

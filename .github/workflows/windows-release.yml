@@ -2,12 +2,10 @@ name: Build Windows release
 
 on:
   workflow_dispatch:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   windows:

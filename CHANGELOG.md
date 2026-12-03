@@ -70,6 +70,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reference insertion rejects split Unicode characters and partial note/reference markers.
 - Navigating to an object centers it in the canvas instead of leaving it off screen.
 
+## [1.6.0] - 2026-12-03
+
+### Downloads
+
+- **Windows x64** — Extract the portable ZIP and open **Recto Studio.exe**. The archive also includes the `recto` command-line tool.
+- **Linux x64** — Extract the tarball and launch `recto-app`. The archive also includes `recto`.
+- `SHA256SUMS.txt` contains checksums for both packages. This release uses the native Rust desktop app.
+
+### Editor
+
+- Reorganized Properties around geometry, typography, frame layout, and production controls. Restored editorial and full locks, frame fitting, story threading, drop caps, column controls, and footnote settings.
+- Double-clicking a text frame places the caret at the clicked position and keeps the composed typography visible during editing.
+- Double-clicking an unlocked image frame opens the artwork picker. The frame retains its geometry, fit mode, and alternative text.
+- Dragging previews a frame without copying the spread on each interaction. Releasing applies one undoable move. Rulers adapt their tick spacing to zoom, and editing outlines are limited to selected frames.
+- Text wrap refreshes the changed page while retaining previews on the facing page. Snapped text realigns to the baseline grid after a move.
+
+### Publishing and performance
+
+- Indexed manuscript reflow reuses verified frame ranges before the edit. Story layout and artwork preparation remain scoped to the visible spread during editing.
+- Zooming reuses cached canvas artwork within the loaded area, then redraws it sharply at the new scale when zooming stops.
+- Project archives read and write without assembling an additional full archive in memory. The app prepares publishing jobs in the background.
+- PDF export reuses repeated glyph runs and shares drop-cap and column-rule placement with the canvas. EPUB exports respect explicit reading order.
+- The 100 ms target for all operations on large publications remains under testing, particularly during export.
+
 ## [1.2.4] - 2026-10-31
 
 ### Added

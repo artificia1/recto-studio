@@ -114,41 +114,54 @@ pub fn cjk_run_tokens<F>(runs: &[StoryRun], mut measure: F) -> Vec<CjkRunToken>
 where
     F: FnMut(&str, &StoryRun) -> f64,
 {
+    cjk_run_slices(runs, &mut measure)
+        .into_iter()
+        .map(|(run, text, group_width)| CjkRunToken {
+            run: run.clone(),
+            text: text.to_owned(),
+            group_width,
+        })
+        .collect()
+}
+
+// Composition borrows the run and its text. Cloning a run for each glyph
+// would copy the entire paragraph-sized string once per token.
+pub(crate) fn cjk_run_slices<F>(
+    runs: &[StoryRun],
+    mut measure: F,
+) -> Vec<(&StoryRun, &str, Option<f64>)>
+where
+    F: FnMut(&str, &StoryRun) -> f64,
+{
     let joined: String = runs.iter().map(|r| r.text.as_str()).collect();
     let groups = cjk_groups(&joined);
     let mut tokens = Vec::new();
     let mut run_idx = 0usize;
-    let mut run_char_offset = 0usize;
-    let run_chars: Vec<Vec<char>> = runs.iter().map(|r| r.text.chars().collect()).collect();
+    let mut run_offset = 0usize;
 
     for group in groups {
-        let mut remaining = group.chars().count();
+        let mut remaining = group.len();
         let start_idx = tokens.len();
         let mut group_width = 0.0_f64;
 
         while remaining > 0 && run_idx < runs.len() {
-            let avail = run_chars[run_idx].len().saturating_sub(run_char_offset);
+            let run = &runs[run_idx];
+            let avail = run.text.len() - run_offset;
             let take = remaining.min(avail);
             if take > 0 {
-                let slice: String = run_chars[run_idx][run_char_offset..run_char_offset + take]
-                    .iter()
-                    .collect();
-                group_width += measure(&slice, &runs[run_idx]);
-                tokens.push(CjkRunToken {
-                    run: runs[run_idx].clone(),
-                    text: slice,
-                    group_width: None,
-                });
+                let slice = &run.text[run_offset..run_offset + take];
+                group_width += measure(slice, run);
+                tokens.push((run, slice, None));
             }
             remaining -= take;
-            run_char_offset += take;
-            if run_char_offset >= run_chars[run_idx].len() {
+            run_offset += take;
+            if run_offset == run.text.len() {
                 run_idx += 1;
-                run_char_offset = 0;
+                run_offset = 0;
             }
         }
         if tokens.len() > start_idx {
-            tokens[start_idx].group_width = Some(group_width);
+            tokens[start_idx].2 = Some(group_width);
         }
     }
     tokens
@@ -192,6 +205,32 @@ pub fn hyphenate_language(word: &str, language: Option<&str>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cjk_group_borrows_styled_utf8_slices_across_run_boundaries() {
+        let runs = [
+            StoryRun {
+                text: "「猫".into(),
+                ..Default::default()
+            },
+            StoryRun {
+                text: "」魚".into(),
+                bold: Some(true),
+                ..Default::default()
+            },
+        ];
+        let tokens = cjk_run_slices(&runs, |text, _| text.chars().count() as f64);
+        assert_eq!(
+            tokens
+                .iter()
+                .map(|(_, text, width)| (*text, *width))
+                .collect::<Vec<_>>(),
+            [("「猫", Some(3.0)), ("」", None), ("魚", Some(1.0))]
+        );
+        assert!(std::ptr::eq(tokens[0].0, &runs[0]));
+        assert!(std::ptr::eq(tokens[1].0, &runs[1]));
+        assert_eq!(tokens[1].1.as_ptr(), runs[1].text.as_ptr());
+    }
 
     #[test]
     fn hyphenates_multiple_languages_and_cjk_jlreq() {

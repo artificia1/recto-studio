@@ -468,6 +468,24 @@ pub struct StoryRun {
     pub color: Option<String>,
 }
 
+impl StoryRun {
+    pub fn with_text(&self, text: String) -> Self {
+        Self {
+            text,
+            character_style_id: self.character_style_id.clone(),
+            note_id: self.note_id.clone(),
+            index_id: self.index_id.clone(),
+            reference: self.reference.clone(),
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            font_family: self.font_family.clone(),
+            font_size_pt: self.font_size_pt,
+            color: self.color.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoryParagraph {
@@ -484,6 +502,20 @@ pub struct StoryParagraph {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formatting: Option<Value>,
     pub runs: Vec<StoryRun>,
+}
+
+impl StoryParagraph {
+    pub fn without_runs(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            style_id: self.style_id.clone(),
+            source_style: self.source_style.clone(),
+            condition_id: self.condition_id.clone(),
+            language: self.language.clone(),
+            formatting: self.formatting.clone(),
+            runs: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -672,6 +704,8 @@ pub struct TextElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editorial_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub editorial_locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nonprinting: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition_id: Option<String>,
@@ -790,6 +824,7 @@ impl Default for TextElement {
             layer_id: None,
             name: None,
             editorial_only: None,
+            editorial_locked: None,
             nonprinting: None,
             condition_id: None,
             group_id: None,
@@ -913,6 +948,8 @@ pub struct ImageElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editorial_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub editorial_locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nonprinting: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition_id: Option<String>,
@@ -1005,6 +1042,8 @@ pub struct ShapeElement {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editorial_only: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub editorial_locked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub nonprinting: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition_id: Option<String>,
@@ -1091,6 +1130,8 @@ pub struct TableElement {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editorial_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editorial_locked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonprinting: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1208,6 +1249,8 @@ pub struct VectorPathElement {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub editorial_only: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editorial_locked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nonprinting: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

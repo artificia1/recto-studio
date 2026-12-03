@@ -311,6 +311,215 @@ fn exports_pdf_and_rasterizes_with_hayro() {
 }
 
 #[test]
+fn pdf_exports_text_spot_as_a_named_separation() {
+    let mut state = make_rich_state();
+    for element in &mut state.spreads[0].elements {
+        if let CanvasElement::Text(frame) = element {
+            frame.spot_color = Some("FreeTone 185 C".into());
+        }
+    }
+    let output =
+        export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &FontManager::new())
+            .unwrap();
+    let pdf = String::from_utf8_lossy(&output.bytes);
+    let name = recto_layout::color::safe_spot_name("FreeTone 185 C");
+    assert!(pdf.contains(&format!("/Separation /{name}")));
+    assert!(pdf.contains(&format!("/CS_{name}")));
+}
+
+#[test]
+fn pdf_exports_object_blend_modes_including_tables() {
+    let mut state = make_rich_state();
+    for element in &mut state.spreads[0].elements {
+        match element {
+            CanvasElement::Table(table) => table.blend_mode = Some("screen".into()),
+            CanvasElement::Text(frame) => frame.blend_mode = Some("multiply".into()),
+            _ => {}
+        }
+    }
+    let output =
+        export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &FontManager::new())
+            .unwrap();
+    let pdf = String::from_utf8_lossy(&output.bytes);
+    assert!(pdf.contains("/BM /Multiply"));
+    assert!(pdf.contains("/BM /Screen"));
+}
+
+#[test]
+fn pdf_draws_column_rules_in_the_gutters() {
+    use recto_core::model::types::ColumnRuleSettings;
+
+    let mut state = make_rich_state();
+    let spread = &mut state.spreads[0];
+    let frame = TextElement {
+        id: "dividers".into(),
+        page_id: spread.pages[0].id.clone(),
+        x: 20.0,
+        y: 20.0,
+        width: 120.0,
+        height: 80.0,
+        columns: 3,
+        padding_mm: 4.0,
+        column_gutter_mm: 8.0,
+        column_rule: Some(ColumnRuleSettings {
+            enabled: true,
+            width_pt: Some(2.0),
+            color: Some("#000000".into()),
+            inset_mm: Some(6.0),
+        }),
+        ..Default::default()
+    };
+    spread.elements = vec![CanvasElement::from(frame)].into();
+    let output =
+        export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &FontManager::new())
+            .unwrap();
+    let (width, _, pixels) = recto_export::render_pdf_page_rgba(output.bytes, 0, 1.0).unwrap();
+    let row = |y: f64| {
+        let start = (y * 72.0 / 25.4).round() as usize * width as usize * 4;
+        pixels[start..start + width as usize * 4].as_chunks::<4>().0
+    };
+    for x in [60.0_f64, 100.0] {
+        let x = (x * 72.0 / 25.4).round() as usize;
+        assert!(row(50.0)[x][0] < 128, "Missing column rule at {x}");
+        assert!(row(25.0)[x][0] > 200, "Column rule ignored its inset");
+    }
+}
+
+#[test]
+fn bottom_aligned_text_moves_down_in_the_exported_pdf() {
+    let mut state = make_rich_state();
+    let spread = &mut state.spreads[0];
+    let mut frame = TextElement {
+        id: "aligned".into(),
+        page_id: spread.pages[0].id.clone(),
+        x: 20.0,
+        y: 20.0,
+        width: 100.0,
+        height: 80.0,
+        text: "Alignment proof".into(),
+        ..Default::default()
+    };
+    let fonts = FontManager::with_system_fonts();
+    let mut ink_top = |frame: &TextElement| {
+        state.spreads[0].elements = vec![CanvasElement::from(frame.clone())].into();
+        let output =
+            export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &fonts).unwrap();
+        let (width, _, pixels) = recto_export::render_pdf_page_rgba(output.bytes, 0, 1.0).unwrap();
+        pixels
+            .chunks_exact(width as usize * 4)
+            .position(|row| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] > 128 && pixel[..3].iter().all(|&channel| channel < 96))
+            })
+            .unwrap()
+    };
+    let top = ink_top(&frame);
+    frame.vertical_align = Some("bottom".into());
+    let bottom = ink_top(&frame);
+    assert!(bottom > top + 150, "Top ink y={top}, bottom ink y={bottom}");
+}
+
+#[test]
+fn pdf_places_the_drop_cap_across_multiple_body_lines() {
+    use recto_export::render_pdf_page_rgba;
+
+    let mut state = make_rich_state();
+    state.spreads.truncate(1);
+    let spread = &mut state.spreads[0];
+    let mut frame = TextElement {
+        id: "opening".into(),
+        page_id: spread.pages[0].id.clone(),
+        x: 20.0,
+        y: 20.0,
+        width: 70.0,
+        height: 50.0,
+        font_size_pt: 12.0,
+        line_height: 1.2,
+        text: "T".into(),
+        ..Default::default()
+    };
+    let fonts = FontManager::with_system_fonts();
+    let mut ink_rows = |frame: &TextElement| {
+        state.spreads[0].elements = vec![CanvasElement::from(frame.clone())].into();
+        let output =
+            export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &fonts).unwrap();
+        let (width, _, pixels) = render_pdf_page_rgba(output.bytes, 0, 1.0).unwrap();
+        pixels
+            .chunks_exact(width as usize * 4)
+            .enumerate()
+            .filter_map(|(index, row)| {
+                row.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|pixel| pixel[3] > 128 && pixel[..3].iter().all(|&channel| channel < 96))
+                    .then_some(index)
+            })
+            .collect::<Vec<_>>()
+    };
+    let normal = ink_rows(&frame);
+    frame.drop_cap_lines = Some(3);
+    let cap = ink_rows(&frame);
+    assert!(!normal.is_empty());
+    assert!(cap.len() > 2 * normal.len());
+    assert!(cap.last().unwrap() > &(normal.last().unwrap() + 18));
+}
+
+#[test]
+fn epub_reading_order_is_independent_of_visual_stacking() {
+    let mut state = make_rich_state();
+    state.spreads.truncate(1);
+    let spread = &mut state.spreads[0];
+    spread.pages.truncate(1);
+    let page = &spread.pages[0];
+    let frame = |id: &str, text: &str, order, z_index| {
+        CanvasElement::from(TextElement {
+            id: id.into(),
+            page_id: page.id.clone(),
+            text: text.into(),
+            width: 120.0,
+            height: 40.0,
+            opacity: 1.0,
+            reading_order: Some(order),
+            z_index,
+            ..TextElement::default()
+        })
+    };
+    spread.elements = vec![
+        frame("below", "Alpha proof", 2, 10),
+        frame("above", "Bravo proof", 1, 20),
+    ]
+    .into();
+    let page_number = page.page_number;
+    for fixed_layout in [false, true] {
+        let options = EpubExportOptions {
+            fixed_layout,
+            strict: false,
+        };
+        let bytes = generate_epub_bytes(&state, &options, &FontManager::new()).unwrap();
+        let mut epub = ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let path = if fixed_layout {
+            format!("OEBPS/page-{page_number}.xhtml")
+        } else {
+            "OEBPS/chapter-1.xhtml".into()
+        };
+        let mut xhtml = String::new();
+        epub.by_name(&path)
+            .unwrap()
+            .read_to_string(&mut xhtml)
+            .unwrap();
+        let bravo = xhtml.find("Bravo").unwrap();
+        let alpha = xhtml.find("Alpha").unwrap();
+        assert!(bravo < alpha);
+        if fixed_layout {
+            assert!(xhtml[..bravo].contains("z-index:1;"));
+            assert!(xhtml[bravo..alpha].contains("z-index:0;"));
+        }
+    }
+}
+
+#[test]
 fn exports_valid_epub_flipbook_package_and_idml_roundtrip() {
     let state = make_rich_state();
     let fonts = FontManager::new();

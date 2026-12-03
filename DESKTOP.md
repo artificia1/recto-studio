@@ -1,6 +1,16 @@
 # Desktop installation
 
-## macOS
+## Rust edition (1.6.0 and later)
+
+Download the package for your platform from [GitHub Releases](https://github.com/artificia1/recto-studio/releases/latest).
+
+- On **Windows x64**, extract the portable ZIP and open **Recto Studio.exe**. Windows uses the native Direct3D renderer.
+- On **Linux x64**, extract the tarball and launch `recto-app` from the extracted folder. The app uses the system graphics stack.
+- Both packages include the standalone `recto` CLI. The editor runs without a browser engine or Node.js.
+
+Update the portable edition by extracting the new package into a separate folder. Open your existing `.recto` documents from the new app. The previous web-based installer’s update instructions apply to that edition.
+
+## macOS preview and web app
 
 **Safari web app.** On macOS Sonoma 14 or later, [open Recto in Safari](https://artificia1.github.io/recto-studio/)
 and choose **File → Add to Dock → Add**. Launch Recto from the Dock or Spotlight.
@@ -24,10 +34,10 @@ confirm. A managed Mac may restrict that option. For later preview versions,
 download the new DMG and replace the app in Applications.
 [Apple’s Gatekeeper guide](https://support.apple.com/en-us/102445)
 
-## Windows
+## Legacy Windows installer
 
 Download the Windows x64 setup program from:
-https://github.com/artificia1/recto-studio/releases/latest
+https://github.com/artificia1/recto-studio/releases/tag/v1.5.0
 
 Run the setup program, then open **Recto Studio** from the Start menu. No Node.js,
 npm, terminal commands, or local web server are needed. The installer uses your
@@ -61,7 +71,7 @@ This release is not code-signed. Windows may show a publisher or reputation
 warning. Download from the official repository and compare the SHA-256 checksum
 with `SHA256SUMS.txt` on the release page if you need to verify the file.
 
-## In-app updates
+## Legacy in-app updates
 
 Desktop builds with updater support offer **Check for updates** in the top bar.
 If a newer release is available, choose **Install update**. Recto downloads the
@@ -99,10 +109,10 @@ Windows publisher code signing. [Tauri updater documentation](https://v2.tauri.a
 
 The application does not yet register document file associations.
 
-## Linux packages
+## Legacy Linux packages
 
 Download an x64 `.deb` or AppImage from the
-[latest stable release](https://github.com/artificia1/recto-studio/releases/latest).
+[1.5.0 release](https://github.com/artificia1/recto-studio/releases/tag/v1.5.0).
 The manual `linux-artifacts.yml` workflow builds both packages on Ubuntu 22.04
 and attaches them to a draft. On a Linux checkout, install Tauri's native
 prerequisites and run `node scripts/build-linux.mjs`.

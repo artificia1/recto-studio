@@ -23,13 +23,13 @@ use recto_core::model::types::{
 };
 use recto_core::model::validation::{parse_project, validate_project_value};
 use recto_core::persistence::{
-    create_project_archive, persist_file, persist_file_with, read_project_archive_from_reader,
+    persist_file, persist_file_with, read_project_archive_from_reader, write_project_archive,
     RecoveryJournal,
 };
 use recto_core::preflight::{run_editor_preflight, run_frame_preflight, run_spread_preflight};
 use recto_core::references::publication_headings;
 use recto_core::scripting::run_user_script;
-use recto_core::story::{edit_story, plain_story, story_text};
+use recto_core::story::{apply_story_edit, edit_story, plain_story, story_text};
 use recto_core::templates::{create_template_spread, TEMPLATES};
 use recto_core::translation::{
     apply_xliff_exchange, translation_catalog, write_translation_exchange,
@@ -48,7 +48,7 @@ use recto_importers::psd::parse_psd_file;
 use recto_importers::scribus::parse_scribus_document;
 use recto_layout::barcodes::{generate_ean13_svg, generate_qr_svg};
 use recto_layout::equations::render_equation;
-use recto_layout::fonts::FontManager;
+use recto_layout::fonts::{encode_base64, FontManager, LoadedFont};
 
 use crate::canvas::{
     element_is_selectable, render_spread_pdf_proof_rgba, render_studio_canvas_png,
@@ -204,11 +204,209 @@ pub(crate) struct PreparedPublication {
     preflight_issues: Vec<PreflightIssue>,
     preflight_errors: usize,
     fonts: Option<PreparedFonts>,
+    composed_head: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TextFit {
+    Frame,
+    Copy,
+}
+
+pub(crate) struct TextFitRequest {
+    frame: TextElement,
+    spread: Spread,
+    settings: DocumentSettings,
+    paragraph_styles: Vec<recto_core::model::types::ParagraphStyle>,
+    character_styles: Vec<recto_core::model::types::CharacterStyle>,
+    fonts: Arc<FontManager>,
+}
+
+pub(crate) struct TextFitResult {
+    frame: TextElement,
+    message: String,
+}
+
+impl TextFitRequest {
+    pub(crate) fn solve(mut self, mode: TextFit) -> Result<TextFitResult, String> {
+        use recto_layout::{compose_footnotes, layout_story_paragraphs, StoryLayoutOptions};
+
+        let content = recto_core::references::content_of(&self.frame);
+        if story_text(&content).trim().is_empty() {
+            return Err("The text frame is empty.".into());
+        }
+        let settings = &self.settings;
+        let options = StoryLayoutOptions {
+            obstacles: self.spread.elements.as_slice(),
+            position_text: false,
+            baseline_grid: settings
+                .baseline_grid
+                .enabled
+                .then_some(&settings.baseline_grid),
+        };
+        let fits = |frame: &TextElement| {
+            let compose = |reserve| {
+                layout_story_paragraphs(
+                    &content.paragraphs,
+                    frame,
+                    &self.paragraph_styles,
+                    &self.character_styles,
+                    &self.fonts,
+                    reserve,
+                    &options,
+                )
+            };
+            let body = compose(0.0);
+            if body.overset {
+                return false;
+            }
+            if settings.footnotes.is_empty() {
+                return true;
+            }
+            let notes = compose_footnotes(
+                settings,
+                frame,
+                &content,
+                &body.lines,
+                &settings.footnotes,
+                &[],
+                &self.fonts,
+            );
+            !notes.overflow
+                && notes.carry.is_empty()
+                && (notes.reserved_height <= 0.0 || !compose(notes.reserved_height).overset)
+        };
+        let message = match mode {
+            TextFit::Frame => {
+                let mut low = 4.0;
+                let mut high = self.frame.height.clamp(low, 10_000.0);
+                self.frame.height = high;
+                while !fits(&self.frame) {
+                    low = high;
+                    high = (high * 2.0).min(10_000.0);
+                    if high == low {
+                        return Err("The text could not fit at the current frame width.".into());
+                    }
+                    self.frame.height = high;
+                }
+                while high - low > 0.1 {
+                    self.frame.height = (low + high) * 0.5;
+                    if fits(&self.frame) {
+                        high = self.frame.height;
+                    } else {
+                        low = self.frame.height;
+                    }
+                }
+                let verified_height = high;
+                self.frame.height = ((high + 0.25) * 10.0).ceil().min(100_000.0) / 10.0;
+                if !fits(&self.frame) {
+                    self.frame.height = verified_height;
+                }
+                format!("Fit frame to {:.1} mm high.", self.frame.height)
+            }
+            TextFit::Copy => {
+                if fits(&self.frame) {
+                    return Ok(TextFitResult {
+                        frame: self.frame,
+                        message: "The copy already fits.".into(),
+                    });
+                }
+                self.frame.letter_spacing_pt -=
+                    (0.20_f64).min((self.frame.letter_spacing_pt + 0.4).max(0.0));
+                if !fits(&self.frame) {
+                    self.frame.line_height -=
+                        (0.05_f64).min((self.frame.line_height - 1.15).max(0.0));
+                }
+                if !fits(&self.frame) {
+                    self.frame.font_size_pt -=
+                        (0.50_f64).min((self.frame.font_size_pt - 6.0).max(0.0));
+                }
+                if !fits(&self.frame) {
+                    return Err("Small type adjustments could not fit this story. Use Fit Frame to Content or continue it in another frame.".into());
+                }
+                "Copyfit applied. Frame dimensions and text are preserved.".into()
+            }
+        };
+        Ok(TextFitResult {
+            frame: self.frame,
+            message,
+        })
+    }
 }
 
 struct PreparedFonts {
     manager: Arc<FontManager>,
     definitions: egui::FontDefinitions,
+}
+
+pub(crate) struct ImportedFont {
+    asset: FontAsset,
+    font: LoadedFont,
+}
+
+impl ImportedFont {
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        use std::io::Read;
+        let file_name = path
+            .file_name()
+            .ok_or("Choose a font file.")?
+            .to_string_lossy()
+            .into_owned();
+        const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
+        let mut bytes = Vec::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err("Font files must be 64 MiB or smaller.".into());
+        }
+        if bytes.starts_with(b"ttcf") {
+            return Err("Choose an individual font face in TTF or OTF format.".into());
+        }
+        let mut font = LoadedFont::from_bytes(file_name.clone(), bytes, Default::default())?;
+        if font.permissions.no_embedding
+            || font.permissions.bitmap_only
+            || !font.permissions.editable
+        {
+            return Err(
+                "This font's embedding permissions do not allow saving it in an editable project."
+                    .into(),
+            );
+        }
+        let original = font.display_name().unwrap_or_else(|| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        let clean_name = original.replace(
+            |ch: char| ch.is_control() || matches!(ch, ',' | '"' | '\'' | '\\'),
+            " ",
+        );
+        let family: String = clean_name.trim().chars().take(200).collect();
+        font.family = if family.is_empty() {
+            "Imported Font".into()
+        } else {
+            family
+        };
+        let extension = if font.has_cff || font.has_cff2 {
+            "otf"
+        } else {
+            "ttf"
+        };
+        let file_name = format!(
+            "{}.{extension}",
+            path.file_stem().unwrap_or_default().to_string_lossy()
+        );
+        let asset = FontAsset {
+            family: font.family.clone(),
+            file_name,
+            data: encode_base64(&font.sfnt_bytes),
+            variations: None,
+        };
+        Ok(Self { asset, font })
+    }
 }
 
 impl PreparedPublication {
@@ -224,16 +422,53 @@ impl PreparedPublication {
             preflight_issues,
             preflight_errors,
             fonts: None,
+            composed_head: None,
         }
     }
 
     pub(crate) fn prepare_fonts(&mut self, current: &FontManager, system: &SystemFontBlobs) {
+        if self.fonts.is_some() {
+            return;
+        }
         let manager = Arc::new(current.snapshot());
         let definitions = prepare_editor_fonts(&self.state, system, &manager);
         self.fonts = Some(PreparedFonts {
             manager,
             definitions,
         });
+    }
+
+    fn from_manuscript(
+        state: ProjectState,
+        fonts: Arc<FontManager>,
+        system: &SystemFontBlobs,
+    ) -> Self {
+        let mut publication = Self::new(state);
+        publication.composed_head = publication
+            .state
+            .spreads
+            .first()
+            .and_then(|spread| spread.elements.first())
+            .and_then(|element| match element {
+                CanvasElement::Text(frame) if frame.next_frame_id.is_some() => {
+                    Some(frame.id.clone())
+                }
+                _ => None,
+            });
+        let definitions = build_egui_font_definitions(
+            system,
+            publication
+                .state
+                .embedded_fonts
+                .as_deref()
+                .unwrap_or_default(),
+            &fonts,
+        );
+        publication.fonts = Some(PreparedFonts {
+            manager: fonts,
+            definitions,
+        });
+        publication
     }
 }
 
@@ -243,7 +478,7 @@ fn prepare_editor_fonts(
     manager: &FontManager,
 ) -> egui::FontDefinitions {
     let embedded = state.embedded_fonts.as_deref().unwrap_or_default();
-    manager.restore_fonts(embedded);
+    manager.reset_document_fonts(embedded);
     build_egui_font_definitions(system, embedded, manager)
 }
 
@@ -457,13 +692,12 @@ fn write_project(state: &ProjectState, path: &Path) -> Result<u64, String> {
     let is_archive = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("rectoarchive"));
-    if is_archive {
-        let bytes = create_project_archive(state)?;
-        persist_file(path, &bytes, None)?;
-        return Ok(bytes.len() as u64);
-    }
     let mut length = 0;
     persist_file_with(path, None, |file| {
+        if is_archive {
+            length = write_project_archive(state, file)?;
+            return Ok(());
+        }
         use std::io::Write;
         let mut output = std::io::BufWriter::with_capacity(128 * 1024, file);
         serde_json::to_writer_pretty(&mut output, state).map_err(|error| error.to_string())?;
@@ -486,16 +720,19 @@ struct LoadedImageSource {
     format: String,
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 pub(crate) struct LinkedTextEdit {
     frames: Vec<LinkedFrameUpdate>,
     thread: Vec<(usize, usize)>,
     element_id: String,
+    head_id: String,
 }
 
 impl LinkedTextEdit {
     pub(crate) fn still_matches(&self, original: &ProjectState, live: &ProjectState) -> bool {
         original.paragraph_styles == live.paragraph_styles
             && original.character_styles == live.character_styles
+            && original.layers == live.layers
             && self.thread.iter().all(|&(spread, element)| {
                 let previous = &original.spreads[spread];
                 live.spreads.get(spread).is_some_and(|current| {
@@ -507,6 +744,7 @@ impl LinkedTextEdit {
     }
 }
 
+#[cfg_attr(test, derive(PartialEq))]
 struct LinkedFrameUpdate {
     spread: usize,
     element: usize,
@@ -545,6 +783,7 @@ pub struct StudioSession {
     pub canvas_revision: u64,
     pub(crate) document_generation: u64,
     pub(crate) layout_revision: u64,
+    linked_reflow_stamp: Option<(u64, u64, String)>,
     pub(crate) preserved_spread_layout: Option<(u64, usize)>,
 
     // Interactive dialog / panel buffers
@@ -628,6 +867,7 @@ impl StudioSession {
             status_message: "Pure-Rust GPU Studio ready.".into(),
             canvas_revision: 1,
             document_generation: 0,
+            linked_reflow_stamp: None,
             layout_revision: 1,
             preserved_spread_layout: None,
             find_query: String::new(),
@@ -691,6 +931,21 @@ impl StudioSession {
         self.state.selected_element_ids = self.selected_ids.clone();
     }
 
+    pub(crate) fn focus_selected_frame(&mut self, id: &str) {
+        match self.selected_ids.iter().position(|selected| selected == id) {
+            Some(0) => {}
+            Some(index) => {
+                self.selected_ids[..=index].rotate_right(1);
+                self.state.selected_element_id = Some(id.to_owned());
+                self.state
+                    .selected_element_ids
+                    .clone_from(&self.selected_ids);
+                self.snap_targets = None;
+            }
+            None => self.select_single(Some(id)),
+        }
+    }
+
     pub(crate) fn retain_selectable_frames(&mut self) {
         let active = self.state.spreads.get(self.state.active_spread_index);
         self.selected_ids.retain(|id| {
@@ -707,6 +962,211 @@ impl StudioSession {
             .clone_from(&self.selected_ids);
         self.snap_targets = None;
         self.active_guides.clear();
+    }
+
+    pub(crate) fn active_frame_layout_editable(&self, id: &str) -> bool {
+        self.active_spread().is_some_and(|spread| {
+            spread.elements.iter().any(|frame| {
+                frame.id() == id
+                    && crate::canvas::element_layout_editable(frame, &self.state.layers)
+            })
+        })
+    }
+
+    pub(crate) fn prepare_text_fit(&self, id: &str) -> Result<TextFitRequest, String> {
+        let spread = self
+            .active_spread()
+            .ok_or("Open a spread to fit a frame.")?;
+        let element = spread
+            .elements
+            .iter()
+            .find(|element| element.id() == id)
+            .ok_or("Select a text frame.")?;
+        let CanvasElement::Text(frame) = element else {
+            return Err("Select a text frame.".into());
+        };
+        if !crate::canvas::element_layout_editable(element, &self.state.layers) {
+            return Err("Unlock the frame before fitting text.".into());
+        }
+        if frame.prev_frame_id.is_some() || frame.next_frame_id.is_some() {
+            return Err("Fit commands apply to unthreaded frames.".into());
+        }
+        if !frame.height.is_finite() || !frame.width.is_finite() || frame.width <= 0.0 {
+            return Err("Set valid dimensions before fitting text.".into());
+        }
+        Ok(TextFitRequest {
+            frame: frame.as_ref().clone(),
+            spread: spread.clone(),
+            settings: self.state.settings.clone(),
+            paragraph_styles: self.state.paragraph_styles.clone(),
+            character_styles: self.state.character_styles.clone().unwrap_or_default(),
+            fonts: Arc::clone(&self.fonts),
+        })
+    }
+
+    pub(crate) fn apply_text_fit(&mut self, result: TextFitResult) -> Option<String> {
+        let id = result.frame.id.clone();
+        if !self.active_frame_layout_editable(&id) {
+            return None;
+        }
+        let CanvasElement::Text(current) = self
+            .active_spread_mut()?
+            .elements
+            .iter_mut()
+            .find(|element| element.id() == id)?
+        else {
+            return None;
+        };
+        let changed = **current != result.frame;
+        if changed {
+            **current = result.frame;
+            self.layout_revision += 1;
+            self.record_frame_change(result.message);
+            self.refresh_frame_preflight(&id);
+            Some(id)
+        } else {
+            self.status_message = result.message;
+            None
+        }
+    }
+
+    pub(crate) fn set_frame_lock(&mut self, id: &str, lock: crate::canvas::FrameLock) {
+        let Some(element) = self.active_spread_mut().and_then(|spread| {
+            spread
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == id)
+        }) else {
+            return;
+        };
+        if crate::canvas::FrameLock::of(element) == lock {
+            return;
+        }
+        lock.apply(element);
+        self.retain_selectable_frames();
+        self.record_frame_change("Updated frame protection.");
+    }
+
+    pub(crate) fn set_frame_reading_order(&mut self, id: &str, value: Option<u32>) {
+        let layers = &self.state.layers;
+        let Some(element) = self
+            .state
+            .spreads
+            .get_mut(self.state.active_spread_index)
+            .and_then(|spread| {
+                spread
+                    .elements
+                    .iter_mut()
+                    .find(|element| element.id() == id)
+            })
+            .filter(|element| crate::canvas::element_layout_editable(element, layers))
+        else {
+            return;
+        };
+        let order = match element {
+            CanvasElement::Text(frame) => &mut frame.reading_order,
+            CanvasElement::Image(frame) => &mut frame.reading_order,
+            CanvasElement::Shape(frame) => &mut frame.reading_order,
+            CanvasElement::Path(frame) => &mut frame.reading_order,
+            CanvasElement::Table(frame) => &mut frame.reading_order,
+        };
+        if *order != value {
+            *order = value;
+            self.commit_frame_metadata("Updated EPUB reading order.");
+        }
+    }
+
+    pub(crate) fn apply_frame_paragraph_style(
+        &mut self,
+        id: &str,
+        style: Option<String>,
+    ) -> Result<(), String> {
+        if !self.active_frame_layout_editable(id) {
+            return Err("Unlock the frame before applying a style.".into());
+        }
+        let Some(CanvasElement::Text(frame)) = self.active_spread_mut().and_then(|spread| {
+            spread
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == id)
+        }) else {
+            return Err("Select a text frame to apply a paragraph style.".into());
+        };
+        if frame.prev_frame_id.is_some() || frame.next_frame_id.is_some() {
+            return Err("Apply a paragraph style to threaded text in Story Editor.".into());
+        }
+        let mut content = recto_core::references::content_of(frame);
+        if frame.paragraph_style_id == style
+            && content
+                .paragraphs
+                .iter()
+                .all(|paragraph| paragraph.style_id == style)
+        {
+            return Ok(());
+        }
+        for paragraph in &mut content.paragraphs {
+            paragraph.style_id.clone_from(&style);
+        }
+        frame.paragraph_style_id = style;
+        frame.story_content = Some(content.clone());
+        frame.text_content = Some(content);
+        self.commit_frame_typography("Updated paragraph style.");
+        Ok(())
+    }
+
+    pub(crate) fn arrange_frame(&mut self, id: &str, front: bool) {
+        use crate::canvas::{element_layout_editable, element_z_index};
+
+        let layers = &self.state.layers;
+        let Some(spread) = self.state.spreads.get_mut(self.state.active_spread_index) else {
+            return;
+        };
+        let Some(index) = spread
+            .elements
+            .iter()
+            .position(|element| element.id() == id)
+        else {
+            return;
+        };
+        if !element_layout_editable(&spread.elements[index], layers) {
+            return;
+        }
+        // Stable z-order sorting uses storage order to break ties. Move to the
+        // corresponding end as well, including at the integer boundary.
+        let last = spread.elements.len() - 1;
+        let boundary = if front { last } else { 0 };
+        let first_z = element_z_index(&spread.elements[index]);
+        let target_z = spread
+            .elements
+            .iter()
+            .map(element_z_index)
+            .fold(
+                first_z,
+                |z, other| {
+                    if front {
+                        z.max(other)
+                    } else {
+                        z.min(other)
+                    }
+                },
+            );
+        if target_z == first_z && boundary == index {
+            return;
+        }
+        let mut element = spread.elements.remove(index);
+        match &mut element {
+            CanvasElement::Text(frame) => frame.z_index = target_z,
+            CanvasElement::Image(frame) => frame.z_index = target_z,
+            CanvasElement::Shape(frame) => frame.z_index = target_z,
+            CanvasElement::Path(frame) => frame.z_index = target_z,
+            CanvasElement::Table(frame) => frame.z_index = target_z,
+        }
+        spread.elements.insert(boundary, element);
+        self.record_frame_change(if front {
+            "Brought frame to front."
+        } else {
+            "Sent frame to back."
+        });
     }
 
     pub(crate) fn invalidate_layout(&mut self) {
@@ -734,6 +1194,7 @@ impl StudioSession {
         // Editor preflight checks physical frame data. Layer flags don't
         // affect those findings, so reuse both the findings and spread snapshots.
         self.canvas_revision += 1;
+        self.layout_revision += 1;
         self.commit_frame_metadata("Updated layer settings.");
     }
 
@@ -758,17 +1219,94 @@ impl StudioSession {
     }
 
     pub(crate) fn commit_frame_typography(&mut self, msg: impl Into<String>) {
-        self.layout_revision += 1;
-        self.commit_frame_geometry(msg);
+        self.commit_frame_layout_edit(msg, true);
     }
 
     pub(crate) fn commit_frame_geometry(&mut self, msg: impl Into<String>) {
+        self.commit_frame_layout_edit(msg, false);
+    }
+
+    pub(crate) fn commit_frame_opacity(&mut self) {
+        if let Some(id) = self.first_selected_id().map(str::to_owned) {
+            self.commit_frame_appearance(&id, "Updated opacity.");
+        }
+    }
+
+    pub(crate) fn commit_frame_appearance(&mut self, id: &str, message: &str) {
+        let previous_revision = self.canvas_revision;
+        self.record_frame_change(message);
+        // Paint-only edits preserve line breaks. Advance a current stamp
+        // without reviving one invalidated by an earlier layout edit.
+        if let Some((revision, _, _)) = &mut self.linked_reflow_stamp {
+            if *revision == previous_revision {
+                *revision = self.canvas_revision;
+            }
+        }
+        self.refresh_frame_preflight(id);
+    }
+
+    pub(crate) fn set_frame_blend(&mut self, id: &str, blend: Option<String>) {
+        if !self.active_frame_layout_editable(id) {
+            return;
+        }
+        let Some(element) = self.active_spread_mut().and_then(|spread| {
+            spread
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == id)
+        }) else {
+            return;
+        };
+        let mode = match element {
+            CanvasElement::Text(frame) => &mut frame.blend_mode,
+            CanvasElement::Image(frame) => &mut frame.blend_mode,
+            CanvasElement::Shape(frame) => &mut frame.blend_mode,
+            CanvasElement::Path(frame) => &mut frame.blend_mode,
+            CanvasElement::Table(frame) => &mut frame.blend_mode,
+        };
+        if *mode != blend {
+            *mode = blend;
+            self.commit_frame_appearance(id, "Updated object blend.");
+        }
+    }
+
+    pub(crate) fn commit_footnote_style(&mut self) {
+        self.invalidate_layout();
+        self.commit_frame_metadata("Updated footnote style.");
+    }
+
+    fn commit_frame_layout_edit(&mut self, msg: impl Into<String>, typography: bool) {
+        if typography || self.selected_text_can_snap() || self.active_spread_has_wrap() {
+            self.layout_revision += 1;
+        }
         self.record_frame_change(msg);
         if let Some(id) = self.first_selected_id().map(str::to_owned) {
             self.refresh_frame_preflight(&id);
         } else {
             self.refresh_active_spread_preflight();
         }
+    }
+
+    fn selected_text_can_snap(&self) -> bool {
+        self.state.settings.baseline_grid.enabled
+            && self.first_selected_id().is_some_and(|id| {
+                self.active_spread().is_some_and(|spread| {
+                    spread.elements.iter().any(|element| matches!(element, CanvasElement::Text(frame)
+                        if frame.id == id && (frame.snap_to_baseline == Some(true)
+                            || self.state.paragraph_styles.iter().any(|style| style.snap_to_baseline))))
+                })
+            })
+    }
+
+    fn active_spread_has_wrap(&self) -> bool {
+        self.active_spread().is_some_and(|spread| {
+            spread.elements.iter().any(crate::canvas::has_text_wrap)
+                || self
+                    .state
+                    .master_spreads
+                    .iter()
+                    .any(|master| master.elements.iter().any(crate::canvas::has_text_wrap))
+        })
     }
 
     fn refresh_frame_preflight(&mut self, frame_id: &str) {
@@ -881,7 +1419,7 @@ impl StudioSession {
                     .any(|element| element.id() == id && matches!(element, CanvasElement::Image(_)))
             })
         });
-        if moved_image {
+        if moved_image || self.selected_text_can_snap() || self.active_spread_has_wrap() {
             self.commit_frame_geometry(msg);
         } else {
             self.record_frame_change(msg);
@@ -967,6 +1505,9 @@ impl StudioSession {
     }
 
     pub fn relink_active_image(&mut self, id: &str, path: &Path) -> Result<(), String> {
+        if !self.active_frame_layout_editable(id) {
+            return Err("Unlock the image frame before replacing its artwork.".into());
+        }
         let loaded = Self::load_image_source_info(path)?;
         let Some(CanvasElement::Image(image)) = self.active_spread_mut().and_then(|spread| {
             spread
@@ -979,6 +1520,7 @@ impl StudioSession {
         image.src = loaded.src.into();
         image.proxy_src = None;
         image.asset_id = None;
+        image.alpha_contour = None;
         image.original_width = loaded.width;
         image.original_height = loaded.height;
         image.actual_dpi = None;
@@ -1058,8 +1600,40 @@ impl StudioSession {
     }
 
     pub fn sync_fonts_after_state_load(&mut self) {
-        self.font_defs = prepare_editor_fonts(&self.state, &self.system_fonts, &self.fonts);
+        let manager = Arc::new(self.fonts.snapshot());
+        self.font_defs = prepare_editor_fonts(&self.state, &self.system_fonts, &manager);
+        self.fonts = manager;
         self.fonts_dirty = true;
+    }
+
+    pub(crate) fn add_document_font(&mut self, mut imported: ImportedFont) {
+        let embedded = self.state.embedded_fonts.get_or_insert_with(Vec::new);
+        if let Some(existing) = embedded.iter().find(|asset| {
+            asset.file_name == imported.asset.file_name && asset.data == imported.asset.data
+        }) {
+            self.status_message =
+                format!("{} is already available in this document.", existing.family);
+            return;
+        }
+        let base = imported.asset.family.clone();
+        let mut suffix = 2;
+        while embedded
+            .iter()
+            .any(|asset| asset.family.eq_ignore_ascii_case(&imported.asset.family))
+            || self.fonts.has_exact_family(&imported.asset.family)
+        {
+            imported.asset.family = format!("{base} ({suffix})");
+            suffix += 1;
+        }
+        let family = imported.asset.family.clone();
+        imported.font.family.clone_from(&family);
+        let manager = Arc::new(self.fonts.snapshot());
+        manager.register_loaded_font(imported.font);
+        embedded.push(imported.asset);
+        self.font_defs = build_egui_font_definitions(&self.system_fonts, embedded, &manager);
+        self.fonts = manager;
+        self.fonts_dirty = true;
+        self.record_document_change(format!("Imported {family}. Choose it under Typeface."));
     }
 
     pub fn undo(&mut self) -> bool {
@@ -1202,6 +1776,9 @@ impl StudioSession {
         self.preflight_issues = publication.preflight_issues;
         self.preflight_errors = publication.preflight_errors;
         self.invalidate_layout();
+        self.linked_reflow_stamp = publication
+            .composed_head
+            .map(|head| (self.canvas_revision, self.fonts.generation(), head));
         self.status_message = msg.into();
     }
 
@@ -1302,8 +1879,9 @@ impl StudioSession {
         path: &Path,
         settings: DocumentSettings,
         embedded_fonts: Option<Vec<FontAsset>>,
-        fonts: &FontManager,
-    ) -> Result<(ProjectState, String), String> {
+        fonts: Arc<FontManager>,
+        system: &SystemFontBlobs,
+    ) -> Result<(PreparedPublication, String), String> {
         use std::io::Read;
         const LIMIT: u64 = 16 * 1024 * 1024;
         let ext = path
@@ -1407,12 +1985,12 @@ impl StudioSession {
             &mut book,
             &ingested.content,
             &font_family,
-            fonts,
+            &fonts,
             500,
         )?;
         let pages = book.spreads.len();
         Ok((
-            book,
+            PreparedPublication::from_manuscript(book, fonts, system),
             format!("Imported {fname} into {pages} editable pages."),
         ))
     }
@@ -1423,9 +2001,10 @@ impl StudioSession {
                 path,
                 self.state.settings.clone(),
                 self.state.embedded_fonts.clone(),
-                &self.fonts,
+                Arc::clone(&self.fonts),
+                &self.system_fonts,
             )?;
-            self.replace_state(book, None, message);
+            self.replace_prepared_publication(book, None, message);
             return Ok(());
         }
         let ext = path
@@ -1969,6 +2548,7 @@ impl StudioSession {
             columns: 1,
             column_gutter_mm: 5.0,
             paragraph_style_id: Some("style-body".into()),
+            drop_cap_lines: Some(0),
             ..Default::default()
         }));
         if let Some(sp) = self.active_spread_mut() {
@@ -2220,7 +2800,34 @@ impl StudioSession {
         abs_y_mm: f64,
         snap: bool,
     ) -> Option<bool> {
-        let sel_id = self.first_selected_id()?.to_owned();
+        let sp_idx = self.state.active_spread_index;
+        let (index, (x, y)) = self.resolve_frame_move(abs_x_mm, abs_y_mm, snap)?;
+        let current = &self.state.spreads[sp_idx].elements[index];
+        if (x, y) == (current.x(), current.y()) {
+            return Some(false);
+        }
+        set_element_bounds(
+            &mut self.state.spreads[sp_idx].elements[index],
+            x,
+            y,
+            None,
+            None,
+        );
+        Some(true)
+    }
+
+    pub(crate) fn preview_frame_move(&mut self, x: f64, y: f64, snap: bool) -> Option<(f64, f64)> {
+        self.resolve_frame_move(x, y, snap)
+            .map(|(_, position)| position)
+    }
+
+    fn resolve_frame_move(
+        &mut self,
+        abs_x_mm: f64,
+        abs_y_mm: f64,
+        snap: bool,
+    ) -> Option<(usize, (f64, f64))> {
+        let sel_id = self.first_selected_id()?;
         let sp_idx = self.state.active_spread_index;
         let spread = self.state.spreads.get(sp_idx)?;
         let (element_index, el) = spread
@@ -2228,6 +2835,9 @@ impl StudioSession {
             .iter()
             .enumerate()
             .find(|(_, e)| e.id() == sel_id)?;
+        if !crate::canvas::element_layout_editable(el, &self.state.layers) {
+            return None;
+        }
         let page_x =
             crate::canvas::page_offset_mm(spread, self.state.settings.width_mm, el.page_id());
         let (nx, ny, guides) = if snap {
@@ -2263,12 +2873,7 @@ impl StudioSession {
             (abs_x_mm, abs_y_mm, Vec::new())
         };
         self.active_guides = guides;
-        if (nx, ny) == (el.x(), el.y()) {
-            return Some(false);
-        }
-        let element = &mut self.state.spreads[sp_idx].elements[element_index];
-        set_element_bounds(element, nx, ny, None, None);
-        Some(true)
+        Some((element_index, (nx, ny)))
     }
 
     pub fn resize_selected_live_mm(&mut self, nx: f64, ny: f64, nw: f64, nh: f64) -> bool {
@@ -2282,6 +2887,9 @@ impl StudioSession {
                 .enumerate()
                 .find(|(_, e)| e.id() == sel_id)
         }) {
+            if !crate::canvas::element_layout_editable(element, &self.state.layers) {
+                return false;
+            }
             // Editing one field must preserve imported dimensions in the others.
             let width = (nw != element.width()).then_some(nw.max(4.0));
             let height = (nh != element.height()).then_some(nh.max(4.0));
@@ -2364,6 +2972,14 @@ impl StudioSession {
         };
         let (from, source) = locate(source_id).ok_or("The source text frame was removed.")?;
         let (to, destination) = locate(destination_id).ok_or("Select a text frame.")?;
+        for (spread, element) in [from, to] {
+            if !crate::canvas::element_layout_editable(
+                &self.state.spreads[spread].elements[element],
+                &self.state.layers,
+            ) {
+                return Err("Unlock both frames before changing the thread.".into());
+            }
+        }
         if source.prev_frame_id.is_some()
             || source.next_frame_id.is_some()
             || destination.prev_frame_id.is_some()
@@ -2420,6 +3036,81 @@ impl StudioSession {
         self.edit_text_content(element_id, new_text).map(|_| ())
     }
 
+    pub(crate) fn append_footnote(&mut self, frame_id: &str, text: &str) -> Result<(), String> {
+        use recto_core::model::types::{Footnote, StoryParagraph};
+        if text.trim().is_empty() {
+            return Err("Enter the footnote text.".into());
+        }
+        if !self.active_frame_layout_editable(frame_id) {
+            return Err("Unlock the frame before adding a footnote.".into());
+        }
+        let mut note_number = self
+            .state
+            .settings
+            .footnotes
+            .iter()
+            .map(|note| note.number)
+            .max()
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or("No more footnote numbers are available.")?;
+        let mut note_id = format!("editor-note-{note_number}");
+        while self
+            .state
+            .settings
+            .footnotes
+            .iter()
+            .any(|note| note.id == note_id)
+        {
+            note_number = note_number
+                .checked_add(1)
+                .ok_or("No more footnote numbers are available.")?;
+            note_id = format!("editor-note-{note_number}");
+        }
+        let Some(CanvasElement::Text(frame)) = self.active_spread_mut().and_then(|spread| {
+            spread
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == frame_id)
+        }) else {
+            return Err("Select a text frame to insert a footnote.".into());
+        };
+        if frame.prev_frame_id.is_some() || frame.next_frame_id.is_some() {
+            return Err("Footnote insertion currently requires an unthreaded text frame.".into());
+        }
+        let mut content = recto_core::references::content_of(frame);
+        if content.paragraphs.is_empty() {
+            content.paragraphs.push(StoryParagraph::default());
+        }
+        let mut run = content
+            .paragraphs
+            .last()
+            .and_then(|paragraph| paragraph.runs.last())
+            .cloned()
+            .unwrap_or_default();
+        run.text = note_number.to_string();
+        run.note_id = Some(note_id.clone());
+        run.index_id = None;
+        run.reference = None;
+        content.paragraphs.last_mut().unwrap().runs.push(run);
+        frame.text = recto_core::story::story_text(&content);
+        frame.raw_story_text = frame.raw_story_text.as_ref().map(|_| frame.text.clone());
+        frame.text_content = Some(content.clone());
+        frame.story_content = Some(content);
+        let page_id = frame.page_id.clone();
+        self.state.settings.footnotes.push(Footnote {
+            kind: Some("footnote".into()),
+            anchor_version: Some(1),
+            id: note_id,
+            number: note_number,
+            text: text.trim().into(),
+            element_id: Some(frame_id.into()),
+            page_id: Some(page_id),
+        });
+        self.commit_active_spread("Inserted footnote.");
+        Ok(())
+    }
+
     /// Returns whether only one frame on the active spread changed.
     pub(crate) fn edit_text_content(
         &mut self,
@@ -2462,6 +3153,12 @@ impl StudioSession {
         else {
             return Err(format!("Text element {element_id} not found."));
         };
+        if !element_is_selectable(
+            &self.state.spreads[spread_index].elements[element_index],
+            &self.state.layers,
+        ) {
+            return Err("Unlock the text frame before editing its story.".into());
+        }
         if selected.text == new_text {
             return Ok(false);
         }
@@ -2485,8 +3182,13 @@ impl StudioSession {
                 return Ok(true);
             }
         } else {
-            let edit =
-                Self::prepare_linked_text_edit(&self.state, &self.fonts, element_id, new_text)?;
+            let edit = Self::prepare_linked_text_edit(
+                &self.state,
+                &self.fonts,
+                element_id,
+                new_text,
+                self.validated_linked_head(),
+            )?;
             self.apply_linked_text_edit(edit);
             return Ok(false);
         }
@@ -2494,11 +3196,21 @@ impl StudioSession {
         Ok(false)
     }
 
+    pub(crate) fn validated_linked_head(&self) -> Option<&str> {
+        self.linked_reflow_stamp
+            .as_ref()
+            .filter(|(revision, fonts, _)| {
+                *revision == self.canvas_revision && *fonts == self.fonts.generation()
+            })
+            .map(|(_, _, head)| head.as_str())
+    }
+
     pub(crate) fn prepare_linked_text_edit(
         state: &ProjectState,
         fonts: &FontManager,
         element_id: &str,
         new_text: &str,
+        validated_head: Option<&str>,
     ) -> Result<LinkedTextEdit, String> {
         let selected = state
             .spreads
@@ -2533,10 +3245,20 @@ impl StudioSession {
                 .ok_or("The previous story frame is missing.")?
                 .2;
         }
-        let original = recto_core::references::content_of(head);
-        let mut updated = story_text(&original);
-        let edit = recto_core::layout::manuscript::manuscript_edit_range(&selected.text, new_text)
-            .ok_or("The story has no edit to apply.")?;
+        let original = head
+            .story_content
+            .as_ref()
+            .or(head.text_content.as_ref())
+            .map(std::borrow::Cow::Borrowed)
+            .unwrap_or_else(|| std::borrow::Cow::Owned(recto_core::references::content_of(head)));
+        let normalized = if new_text.contains('\r') {
+            std::borrow::Cow::Owned(new_text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(new_text)
+        };
+        let mut edit =
+            recto_core::layout::manuscript::manuscript_edit_range(&selected.text, &normalized)
+                .ok_or("The story has no edit to apply.")?;
         let first_char = start
             .checked_add(edit.start)
             .ok_or("Invalid story range.")?;
@@ -2544,20 +3266,18 @@ impl StudioSession {
         if last_char > end {
             return Err("The selected frame no longer matches its stored story range.".into());
         }
-        let mut boundaries = updated
-            .char_indices()
-            .map(|(index, _)| index)
-            .chain(std::iter::once(updated.len()));
-        let first = boundaries.nth(first_char).ok_or("Invalid story range.")?;
-        let last = if last_char == first_char {
-            first
+        let original_index = recto_layout::story_layout::StoryParagraphIndex::new(&original);
+        if last_char > original_index.len() {
+            return Err("Invalid story range.".into());
+        }
+        let reuse_before = if validated_head == Some(head.id.as_str()) {
+            original_index.reflow_lookbehind_start(first_char)
         } else {
-            boundaries
-                .nth(last_char - first_char - 1)
-                .ok_or("Invalid story range.")?
+            0
         };
-        updated.replace_range(first..last, &edit.replacement);
-        let story = edit_story(&original, &updated);
+        edit.start = first_char;
+        edit.end = last_char;
+        let story = apply_story_edit(&original, edit);
         let mut thread = Vec::new();
         let mut locations = Vec::new();
         let mut next = Some(head.id.as_str());
@@ -2569,25 +3289,46 @@ impl StudioSession {
             let &(si, ei, frame) = frame_index
                 .get(id)
                 .ok_or("A linked story frame is missing.")?;
+            if !element_is_selectable(&state.spreads[si].elements[ei], &state.layers) {
+                return Err("Unlock the entire text thread before editing its story.".into());
+            }
             locations.push((si, ei));
             // Reflow reads geometry and styles from each frame.
             thread.push(frame);
             next = frame.next_frame_id.as_deref();
         }
         let paragraphs = recto_layout::story_layout::StoryParagraphIndex::new(&story);
-        let layout = paragraphs.reflow_ranges(
-            &thread,
+        let mut prefix_end = 0;
+        let mut prefix = Vec::new();
+        for frame in &thread {
+            let Some((start, end)) = frame.story_start.zip(frame.story_end) else {
+                break;
+            };
+            if start != prefix_end || end <= start || end >= reuse_before {
+                break;
+            }
+            prefix.push(start..end);
+            prefix_end = end;
+        }
+        let reused = prefix.len();
+        let layout = paragraphs.reflow_ranges_from(
+            prefix_end,
+            &thread[reused..],
             &state.paragraph_styles,
             state.character_styles.as_deref().unwrap_or(&[]),
             fonts,
         );
-        let last_frame = layout.len().saturating_sub(1);
-        let story_end = updated.chars().count();
-        let frames = layout
+        let last_frame = thread.len().saturating_sub(1);
+        let story_end = paragraphs.len();
+        let mut frames: Vec<_> = prefix
             .into_iter()
+            .chain(layout)
             .zip(locations.iter().copied())
             .enumerate()
             .filter_map(|(index, (layout, (si, ei)))| {
+                if index != 0 && index < reused {
+                    return None;
+                }
                 // Keep the tail's unplaced text so overset stays editable and visible to preflight.
                 let end = if index == last_frame {
                     story_end
@@ -2616,14 +3357,18 @@ impl StudioSession {
                     range: layout.start..end,
                     text,
                     slice,
-                    source: (index == 0).then(|| (updated.clone(), story.clone())),
+                    source: None,
                 })
             })
             .collect();
+        if let Some(head) = frames.first_mut() {
+            head.source = Some((story_text(&story), story));
+        }
         Ok(LinkedTextEdit {
             frames,
             thread: locations,
             element_id: element_id.to_owned(),
+            head_id: head.id.clone(),
         })
     }
 
@@ -2650,6 +3395,8 @@ impl StudioSession {
         changed.sort_unstable();
         changed.dedup();
         self.record_document_change(format!("Updated text in {}.", edit.element_id));
+        self.linked_reflow_stamp =
+            Some((self.canvas_revision, self.fonts.generation(), edit.head_id));
         let active = self.state.active_spread_index;
         self.preserved_spread_layout = changed
             .binary_search(&active)
@@ -2663,10 +3410,14 @@ impl StudioSession {
             return 0;
         }
         let ids = self.selected_ids.clone();
+        let layers = &self.state.layers;
         let mut removed = 0usize;
-        if let Some(sp) = self.active_spread_mut() {
+        if let Some(sp) = self.state.spreads.get_mut(self.state.active_spread_index) {
             let before = sp.elements.len();
-            sp.elements.retain(|el| !ids.iter().any(|id| id == el.id()));
+            sp.elements.retain(|el| {
+                !ids.iter().any(|id| id == el.id())
+                    || !crate::canvas::element_layout_editable(el, layers)
+            });
             removed = before - sp.elements.len();
         }
         if removed > 0 {
@@ -2688,6 +3439,9 @@ impl StudioSession {
         let mut count = 0usize;
         for sp in &mut self.state.spreads {
             for el in &mut sp.elements {
+                if !element_is_selectable(el, &self.state.layers) {
+                    continue;
+                }
                 if let CanvasElement::Text(t) = el {
                     let current = t.text.clone();
                     let updated = if case_sensitive {
@@ -3030,6 +3784,9 @@ impl StudioSession {
         let Some(id) = self.first_selected_id().map(str::to_string) else {
             return;
         };
+        if !self.active_frame_layout_editable(&id) {
+            return;
+        }
         let sp_idx = self.state.active_spread_index;
         if let Some(el) = self
             .state
@@ -3267,6 +4024,197 @@ mod history_tests {
     }
 
     #[test]
+    fn fit_frame_preserves_all_copy_and_uses_both_columns() {
+        let mut studio = StudioSession::default();
+        let copy = [
+            "An opening paragraph for a small editorial layout.",
+            "Several words and longer phrases fill the second paragraph.",
+            "The final sentence must remain visible after fitting.",
+        ]
+        .join("\n\n")
+        .repeat(4);
+        let id = studio
+            .add_text_frame(12.0, 22.0, 100.0, 12.0, &copy)
+            .unwrap();
+        let CanvasElement::Text(frame) = studio
+            .active_spread_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find(|element| element.id() == id)
+            .unwrap()
+        else {
+            panic!("expected a text frame");
+        };
+        frame.columns = 2;
+        frame.column_gutter_mm = 6.0;
+        studio.commit_frame_typography("Set two columns.");
+        let result = studio
+            .prepare_text_fit(&id)
+            .unwrap()
+            .solve(TextFit::Frame)
+            .unwrap();
+        let fitted = result.frame.clone();
+        assert!(fitted.height > 12.0);
+        assert_eq!((fitted.width, fitted.x, fitted.y), (100.0, 12.0, 22.0));
+        assert_eq!(fitted.text, copy);
+        let content = recto_core::references::content_of(&fitted);
+        let layout = recto_layout::layout_story_paragraphs(
+            &content.paragraphs,
+            &fitted,
+            &studio.state.paragraph_styles,
+            studio.state.character_styles.as_deref().unwrap_or_default(),
+            &studio.fonts,
+            0.0,
+            &recto_layout::StoryLayoutOptions {
+                baseline_grid: Some(&studio.state.settings.baseline_grid),
+                ..Default::default()
+            },
+        );
+        assert!(!layout.overset);
+        assert!(layout.lines.iter().any(|line| line.column == 1));
+        assert_eq!(studio.apply_text_fit(result).as_deref(), Some(id.as_str()));
+        let copyfit = studio
+            .prepare_text_fit(&id)
+            .unwrap()
+            .solve(TextFit::Copy)
+            .unwrap();
+        assert_eq!(copyfit.frame, fitted);
+        assert!(studio.undo());
+        assert_eq!(
+            studio
+                .active_spread()
+                .unwrap()
+                .elements
+                .iter()
+                .find(|element| element.id() == id)
+                .unwrap()
+                .height(),
+            12.0
+        );
+    }
+
+    #[test]
+    fn imported_opentype_font_is_undoable_and_survives_archive_round_trip() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../recto-export/tests/fixtures/fonts/SourceSansPro-Regular.otf");
+        let mut studio = StudioSession::default();
+        let imported = ImportedFont::read(&path).unwrap();
+        assert!(imported.font.has_cff);
+        studio.add_document_font(imported);
+        let assets = studio.state.embedded_fonts.as_ref().unwrap();
+        let family = assets.last().unwrap().family.clone();
+        assert!(family.contains("Source Sans"), "{family}");
+        assert!(studio.fonts.has_exact_family(&family));
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("fonts.recto");
+        studio.save_project_path(&archive).unwrap();
+        assert!(studio.undo());
+        assert!(!studio.fonts.has_exact_family(&family));
+        assert!(studio.redo());
+        assert!(studio.fonts.has_exact_family(&family));
+        studio.open_project_path(&archive).unwrap();
+        assert!(studio.fonts.has_exact_family(&family));
+        assert!(studio
+            .font_defs
+            .families
+            .contains_key(&egui::FontFamily::Name(family.to_ascii_lowercase().into())));
+    }
+
+    #[test]
+    fn footnote_insertion_keeps_the_marker_and_body_in_one_undo_step() {
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        studio.append_footnote(&id, "The source details.").unwrap();
+        let note = &studio.state.settings.footnotes[0];
+        let CanvasElement::Text(frame) = studio
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|element| element.id() == id)
+            .unwrap()
+        else {
+            panic!("expected text frame")
+        };
+        let content = recto_core::references::content_of(frame);
+        assert_eq!(
+            content.paragraphs[0]
+                .runs
+                .last()
+                .unwrap()
+                .note_id
+                .as_deref(),
+            Some(note.id.as_str())
+        );
+        assert_eq!(frame.text, "A source1");
+        assert_eq!(note.text, "The source details.");
+        assert!(studio.undo());
+        assert!(studio.state.settings.footnotes.is_empty());
+        assert!(studio.redo());
+        assert_eq!(studio.state.settings.footnotes.len(), 1);
+    }
+
+    #[test]
+    fn frame_protection_distinguishes_layout_from_copy() {
+        use crate::canvas::FrameLock;
+        let mut studio = StudioSession::default();
+        let id = studio
+            .add_text_frame(12.0, 22.0, 80.0, 40.0, "Original")
+            .unwrap();
+        studio.set_frame_lock(&id, FrameLock::Editorial);
+        let exported = recto_core::references::reading_entries(&studio.state);
+        assert!(exported.iter().any(|entry| entry.element.id() == id));
+        assert_eq!(studio.first_selected_id(), Some(id.as_str()));
+        assert!(!studio.move_selected_live_mm(32.0, 22.0, false));
+        assert!(!studio.resize_selected_live_mm(12.0, 22.0, 100.0, 40.0));
+        assert_eq!(studio.delete_selected(), 0);
+        studio.edit_element_text(&id, "Revised").unwrap();
+        studio.set_frame_lock(&id, FrameLock::Full);
+        assert!(studio.first_selected_id().is_none());
+        assert!(studio.edit_element_text(&id, "Blocked").is_err());
+        assert_eq!(studio.find_and_replace("Revised", "Blocked", true), 0);
+        assert!(studio.undo());
+        studio.edit_element_text(&id, "Editorial copy").unwrap();
+        studio.set_frame_lock(&id, FrameLock::Unlocked);
+        studio.select_single(Some(&id));
+        assert!(studio.move_selected_live_mm(32.0, 22.0, false));
+    }
+
+    #[test]
+    fn frame_stacking_changes_depth_and_undo_restores_order() {
+        let mut studio = StudioSession::default();
+        let first = studio
+            .add_text_frame(12.0, 22.0, 80.0, 40.0, "First")
+            .unwrap();
+        let second = studio
+            .add_text_frame(12.0, 22.0, 80.0, 40.0, "Second")
+            .unwrap();
+        let relative_order = |studio: &StudioSession| {
+            let elements = &studio.active_spread().unwrap().elements;
+            let key = |id: &str| {
+                elements
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, el)| {
+                        (el.id() == id).then(|| (crate::canvas::element_z_index(el), i))
+                    })
+                    .unwrap()
+            };
+            key(&first).cmp(&key(&second))
+        };
+        assert!(relative_order(&studio).is_lt());
+        studio.arrange_frame(&first, true);
+        assert!(relative_order(&studio).is_gt());
+        assert!(studio.undo());
+        assert!(relative_order(&studio).is_lt());
+        studio.arrange_frame(&second, false);
+        assert!(relative_order(&studio).is_gt());
+    }
+
+    #[test]
     fn new_ids_follow_existing_numeric_ids_after_opening_a_project() {
         let mut studio = StudioSession::default();
         let mut opened = studio.state.clone();
@@ -3334,6 +4282,69 @@ mod history_tests {
     }
 
     #[test]
+    fn replacing_image_artwork_keeps_the_frame_and_clears_the_previous_contour() {
+        use recto_core::model::types::AlphaContourSpan;
+
+        let mut studio = StudioSession::default();
+        let artwork = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        std::fs::write(
+            artwork.path(),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"/>"#,
+        )
+        .unwrap();
+        let id = studio.place_image_path(artwork.path()).unwrap();
+        let CanvasElement::Image(image) = studio
+            .active_spread_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find(|frame| frame.id() == id)
+            .unwrap()
+        else {
+            panic!("expected image frame")
+        };
+        image.alt_text = Some("Product photograph".into());
+        image.fit_mode = "fill".into();
+        image.alpha_contour = Some(vec![AlphaContourSpan {
+            min_x: 1.0,
+            max_x: 5.0,
+        }]);
+        let original = image.clone();
+        studio.commit_active_spread("Prepared image frame.");
+        let replacement = tempfile::Builder::new().suffix(".svg").tempfile().unwrap();
+        std::fs::write(
+            replacement.path(),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"/>"#,
+        )
+        .unwrap();
+
+        studio.relink_active_image(&id, replacement.path()).unwrap();
+        let active_image = |studio: &StudioSession| {
+            studio
+                .active_spread()
+                .unwrap()
+                .elements
+                .iter()
+                .find_map(|frame| match frame {
+                    CanvasElement::Image(image) if image.id == id => Some(image.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let after = active_image(&studio);
+        assert_ne!(after.src, original.src);
+        assert_eq!(
+            (after.x, after.y, after.width, after.height),
+            (original.x, original.y, original.width, original.height)
+        );
+        assert_eq!(after.fit_mode, original.fit_mode);
+        assert_eq!(after.alt_text, original.alt_text);
+        assert!(after.alpha_contour.is_none());
+        assert!(studio.undo());
+        assert_eq!(active_image(&studio), original);
+    }
+
+    #[test]
     fn alternative_text_edit_preserves_the_canvas_and_can_be_undone() {
         let mut studio = StudioSession::default();
         studio.state.active_spread_index = 1;
@@ -3364,6 +4375,129 @@ mod history_tests {
             set_alt(&mut studio, None).as_deref(),
             Some("A printing press")
         );
+    }
+
+    #[test]
+    fn manuscript_import_reuses_verified_pagination_for_the_first_late_edit() {
+        let mut studio = StudioSession::default();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("manuscript.md");
+        let paragraph = "A paragraph with enough words to exercise linked composition. ".repeat(8);
+        std::fs::write(
+            &path,
+            format!("# Chapter\n\n{}", format!("{paragraph}\n\n").repeat(45)),
+        )
+        .unwrap();
+        studio.import_path(&path).unwrap();
+        assert!(studio.state.spreads.len() > 3);
+        let CanvasElement::Text(tail) = &studio.state.spreads.last().unwrap().elements[0] else {
+            panic!("Expected manuscript frame");
+        };
+        let edited = format!("Revised. {}", tail.text);
+        let head = studio
+            .validated_linked_head()
+            .expect("import composed the linked frames");
+        let prepare = |validated| {
+            StudioSession::prepare_linked_text_edit(
+                &studio.state,
+                &studio.fonts,
+                &tail.id,
+                &edited,
+                validated,
+            )
+            .unwrap()
+        };
+        let full = prepare(None);
+        let incremental = prepare(Some(head));
+        assert!(
+            full == incremental,
+            "Imported ranges must match a full reflow."
+        );
+        let archive = directory.path().join("manuscript.recto");
+        studio.save_project_path(&archive).unwrap();
+        studio.open_project_path(&archive).unwrap();
+        assert!(studio.validated_linked_head().is_none());
+    }
+
+    #[test]
+    fn repeat_linked_edit_matches_full_reflow_and_invalidates_after_undo() {
+        let mut studio = StudioSession::default();
+        let mut book = studio.state.clone();
+        book.spreads.clear();
+        let manuscript = plain_story(
+            &"A long paragraph with enough words to cross pages. "
+                .repeat(25)
+                .repeat(8)
+                .replace("pages. A", "pages.\nA"),
+            None,
+        );
+        recto_layout::story_layout::paginate_manuscript(
+            &mut book,
+            &manuscript,
+            "Georgia",
+            &studio.fonts,
+            100,
+        )
+        .unwrap();
+        assert!(book.spreads.len() > 3);
+        studio.replace_state(book, None, "Opened manuscript.");
+        let (tail_id, tail_text) = studio
+            .state
+            .spreads
+            .iter()
+            .rev()
+            .flat_map(|spread| spread.elements.iter())
+            .find_map(|element| match element {
+                CanvasElement::Text(frame)
+                    if frame.prev_frame_id.is_some() && !frame.text.is_empty() =>
+                {
+                    Some((frame.id.clone(), frame.text.clone()))
+                }
+                _ => None,
+            })
+            .unwrap();
+        studio
+            .edit_element_text(&tail_id, &format!("{tail_text} First revision."))
+            .unwrap();
+        let head = studio.validated_linked_head().unwrap().to_owned();
+        studio.set_frame_blend(&head, Some("multiply".into()));
+        assert_eq!(studio.validated_linked_head(), Some(head.as_str()));
+        let trusted = studio
+            .validated_linked_head()
+            .expect("the first edit verified the ranges");
+        let next = format!("{tail_text} First revision. Second revision.");
+        let full = StudioSession::prepare_linked_text_edit(
+            &studio.state,
+            &studio.fonts,
+            &tail_id,
+            &next,
+            None,
+        )
+        .unwrap();
+        let incremental = StudioSession::prepare_linked_text_edit(
+            &studio.state,
+            &studio.fonts,
+            &tail_id,
+            &next,
+            Some(trusted),
+        )
+        .unwrap();
+        let expected: Vec<_> = full
+            .frames
+            .iter()
+            .map(|frame| (&frame.range, &frame.text, &frame.slice))
+            .collect();
+        let actual: Vec<_> = incremental
+            .frames
+            .iter()
+            .map(|frame| (&frame.range, &frame.text, &frame.slice))
+            .collect();
+        assert_eq!(actual, expected);
+        studio.apply_linked_text_edit(incremental);
+        assert!(studio.undo());
+        assert!(studio.validated_linked_head().is_none());
+        studio.set_frame_blend(&head, None);
+        assert!(studio.validated_linked_head().is_none());
     }
 
     #[test]

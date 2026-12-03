@@ -50,6 +50,138 @@ use winit::window::{Window, WindowAttributes, WindowId};
 
 use crate::StudioApp;
 
+const DIRECT_MESH_MIN_VERTICES: usize = 512;
+
+pub(crate) struct FrameMesh {
+    clip_rect: egui::Rect,
+    mesh: Arc<epaint::Mesh>,
+    transform: egui::emath::TSTransform,
+}
+
+pub(crate) fn prepare_frame_meshes(
+    ctx: &egui::Context,
+    shapes: Vec<epaint::ClippedShape>,
+    pixels_per_point: f32,
+) -> Vec<FrameMesh> {
+    let mut meshes = Vec::new();
+    let mut pending_shapes = Vec::new();
+    let debug_tessellation = ctx.tessellation_options(|options| {
+        options.debug_paint_clip_rects
+            || options.debug_paint_text_rects
+            || options.debug_ignore_clip_rects
+            || options.validate_meshes
+    });
+    let flush = |pending: &mut Vec<_>, meshes: &mut Vec<_>| {
+        if !pending.is_empty() {
+            meshes.extend(
+                ctx.tessellate(std::mem::take(pending), pixels_per_point)
+                    .into_iter()
+                    .filter_map(|item| match item.primitive {
+                        Primitive::Mesh(mesh) => Some(FrameMesh {
+                            clip_rect: item.clip_rect,
+                            mesh: Arc::new(mesh),
+                            transform: egui::emath::TSTransform::IDENTITY,
+                        }),
+                        Primitive::Callback(_) => None,
+                    }),
+            );
+        }
+    };
+    if debug_tessellation {
+        pending_shapes = shapes;
+    } else {
+        for item in shapes {
+            match &item.shape {
+                egui::Shape::Mesh(mesh)
+                    if Arc::strong_count(mesh) > 1
+                        && mesh.vertices.len() >= DIRECT_MESH_MIN_VERTICES =>
+                {
+                    if item.clip_rect.is_positive() && item.transform_after_tessellation.is_valid()
+                    {
+                        flush(&mut pending_shapes, &mut meshes);
+                        meshes.push(FrameMesh {
+                            clip_rect: item.clip_rect,
+                            mesh: Arc::clone(mesh),
+                            transform: item.transform_after_tessellation,
+                        });
+                    }
+                }
+                _ => pending_shapes.push(item),
+            }
+        }
+    }
+    flush(&mut pending_shapes, &mut meshes);
+    meshes
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::*;
+
+    #[test]
+    fn frame_preparation_shares_cached_meshes_and_preserves_draw_order_and_clipping() {
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
+        let rect = egui::Rect::from_min_max(egui::pos2(3.0, 4.0), egui::pos2(12.0, 19.0));
+        let mut cached = epaint::Mesh::default();
+        for _ in 0..DIRECT_MESH_MIN_VERTICES / 4 {
+            cached.add_colored_rect(rect, egui::Color32::BLUE);
+        }
+        let cached = Arc::new(cached);
+        let clip = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(26.0, 28.0));
+        let shapes = vec![
+            epaint::ClippedShape {
+                clip_rect: clip,
+                shape: egui::Shape::rect_filled(rect, 0.0, egui::Color32::RED),
+                transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+            },
+            epaint::ClippedShape {
+                clip_rect: clip,
+                shape: egui::Shape::Mesh(Arc::clone(&cached)),
+                transform_after_tessellation: egui::emath::TSTransform::new(
+                    egui::vec2(8.0, 2.0),
+                    1.25,
+                ),
+            },
+            epaint::ClippedShape {
+                clip_rect: clip,
+                shape: egui::Shape::rect_filled(rect, 0.0, egui::Color32::GREEN),
+                transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+            },
+        ];
+        let expected = ctx.tessellate(shapes.clone(), 1.0);
+        let prepared = prepare_frame_meshes(&ctx, shapes, 1.0);
+        assert_eq!(prepared.len(), 3);
+        assert!(Arc::ptr_eq(&prepared[1].mesh, &cached));
+        let expected: Vec<_> = expected
+            .iter()
+            .flat_map(|item| match &item.primitive {
+                Primitive::Mesh(mesh) => mesh.indices.iter().map(|&index| {
+                    (
+                        item.clip_rect,
+                        mesh.texture_id,
+                        mesh.vertices[index as usize],
+                    )
+                }),
+                Primitive::Callback(_) => unreachable!(),
+            })
+            .collect();
+        let actual: Vec<_> = prepared
+            .iter()
+            .flat_map(|item| {
+                item.mesh.indices.iter().map(|&index| {
+                    let mut vertex = item.mesh.vertices[index as usize];
+                    vertex.pos = item.transform * vertex.pos;
+                    (item.clip_rect, item.mesh.texture_id, vertex)
+                })
+            })
+            .collect();
+        assert_eq!(expected, actual);
+    }
+}
+
 const EGUI_HLSL: &str = r#"
 cbuffer ScreenConstants : register(b0) {
     float2 screen_size;
@@ -646,7 +778,7 @@ impl D3D11Renderer {
         &mut self,
         pixels_per_point: f32,
         textures_delta: &egui::TexturesDelta,
-        primitives: &[egui::ClippedPrimitive],
+        meshes: &[FrameMesh],
     ) -> Result<(), String> {
         for (id, deltas) in &textures_delta.set {
             for delta in deltas {
@@ -666,12 +798,10 @@ impl D3D11Renderer {
 
         let mut total_verts = 0usize;
         let mut total_indices = 0usize;
-        for clipped in primitives {
-            if let Primitive::Mesh(mesh) = &clipped.primitive {
-                if !mesh.vertices.is_empty() && !mesh.indices.is_empty() {
-                    total_verts += mesh.vertices.len();
-                    total_indices += mesh.indices.len();
-                }
+        for item in meshes {
+            if !item.mesh.vertices.is_empty() && !item.mesh.indices.is_empty() {
+                total_verts += item.mesh.vertices.len();
+                total_indices += item.mesh.indices.len();
             }
         }
 
@@ -730,58 +860,63 @@ impl D3D11Renderer {
             let mut v_off = 0usize;
             let mut i_off = 0usize;
             self.draw_calls.clear();
-            self.draw_calls.reserve(primitives.len());
+            self.draw_calls.reserve(meshes.len());
 
-            for clipped in primitives {
-                if let Primitive::Mesh(mesh) = &clipped.primitive {
-                    if mesh.vertices.is_empty() || mesh.indices.is_empty() {
-                        continue;
-                    }
-                    let left = (clipped.clip_rect.min.x * pixels_per_point)
-                        .round()
-                        .clamp(0.0, self.width as f32) as i32;
-                    let top = (clipped.clip_rect.min.y * pixels_per_point)
-                        .round()
-                        .clamp(0.0, self.height as f32) as i32;
-                    let right = (clipped.clip_rect.max.x * pixels_per_point)
-                        .round()
-                        .clamp(0.0, self.width as f32) as i32;
-                    let bottom = (clipped.clip_rect.max.y * pixels_per_point)
-                        .round()
-                        .clamp(0.0, self.height as f32) as i32;
-                    if right <= left || bottom <= top {
-                        continue;
-                    }
-                    let v_len = mesh.vertices.len();
-                    let i_len = mesh.indices.len();
-                    // Both offsets are bounded by the totals used to allocate the mapped buffers.
-                    unsafe {
+            for clipped in meshes {
+                let mesh = &clipped.mesh;
+                if mesh.vertices.is_empty() || mesh.indices.is_empty() {
+                    continue;
+                }
+                let left = (clipped.clip_rect.min.x * pixels_per_point)
+                    .round()
+                    .clamp(0.0, self.width as f32) as i32;
+                let top = (clipped.clip_rect.min.y * pixels_per_point)
+                    .round()
+                    .clamp(0.0, self.height as f32) as i32;
+                let right = (clipped.clip_rect.max.x * pixels_per_point)
+                    .round()
+                    .clamp(0.0, self.width as f32) as i32;
+                let bottom = (clipped.clip_rect.max.y * pixels_per_point)
+                    .round()
+                    .clamp(0.0, self.height as f32) as i32;
+                if right <= left || bottom <= top {
+                    continue;
+                }
+                let v_len = mesh.vertices.len();
+                let i_len = mesh.indices.len();
+                // Both offsets are bounded by the totals used to allocate the mapped buffers.
+                unsafe {
+                    if clipped.transform == egui::emath::TSTransform::IDENTITY {
                         std::ptr::copy_nonoverlapping(
                             mesh.vertices.as_ptr(),
                             vertices.add(v_off),
                             v_len,
                         );
-                        std::ptr::copy_nonoverlapping(
-                            mesh.indices.as_ptr(),
-                            indices.add(i_off),
-                            i_len,
-                        );
+                    } else {
+                        // Apply the final pan or drag transform as we upload. The source mesh stays shared.
+                        for (index, vertex) in mesh.vertices.iter().enumerate() {
+                            vertices.add(v_off + index).write(epaint::Vertex {
+                                pos: clipped.transform * vertex.pos,
+                                ..*vertex
+                            });
+                        }
                     }
-                    self.draw_calls.push(DrawCall {
-                        scissor: RECT {
-                            left,
-                            top,
-                            right,
-                            bottom,
-                        },
-                        tex_id: mesh.texture_id,
-                        index_count: i_len as u32,
-                        start_index: i_off as u32,
-                        base_vertex: v_off as i32,
-                    });
-                    v_off += v_len;
-                    i_off += i_len;
+                    std::ptr::copy_nonoverlapping(mesh.indices.as_ptr(), indices.add(i_off), i_len);
                 }
+                self.draw_calls.push(DrawCall {
+                    scissor: RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    },
+                    tex_id: mesh.texture_id,
+                    index_count: i_len as u32,
+                    start_index: i_off as u32,
+                    base_vertex: v_off as i32,
+                });
+                v_off += v_len;
+                i_off += i_len;
             }
 
             unsafe {
@@ -1069,15 +1204,14 @@ impl ApplicationHandler<UserEvent> for HostState {
                 }
             }
 
-            let clipped = self
-                .ctx
-                .tessellate(full_output.shapes, full_output.pixels_per_point);
+            let meshes =
+                prepare_frame_meshes(&self.ctx, full_output.shapes, full_output.pixels_per_point);
             let before_submit = self.log_frame_times.then(Instant::now);
             if let Some(renderer) = &mut self.renderer {
                 if let Err(err) = renderer.render(
                     full_output.pixels_per_point,
                     &full_output.textures_delta,
-                    &clipped,
+                    &meshes,
                 ) {
                     if std::env::var_os("RECTO_LOG_GPU").is_some() {
                         eprintln!("[recto-gpu] {err}");

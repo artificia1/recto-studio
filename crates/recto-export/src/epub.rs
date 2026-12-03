@@ -6,6 +6,7 @@ use recto_core::model::types::{
     CanvasElement, ImageElement, ParagraphStyle, ProjectState, ShapeElement, StoryContent,
     TableElement, TextElement, VectorPathElement,
 };
+use recto_core::references::reading_entries;
 use recto_layout::color::rgb_color;
 use recto_layout::fonts::{decode_base64, FontManager};
 use recto_layout::knuth_plass::format_open_type_text;
@@ -165,8 +166,16 @@ pub fn generate_epub_bytes(
     let mut toc_links = Vec::new();
     let mut image_idx = 0usize;
     let mut seen_images: HashMap<std::sync::Arc<str>, String> = HashMap::new();
+    let reading = reading_entries(state);
 
     if options.fixed_layout {
+        let mut by_page: HashMap<&str, Vec<&CanvasElement>> = HashMap::new();
+        for entry in &reading {
+            by_page
+                .entry(entry.element.page_id())
+                .or_default()
+                .push(entry.element);
+        }
         let w_px = (state.settings.width_mm * 96.0 / 25.4).round() as u32;
         let h_px = (state.settings.height_mm * 96.0 / 25.4).round() as u32;
         for spread in &state.spreads {
@@ -190,13 +199,30 @@ pub fn generate_epub_bytes(
                     CanvasElement::Table(x) => x.z_index,
                     CanvasElement::Path(x) => x.z_index,
                 });
+                let stack_indices: HashMap<_, _> = page_els
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &element)| (std::ptr::from_ref(element), index))
+                    .collect();
 
-                for el in page_els {
+                for &el in by_page.get(page.id.as_str()).into_iter().flatten() {
+                    let Some(&stack) = stack_indices.get(&std::ptr::from_ref(el)) else {
+                        continue;
+                    };
+                    let opacity = match el {
+                        CanvasElement::Text(e) => e.opacity,
+                        CanvasElement::Image(e) => e.opacity,
+                        CanvasElement::Shape(e) => e.opacity,
+                        CanvasElement::Path(e) => e.opacity,
+                        CanvasElement::Table(e) => e.opacity,
+                    };
+                    let _ = write!(
+                        body,
+                        "<div style=\"position:absolute;left:{}mm;top:{}mm;width:{}mm;height:{}mm;z-index:{stack};opacity:{}\">",
+                        el.x(), el.y(), el.width(), el.height(), opacity.clamp(0.0, 1.0)
+                    );
                     match el {
                         CanvasElement::Text(t) => {
-                            if t.pasteboard.unwrap_or(false) || t.editorial_only.unwrap_or(false) {
-                                continue;
-                            }
                             let content = story_for_frame(t);
                             let layout = layout_story_paragraphs(
                                 &content.paragraphs,
@@ -206,11 +232,6 @@ pub fn generate_epub_bytes(
                                 fonts,
                                 0.0,
                                 &StoryLayoutOptions::default(),
-                            );
-                            let _ = write!(
-                                body,
-                                "<div style=\"position:absolute;left:{}mm;top:{}mm;width:{}mm;height:{}mm\">",
-                                t.x, t.y, t.width, t.height
                             );
                             for line in &layout.lines {
                                 for seg in &line.segments {
@@ -225,28 +246,16 @@ pub fn generate_epub_bytes(
                                     );
                                 }
                             }
-                            body.push_str("</div>");
                         }
                         CanvasElement::Shape(s) => {
-                            if s.pasteboard.unwrap_or(false) || s.editorial_only.unwrap_or(false) {
-                                continue;
-                            }
                             has_svg = true;
                             body.push_str(&render_shape_svg(s));
                         }
                         CanvasElement::Path(p) => {
-                            if p.pasteboard.unwrap_or(false) || p.editorial_only.unwrap_or(false) {
-                                continue;
-                            }
                             has_svg = true;
                             body.push_str(&render_path_svg(p));
                         }
                         CanvasElement::Image(img) => {
-                            if img.pasteboard.unwrap_or(false)
-                                || img.editorial_only.unwrap_or(false)
-                            {
-                                continue;
-                            }
                             if let Some(href) = stage_epub_image(
                                 img,
                                 &mut seen_images,
@@ -257,19 +266,15 @@ pub fn generate_epub_bytes(
                                 let alt = escape_xml(img.alt_text.as_deref().unwrap_or(""));
                                 let _ = write!(
                                     body,
-                                    "<img src=\"{href}\" alt=\"{alt}\" style=\"position:absolute;left:{}mm;top:{}mm;width:{}mm;height:{}mm;object-fit:contain\"/>",
-                                    img.x, img.y, img.width, img.height
+                                    "<img src=\"{href}\" alt=\"{alt}\" style=\"width:100%;height:100%;object-fit:contain\"/>"
                                 );
                             }
                         }
                         CanvasElement::Table(tbl) => {
-                            let _ = write!(
-                                body,
-                                "<div style=\"position:absolute;left:{}mm;top:{}mm;width:{}mm;height:{}mm\">{}</div>",
-                                tbl.x, tbl.y, tbl.width, tbl.height, render_table_xhtml(tbl, fonts)
-                            );
+                            body.push_str(&render_table_xhtml(tbl, fonts));
                         }
                     }
+                    body.push_str("</div>");
                 }
                 body.push_str("</div>");
                 let xhtml = wrap_xhtml(title, language, Some((w_px, h_px)), &body);
@@ -291,105 +296,103 @@ pub fn generate_epub_bytes(
         let mut current_svg = false;
         let mut emitted_frames = HashSet::new();
 
-        for spread in &state.spreads {
-            for el in &spread.elements {
-                match el {
-                    CanvasElement::Text(t) => {
-                        if t.pasteboard.unwrap_or(false)
-                            || t.editorial_only.unwrap_or(false)
-                            || t.nonprinting.unwrap_or(false)
-                            || t.prev_frame_id.is_some()
-                        {
-                            continue;
-                        }
-                        if !emitted_frames.insert(t.id.clone()) {
-                            continue;
-                        }
-                        let content = story_for_frame(t);
-                        for (pi, para) in content.paragraphs.iter().enumerate() {
-                            let tag = epub_tag_for_paragraph(
-                                para.style_id.as_deref().or(t.paragraph_style_id.as_deref()),
-                                &state.paragraph_styles,
-                                t.reading_role.as_deref(),
-                                pi,
-                                &t.font_size_pt,
-                            );
-                            let mut inner = String::new();
-                            let pstyle = resolve_paragraph_style(para, &state.paragraph_styles);
-                            let char_styles = state.character_styles.as_deref().unwrap_or(&[]);
-                            for run in &para.runs {
-                                let rs = resolve_run_style(t, &pstyle, run, char_styles);
-                                let formatted =
-                                    format_open_type_text(&run.text, t.open_type_features.as_ref());
-                                let esc = escape_xml(&formatted);
-                                match (rs.bold, rs.italic) {
-                                    (true, true) => {
-                                        let _ = write!(inner, "<strong><em>{esc}</em></strong>");
-                                    }
-                                    (true, false) => {
-                                        let _ = write!(inner, "<strong>{esc}</strong>");
-                                    }
-                                    (false, true) => {
-                                        let _ = write!(inner, "<em>{esc}</em>");
-                                    }
-                                    (false, false) => inner.push_str(&esc),
+        for entry in reading {
+            match entry.element {
+                CanvasElement::Text(t) => {
+                    if t.pasteboard.unwrap_or(false)
+                        || t.editorial_only.unwrap_or(false)
+                        || t.nonprinting.unwrap_or(false)
+                        || t.prev_frame_id.is_some()
+                    {
+                        continue;
+                    }
+                    if !emitted_frames.insert(t.id.clone()) {
+                        continue;
+                    }
+                    let content = story_for_frame(t);
+                    for (pi, para) in content.paragraphs.iter().enumerate() {
+                        let tag = epub_tag_for_paragraph(
+                            para.style_id.as_deref().or(t.paragraph_style_id.as_deref()),
+                            &state.paragraph_styles,
+                            t.reading_role.as_deref(),
+                            pi,
+                            &t.font_size_pt,
+                        );
+                        let mut inner = String::new();
+                        let pstyle = resolve_paragraph_style(para, &state.paragraph_styles);
+                        let char_styles = state.character_styles.as_deref().unwrap_or(&[]);
+                        for run in &para.runs {
+                            let rs = resolve_run_style(t, &pstyle, run, char_styles);
+                            let formatted =
+                                format_open_type_text(&run.text, t.open_type_features.as_ref());
+                            let esc = escape_xml(&formatted);
+                            match (rs.bold, rs.italic) {
+                                (true, true) => {
+                                    let _ = write!(inner, "<strong><em>{esc}</em></strong>");
                                 }
-                            }
-                            if tag == "h1" && !current_html.is_empty() {
-                                let idx = chapters.len() + 1;
-                                chapters.push((
-                                    format!("chapter-{idx}.xhtml"),
-                                    current_title.clone(),
-                                    std::mem::take(&mut current_html),
-                                    std::mem::replace(&mut current_svg, false),
-                                ));
-                                current_title = strip_xml_tags(&inner);
-                            } else if tag == "h1" && current_html.is_empty() {
-                                current_title = strip_xml_tags(&inner);
-                            }
-                            if !inner.trim().is_empty() {
-                                let _ = writeln!(current_html, "<{tag}>{inner}</{tag}>");
+                                (true, false) => {
+                                    let _ = write!(inner, "<strong>{esc}</strong>");
+                                }
+                                (false, true) => {
+                                    let _ = write!(inner, "<em>{esc}</em>");
+                                }
+                                (false, false) => inner.push_str(&esc),
                             }
                         }
-                    }
-                    CanvasElement::Table(tbl) => {
-                        if !tbl.pasteboard.unwrap_or(false) {
-                            current_html.push_str(&render_table_xhtml(tbl, fonts));
+                        if tag == "h1" && !current_html.is_empty() {
+                            let idx = chapters.len() + 1;
+                            chapters.push((
+                                format!("chapter-{idx}.xhtml"),
+                                current_title.clone(),
+                                std::mem::take(&mut current_html),
+                                std::mem::replace(&mut current_svg, false),
+                            ));
+                            current_title = strip_xml_tags(&inner);
+                        } else if tag == "h1" && current_html.is_empty() {
+                            current_title = strip_xml_tags(&inner);
+                        }
+                        if !inner.trim().is_empty() {
+                            let _ = writeln!(current_html, "<{tag}>{inner}</{tag}>");
                         }
                     }
-                    CanvasElement::Image(img) => {
-                        if !img.pasteboard.unwrap_or(false) && !img.decorative.unwrap_or(false) {
-                            if let Some(href) = stage_epub_image(
-                                img,
-                                &mut seen_images,
-                                &mut image_idx,
-                                &mut entries,
-                                &mut manifest_items,
-                            ) {
-                                let alt = escape_xml(
-                                    img.alt_text
-                                        .as_deref()
-                                        .filter(|s| !s.trim().is_empty())
-                                        .unwrap_or("Illustration"),
-                                );
-                                let _ = writeln!(
-                                    current_html,
-                                    "<figure><img src=\"{href}\" alt=\"{alt}\" style=\"max-width:100%;height:auto\"/></figure>"
-                                );
-                            }
+                }
+                CanvasElement::Table(tbl) => {
+                    if !tbl.pasteboard.unwrap_or(false) {
+                        current_html.push_str(&render_table_xhtml(tbl, fonts));
+                    }
+                }
+                CanvasElement::Image(img) => {
+                    if !img.pasteboard.unwrap_or(false) && !img.decorative.unwrap_or(false) {
+                        if let Some(href) = stage_epub_image(
+                            img,
+                            &mut seen_images,
+                            &mut image_idx,
+                            &mut entries,
+                            &mut manifest_items,
+                        ) {
+                            let alt = escape_xml(
+                                img.alt_text
+                                    .as_deref()
+                                    .filter(|s| !s.trim().is_empty())
+                                    .unwrap_or("Illustration"),
+                            );
+                            let _ = writeln!(
+                                current_html,
+                                "<figure><img src=\"{href}\" alt=\"{alt}\" style=\"max-width:100%;height:auto\"/></figure>"
+                            );
                         }
                     }
-                    CanvasElement::Shape(s) => {
-                        if !s.pasteboard.unwrap_or(false) && !s.decorative.unwrap_or(false) {
-                            current_svg = true;
-                            current_html.push_str(&render_shape_svg(s));
-                        }
+                }
+                CanvasElement::Shape(s) => {
+                    if !s.pasteboard.unwrap_or(false) && !s.decorative.unwrap_or(false) {
+                        current_svg = true;
+                        current_html.push_str(&render_shape_svg(s));
                     }
-                    CanvasElement::Path(p) => {
-                        if !p.pasteboard.unwrap_or(false) && !p.decorative.unwrap_or(false) {
-                            current_svg = true;
-                            current_html.push_str(&render_path_svg(p));
-                        }
+                }
+                CanvasElement::Path(p) => {
+                    if !p.pasteboard.unwrap_or(false) && !p.decorative.unwrap_or(false) {
+                        current_svg = true;
+                        current_html.push_str(&render_path_svg(p));
                     }
                 }
             }

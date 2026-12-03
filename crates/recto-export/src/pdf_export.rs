@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -319,6 +320,7 @@ struct TextRunDraw<'b> {
     bold: bool,
     italic: bool,
     color: &'b str,
+    spot: Option<&'b str>,
 }
 
 impl<'a> PageRenderEnv<'a> {
@@ -355,15 +357,19 @@ impl<'a> PageRenderEnv<'a> {
         if run.text.is_empty() {
             return Ok(());
         }
-        let cmyk = self.colors.resolve_cmyk(Some(run.color));
         let px = self.to_pdf_x(run.x_mm);
         let py = self.to_pdf_y(run.y_baseline_mm);
+        if let Some(spot) = run.spot.and_then(|name| self.colors.register_spot(name)) {
+            let _ = writeln!(buf, "/CS_{spot} cs 1 scn");
+        } else {
+            let cmyk = self.colors.resolve_cmyk(Some(run.color));
+            emit_fill_cmyk(buf, cmyk, self.options.overprint_black);
+        }
 
         if let Some((res, glyphs)) =
             self.pdf_fonts
                 .encode_text(run.family, run.text, run.size_pt, self.accessible)?
         {
-            emit_fill_cmyk(buf, cmyk, self.options.overprint_black);
             let _ = writeln!(buf, "BT /{res} {:.3} Tf", run.size_pt);
             let mut cursor = 0.0_f64;
             for (cid, adv_pt) in glyphs {
@@ -385,7 +391,6 @@ impl<'a> PageRenderEnv<'a> {
             .pdf_fonts
             .select_std14(run.family, run.bold, run.italic);
         let hex = encode_winansi_hex(run.text);
-        emit_fill_cmyk(buf, cmyk, self.options.overprint_black);
         let _ = writeln!(
             buf,
             "BT /{std_res} {:.3} Tf 1 0 0 1 {px:.3} {py:.3} Tm {hex} Tj ET",
@@ -911,6 +916,12 @@ impl<'a> PageRenderEnv<'a> {
         is_master: bool,
     ) -> Result<(), String> {
         let _ = writeln!(buf, "q");
+        if let Some(gs) = self
+            .colors
+            .register_alpha_blend(table.opacity, table.blend_mode.as_deref())
+        {
+            let _ = writeln!(buf, "/{gs} gs");
+        }
         let grp_id = if self.accessible && !table.decorative.unwrap_or(false) && !is_master {
             let gid = format!("table:{}:{}", self.page_idx, table.id);
             self.groups.push(StructGroup {
@@ -1042,6 +1053,7 @@ impl<'a> PageRenderEnv<'a> {
                                 bold: row.kind == "header",
                                 italic: false,
                                 color: txt_color,
+                                spot: None,
                             },
                         )?;
                     }
@@ -1073,10 +1085,12 @@ impl<'a> PageRenderEnv<'a> {
             let _ = writeln!(buf, "/{gs} gs");
         }
 
+        let rules = recto_layout::story_layout::column_rules(frame);
         let bg_stroke = (!frame.background_color.is_empty()
             && frame.background_color != "transparent"
             && frame.background_color != "none")
-            || (frame.border_width_mm > 0.0 && frame.border_color != "transparent");
+            || (frame.border_width_mm > 0.0 && frame.border_color != "transparent")
+            || rules.is_some();
         if bg_stroke {
             if self.accessible {
                 let _ = writeln!(buf, "/Artifact BMC");
@@ -1107,69 +1121,83 @@ impl<'a> PageRenderEnv<'a> {
                     pt(frame.height)
                 );
             }
+            if let Some(rules) = rules {
+                emit_stroke_cmyk(buf, self.colors.resolve_cmyk(Some(rules.color)));
+                let top = self.to_pdf_y(frame.y + rules.top);
+                let bottom = self.to_pdf_y(frame.y + rules.bottom);
+                let _ = writeln!(buf, "{:.3} w", rules.width_pt);
+                for position in rules.positions() {
+                    let x = self.to_pdf_x(frame.x + position);
+                    let _ = writeln!(buf, "{x:.3} {top:.3} m {x:.3} {bottom:.3} l S");
+                }
+            }
             if self.accessible {
                 let _ = writeln!(buf, "EMC");
             }
         }
 
         let threaded_hit = self.threaded_layouts.get(&frame.id);
-        let mut content = if let Some((sliced_content, _)) = threaded_hit {
-            sliced_content.clone()
-        } else {
-            frame
-                .text_content
-                .clone()
-                .or_else(|| frame.story_content.clone())
-                .unwrap_or_else(|| {
-                    let paragraphs = frame
-                        .raw_story_text
-                        .as_deref()
-                        .unwrap_or(&frame.text)
-                        .split('\n')
-                        .map(|line| {
-                            let grep_segs = segment_text_with_grep(
-                                line,
-                                frame.grep_styles.as_deref(),
-                                Some(&frame.color),
-                            );
-                            let runs = grep_segs
-                                .into_iter()
-                                .map(|seg| recto_core::model::types::StoryRun {
-                                    text: format_open_type_text(
-                                        &seg.text,
-                                        frame.open_type_features.as_ref(),
-                                    ),
-                                    bold: seg.bold,
-                                    italic: seg.italic,
-                                    color: seg.color,
-                                    ..Default::default()
-                                })
-                                .collect();
-                            recto_core::model::types::StoryParagraph {
-                                style_id: frame.paragraph_style_id.clone(),
-                                runs,
+        let mut content = threaded_hit
+            .map(|(content, _)| content)
+            .or(frame.text_content.as_ref())
+            .or(frame.story_content.as_ref())
+            .map(Cow::Borrowed)
+            .unwrap_or_else(|| {
+                let paragraphs = frame
+                    .raw_story_text
+                    .as_deref()
+                    .unwrap_or(&frame.text)
+                    .split('\n')
+                    .map(|line| {
+                        let grep_segs = segment_text_with_grep(
+                            line,
+                            frame.grep_styles.as_deref(),
+                            Some(&frame.color),
+                        );
+                        let runs = grep_segs
+                            .into_iter()
+                            .map(|seg| recto_core::model::types::StoryRun {
+                                text: format_open_type_text(
+                                    &seg.text,
+                                    frame.open_type_features.as_ref(),
+                                ),
+                                bold: seg.bold,
+                                italic: seg.italic,
+                                color: seg.color,
                                 ..Default::default()
-                            }
-                        })
-                        .collect();
-                    StoryContent {
-                        version: 1,
-                        paragraphs,
-                    }
+                            })
+                            .collect();
+                        recto_core::model::types::StoryParagraph {
+                            style_id: frame.paragraph_style_id.clone(),
+                            runs,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+                Cow::Owned(StoryContent {
+                    version: 1,
+                    paragraphs,
                 })
-        };
+            });
 
-        let page_num_str = self.page_number.to_string();
-        let mut has_dynamic_tokens = false;
-        for para in &mut content.paragraphs {
-            for run in &mut para.runs {
+        let has_dynamic_tokens = content
+            .paragraphs
+            .iter()
+            .flat_map(|para| &para.runs)
+            .any(|run| run.text.contains("{{page}}") || run.text.contains("{{title}}"));
+        if has_dynamic_tokens {
+            let page_num_str = self.page_number.to_string();
+            for run in content
+                .to_mut()
+                .paragraphs
+                .iter_mut()
+                .flat_map(|para| &mut para.runs)
+            {
                 if run.text.contains("{{page}}") {
                     run.text = run.text.replace("{{page}}", &page_num_str);
-                    has_dynamic_tokens = true;
                 }
                 if run.text.contains("{{title}}") {
                     run.text = run.text.replace("{{title}}", &self.state.settings.title);
-                    has_dynamic_tokens = true;
                 }
             }
         }
@@ -1180,11 +1208,11 @@ impl<'a> PageRenderEnv<'a> {
             baseline_grid: Some(&self.state.settings.baseline_grid),
         };
         let char_styles = self.state.character_styles.as_deref().unwrap_or(&[]);
-        let preview = if !has_dynamic_tokens && obstacles.is_empty() {
-            if let Some((_, precomposed)) = threaded_hit {
-                precomposed.clone()
-            } else {
-                layout_story_paragraphs(
+        let preview = threaded_hit
+            .filter(|_| !has_dynamic_tokens && obstacles.is_empty())
+            .map(|(_, layout)| Cow::Borrowed(layout))
+            .unwrap_or_else(|| {
+                Cow::Owned(layout_story_paragraphs(
                     &content.paragraphs,
                     frame,
                     &self.state.paragraph_styles,
@@ -1192,19 +1220,8 @@ impl<'a> PageRenderEnv<'a> {
                     self.fonts,
                     0.0,
                     &opts,
-                )
-            }
-        } else {
-            layout_story_paragraphs(
-                &content.paragraphs,
-                frame,
-                &self.state.paragraph_styles,
-                char_styles,
-                self.fonts,
-                0.0,
-                &opts,
-            )
-        };
+                ))
+            });
         let note_comp = compose_footnotes(
             &self.state.settings,
             frame,
@@ -1215,7 +1232,7 @@ impl<'a> PageRenderEnv<'a> {
             self.fonts,
         );
         let composed = if note_comp.reserved_height > 0.0 {
-            layout_story_paragraphs(
+            Cow::Owned(layout_story_paragraphs(
                 &content.paragraphs,
                 frame,
                 &self.state.paragraph_styles,
@@ -1223,7 +1240,7 @@ impl<'a> PageRenderEnv<'a> {
                 self.fonts,
                 note_comp.reserved_height,
                 &opts,
-            )
+            ))
         } else {
             preview
         };
@@ -1269,7 +1286,7 @@ impl<'a> PageRenderEnv<'a> {
                     current_mcid = Some((para_idx, mcid));
                 }
                 for seg in coalesce_line_segments(&line.segments) {
-                    let base_y = frame.y + line.y + line.height * 0.72;
+                    let base_y = frame.y + line.y + line.height * 0.72 + seg.baseline_offset_mm;
                     self.draw_text_run(
                         buf,
                         TextRunDraw {
@@ -1281,6 +1298,7 @@ impl<'a> PageRenderEnv<'a> {
                             bold: seg.style.bold,
                             italic: seg.style.italic,
                             color: &seg.style.color,
+                            spot: frame.spot_color.as_deref(),
                         },
                     )?;
                 }
@@ -1294,7 +1312,7 @@ impl<'a> PageRenderEnv<'a> {
             }
             for line in &composed.lines {
                 for seg in coalesce_line_segments(&line.segments) {
-                    let base_y = frame.y + line.y + line.height * 0.72;
+                    let base_y = frame.y + line.y + line.height * 0.72 + seg.baseline_offset_mm;
                     self.draw_text_run(
                         buf,
                         TextRunDraw {
@@ -1306,6 +1324,7 @@ impl<'a> PageRenderEnv<'a> {
                             bold: seg.style.bold,
                             italic: seg.style.italic,
                             color: &seg.style.color,
+                            spot: frame.spot_color.as_deref(),
                         },
                     )?;
                 }
@@ -1332,7 +1351,29 @@ impl<'a> PageRenderEnv<'a> {
                 .unwrap_or(&frame.font_family);
             let pad = frame.padding_mm.max(0.0);
             let base_note_y = frame.height - pad - note_comp.reserved_height + 3.0;
+            let mut ruled_columns = std::collections::HashSet::new();
             for nl in &note_comp.lines {
+                if ruled_columns.insert(nl.column) {
+                    let x = pad + nl.x;
+                    if let Some((end, y, stroke)) = recto_layout::story_layout::footnote_rule(
+                        self.state.settings.footnote_settings.as_ref(),
+                        frame,
+                        x,
+                        base_note_y + nl.y,
+                    ) {
+                        if self.accessible {
+                            let _ = writeln!(buf, "/Artifact BMC");
+                        }
+                        emit_stroke_cmyk(buf, self.colors.resolve_cmyk(Some(&frame.color)));
+                        let y = self.to_pdf_y(frame.y + y);
+                        let a = self.to_pdf_x(frame.x + x);
+                        let b = self.to_pdf_x(frame.x + end);
+                        let _ = writeln!(buf, "{stroke:.3} w {a:.3} {y:.3} m {b:.3} {y:.3} l S");
+                        if self.accessible {
+                            let _ = writeln!(buf, "EMC");
+                        }
+                    }
+                }
                 if self.accessible && !frame.decorative.unwrap_or(false) && !is_master {
                     let mcid = self
                         .next_mcid("Note", None, frame.y * 1000.0 + frame.x + nl.y)
@@ -1352,6 +1393,7 @@ impl<'a> PageRenderEnv<'a> {
                         bold: false,
                         italic: false,
                         color: &frame.color,
+                        spot: None,
                     },
                 )?;
                 if self.accessible {
@@ -1382,7 +1424,8 @@ fn coalesce_line_segments(segments: &[StorySegment]) -> Vec<StorySegment> {
     let mut out: Vec<StorySegment> = Vec::with_capacity(segments.len());
     for seg in segments {
         if let Some(last) = out.last_mut() {
-            let same_style = last.style.font_family == seg.style.font_family
+            let same_style = last.baseline_offset_mm == seg.baseline_offset_mm
+                && last.style.font_family == seg.style.font_family
                 && (last.style.font_size_pt - seg.style.font_size_pt).abs() < 1e-4
                 && last.style.color == seg.style.color
                 && (last.style.letter_spacing_pt - seg.style.letter_spacing_pt).abs() < 1e-4

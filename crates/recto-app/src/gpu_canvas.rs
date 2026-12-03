@@ -21,8 +21,8 @@ use recto_layout::story_layout::{
 };
 
 use crate::canvas::{
-    decode_canvas_image_rgba, element_is_selectable, element_is_visible, element_z_index,
-    looks_like_svg, SpreadGeometry,
+    decode_canvas_image_rgba, element_is_selectable, element_is_visible, element_layout_editable,
+    element_z_index, looks_like_svg, SpreadGeometry,
 };
 use crate::font_bridge::egui_font_id_for_style;
 use crate::snap::SnapGuide;
@@ -102,6 +102,7 @@ struct CachedStory {
     line_runs: Vec<std::ops::Range<usize>>,
     paint_scale: Option<(u32, u32)>,
     text: HashMap<usize, PreparedLine>,
+    notes: Vec<StoryLine>,
 }
 
 fn line_baseline(line: &StoryLine) -> f64 {
@@ -144,21 +145,40 @@ struct CanvasView {
 
 impl CanvasView {
     fn same_content_and_zoom(&self, other: &Self) -> bool {
+        self.scale == other.scale && self.same_content(other)
+    }
+
+    fn same_content(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.spread == other.spread
             && self.rect == other.rect
-            && self.scale == other.scale
             && self.guides == other.guides
             && self.appearance == other.appearance
             && self.font_generation == other.font_generation
             && self.pixels_per_point == other.pixels_per_point
             && self.live_element == other.live_element
     }
+
+    fn transform_from(&self, old: &Self) -> egui::emath::TSTransform {
+        let scale = self.scale / old.scale;
+        let center = canvas_content_rect(self.rect).center().to_vec2();
+        let from = center + Vec2::from(old.pan);
+        let to = center + Vec2::from(self.pan);
+        egui::emath::TSTransform::new(to - from * scale, scale)
+    }
 }
 
 struct ElementDrawCache {
     view: CanvasView,
     shapes: HashMap<String, Vec<egui::epaint::ClippedShape>>,
+}
+
+struct SpreadPaintOrder {
+    revision: u64,
+    spread: usize,
+    element_count: usize,
+    inherited: Arc<Vec<CanvasElement>>,
+    indices: Arc<Vec<usize>>,
 }
 
 pub(crate) struct CachedMesh {
@@ -178,6 +198,7 @@ struct CanvasMeshes {
 #[derive(PartialEq)]
 struct PaperGuides {
     bleed_mm: f64,
+    facing_pages: bool,
     margins: PageMargins,
     column_count: u32,
     gutter_mm: f64,
@@ -186,6 +207,8 @@ struct PaperGuides {
 
 struct PaperMeshes {
     view: CanvasView,
+    dimensions: [f64; 2],
+    page_sides: Vec<String>,
     guides: Option<PaperGuides>,
     coverage: Rect,
     meshes: Vec<CachedMesh>,
@@ -222,12 +245,21 @@ struct RulerStrip {
     labels: Vec<CachedMesh>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum CanvasMotion {
     Idle,
-    Move,
+    Move((f64, f64)),
     LayoutPreview,
     Edit,
+}
+
+impl CanvasMotion {
+    fn translation(self) -> Option<(f64, f64)> {
+        match self {
+            Self::Move(offset) => Some(offset),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -296,6 +328,30 @@ struct StoryJob {
     styles: Vec<ParagraphStyle>,
     characters: Vec<CharacterStyle>,
     baseline: Option<BaselineGridSettings>,
+    draft_revision: Option<u64>,
+    source_id: Option<String>,
+    obstacles: Arc<Vec<CanvasElement>>,
+    note_settings: Option<Arc<PreviewNotes>>,
+}
+
+struct PreviewNotes {
+    style: Option<recto_core::model::types::FootnoteSettings>,
+    by_id: HashMap<String, recto_core::model::types::Footnote>,
+}
+
+impl PreviewNotes {
+    fn from_document(settings: &recto_core::model::types::DocumentSettings) -> Option<Arc<Self>> {
+        (!settings.footnotes.is_empty()).then(|| {
+            Arc::new(Self {
+                style: settings.footnote_settings.clone(),
+                by_id: settings
+                    .footnotes
+                    .iter()
+                    .map(|note| (note.id.clone(), note.clone()))
+                    .collect(),
+            })
+        })
+    }
 }
 
 struct PreparedStory {
@@ -304,63 +360,164 @@ struct PreparedStory {
     frame_id: String,
     size: FrameSize,
     comp: Option<StoryCompositionResult>,
+    draft: bool,
+    notes: Vec<StoryLine>,
 }
 
 struct StoryWorker {
-    tasks: std::sync::mpsc::SyncSender<StoryJob>,
+    tasks: std::sync::mpsc::SyncSender<Option<StoryJob>>,
     results: std::sync::mpsc::Receiver<PreparedStory>,
     pending: std::collections::HashSet<(StoryEpoch, String)>,
     ticket: Arc<AtomicU64>,
+    latest_draft: Arc<std::sync::Mutex<Option<StoryJob>>>,
+    draft_revision: Arc<AtomicU64>,
 }
 
 impl StoryWorker {
     fn start(ctx: egui::Context) -> std::io::Result<Self> {
-        let (tasks, jobs) = std::sync::mpsc::sync_channel::<StoryJob>(4);
+        let (tasks, jobs) = std::sync::mpsc::sync_channel::<Option<StoryJob>>(4);
         let (send, results) = std::sync::mpsc::sync_channel(4);
         let ticket = Arc::new(AtomicU64::new(0));
         let current_ticket = Arc::clone(&ticket);
+        let latest_draft = Arc::new(std::sync::Mutex::new(None::<StoryJob>));
+        let draft_slot = Arc::clone(&latest_draft);
+        let draft_revision = Arc::new(AtomicU64::new(0));
+        let current_draft = Arc::clone(&draft_revision);
         std::thread::Builder::new()
             .name("recto-story-preview".into())
-            .spawn(move || {
-                while let Ok(job) = jobs.recv() {
-                    let comp = (current_ticket.load(Ordering::Relaxed) == job.ticket).then(|| {
-                        compose_frame(
-                            &job.frame,
-                            &job.styles,
-                            &job.characters,
-                            &job.fonts,
-                            job.baseline.as_ref(),
-                        )
-                    });
-                    let comp =
-                        comp.filter(|_| current_ticket.load(Ordering::Relaxed) == job.ticket);
-                    let size = frame_size(&job.frame);
-                    if send
-                        .send(PreparedStory {
-                            epoch: job.epoch,
-                            ticket: job.ticket,
-                            frame_id: job.frame.id,
-                            size,
-                            comp,
+            .spawn(move || loop {
+                let priority = draft_slot.lock().unwrap().take();
+                let job = match priority {
+                    Some(job) => job,
+                    None => match jobs.recv() {
+                        Ok(Some(job)) => job,
+                        Ok(None) => continue,
+                        Err(_) => break,
+                    },
+                };
+                let is_current = || {
+                    current_ticket.load(Ordering::Relaxed) == job.ticket
+                        && job.draft_revision.is_none_or(|revision| {
+                            current_draft.load(Ordering::Relaxed) == revision
                         })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    ctx.request_repaint();
+                };
+                let comp = is_current().then(|| {
+                    compose_frame(
+                        &job.frame,
+                        &job.styles,
+                        &job.characters,
+                        &job.fonts,
+                        job.baseline.as_ref(),
+                        &job.obstacles,
+                        job.note_settings.as_deref(),
+                    )
+                });
+                let comp = comp.filter(|_| is_current());
+                let (comp, notes) =
+                    comp.map_or((None, Vec::new()), |(body, notes)| (Some(body), notes));
+                let size = frame_size(&job.frame);
+                if send
+                    .send(PreparedStory {
+                        epoch: job.epoch,
+                        ticket: job.ticket,
+                        frame_id: job.source_id.unwrap_or(job.frame.id),
+                        size,
+                        comp,
+                        draft: job.draft_revision.is_some(),
+                        notes,
+                    })
+                    .is_err()
+                {
+                    break;
                 }
+                ctx.request_repaint();
             })?;
         Ok(Self {
             tasks,
             results,
             pending: Default::default(),
             ticket,
+            latest_draft,
+            draft_revision,
         })
+    }
+
+    fn submit(&self, job: StoryJob) -> bool {
+        if job.draft_revision.is_some() {
+            *self.latest_draft.lock().unwrap() = Some(job);
+            // Wake an idle worker. A full queue already guarantees a wakeup.
+            !matches!(
+                self.tasks.try_send(None),
+                Err(std::sync::mpsc::TrySendError::Disconnected(_))
+            )
+        } else {
+            self.tasks.try_send(Some(job)).is_ok()
+        }
     }
 }
 
 fn frame_size(frame: &TextElement) -> FrameSize {
     (frame.width.to_bits(), frame.height.to_bits())
+}
+
+// A preview owns only its display text. A thread head may also store the
+// entire manuscript in story_content and raw_story_text.
+fn preview_content(frame: &TextElement) -> Option<&recto_core::model::types::StoryContent> {
+    if frame.story_start.is_some() {
+        frame.text_content.as_ref().or(frame.story_content.as_ref())
+    } else {
+        frame.story_content.as_ref().or(frame.text_content.as_ref())
+    }
+}
+
+fn preview_frame(frame: &TextElement, id: &str) -> TextElement {
+    let content = preview_content(frame);
+    let mut preview = preview_layout(frame, id);
+    if let Some(content) = content {
+        preview.text_content = Some(content.clone());
+    } else {
+        preview.text = frame
+            .raw_story_text
+            .as_deref()
+            .unwrap_or(&frame.text)
+            .to_owned();
+    }
+    preview
+}
+
+fn preview_layout(frame: &TextElement, id: &str) -> TextElement {
+    TextElement {
+        id: id.into(),
+        page_id: frame.page_id.clone(),
+        x: frame.x,
+        y: frame.y,
+        width: frame.width,
+        height: frame.height,
+        rotation: frame.rotation,
+        opacity: frame.opacity,
+        background_color: frame.background_color.clone(),
+        border_color: frame.border_color.clone(),
+        border_width_mm: frame.border_width_mm,
+        column_rule: frame.column_rule.clone(),
+        font_family: frame.font_family.clone(),
+        font_size_pt: frame.font_size_pt,
+        line_height: frame.line_height,
+        letter_spacing_pt: frame.letter_spacing_pt,
+        color: frame.color.clone(),
+        spot_color: frame.spot_color.clone(),
+        alignment: frame.alignment.clone(),
+        columns: frame.columns,
+        column_gutter_mm: frame.column_gutter_mm,
+        padding_mm: frame.padding_mm,
+        span_columns: frame.span_columns,
+        split_columns: frame.split_columns,
+        vertical_align: frame.vertical_align.clone(),
+        paragraph_style_id: frame.paragraph_style_id.clone(),
+        snap_to_baseline: frame.snap_to_baseline,
+        optical_margin_alignment: frame.optical_margin_alignment,
+        drop_cap_lines: frame.drop_cap_lines,
+        ..Default::default()
+    }
 }
 
 fn compose_frame(
@@ -369,31 +526,90 @@ fn compose_frame(
     characters: &[CharacterStyle],
     fonts: &FontManager,
     baseline: Option<&BaselineGridSettings>,
-) -> StoryCompositionResult {
+    obstacles: &[CanvasElement],
+    note_settings: Option<&PreviewNotes>,
+) -> (StoryCompositionResult, Vec<StoryLine>) {
     let plain;
-    let styled = if frame.story_start.is_some() {
-        frame.text_content.as_ref().or(frame.story_content.as_ref())
-    } else {
-        frame.story_content.as_ref().or(frame.text_content.as_ref())
-    };
-    let content = if let Some(content) = styled {
+    let content = if let Some(content) = preview_content(frame) {
         content
     } else {
         plain = recto_core::references::content_of(frame);
         &plain
     };
-    layout_story_paragraphs(
-        &content.paragraphs,
+    let options = StoryLayoutOptions {
+        baseline_grid: baseline,
+        obstacles,
+        ..Default::default()
+    };
+    let compose = |reserved| {
+        layout_story_paragraphs(
+            &content.paragraphs,
+            frame,
+            styles,
+            characters,
+            fonts,
+            reserved,
+            &options,
+        )
+    };
+    let body = compose(0.0);
+    let Some(settings) = note_settings else {
+        return (body, Vec::new());
+    };
+    let notes = recto_layout::story_layout::compose_footnotes_with_lookup(
+        settings.style.as_ref(),
         frame,
-        styles,
-        characters,
+        content,
+        &body.lines,
+        |id| settings.by_id.get(id),
+        &[],
         fonts,
-        0.0,
-        &StoryLayoutOptions {
-            baseline_grid: baseline,
-            ..Default::default()
-        },
-    )
+    );
+    if notes.reserved_height <= 0.0 {
+        return (body, Vec::new());
+    }
+    let padding = frame.padding_mm.max(0.0);
+    let size = settings
+        .style
+        .as_ref()
+        .and_then(|notes| notes.font_size_pt)
+        .unwrap_or(8.0);
+    let family = settings
+        .style
+        .as_ref()
+        .and_then(|notes| notes.font_family.as_deref())
+        .unwrap_or(&frame.font_family);
+    let height = size * PT_TO_MM / 0.72;
+    let top = frame.height - padding - notes.reserved_height + 3.0;
+    let lines = notes
+        .lines
+        .into_iter()
+        .map(|line| StoryLine {
+            segments: vec![recto_layout::story_layout::StorySegment {
+                width: fonts.measure_text(&line.text, family, size, 0.0),
+                text: line.text,
+                x: padding + line.x,
+                baseline_offset_mm: 0.0,
+                style: recto_layout::story_layout::RunStyle {
+                    font_family: family.into(),
+                    font_size_pt: size,
+                    color: frame.color.clone(),
+                    letter_spacing_pt: 0.0,
+                    bold: false,
+                    italic: false,
+                    underline: false,
+                },
+            }],
+            y: top + line.y,
+            height,
+            start: 0,
+            end: 0,
+            column: line.column,
+        })
+        .collect();
+    let mut body = compose(notes.reserved_height);
+    body.overset |= notes.overflow;
+    (body, lines)
 }
 
 struct RecentSpread {
@@ -411,15 +627,22 @@ pub struct GpuRenderCache {
     stories: HashMap<String, CachedStory>,
     recent_spreads: VecDeque<RecentSpread>,
     canvas_meshes: Option<CanvasMeshes>,
+    zoom_preview_until: Option<(f32, std::time::Instant)>,
     paper_meshes: Option<PaperMeshes>,
     translated_frame: Option<TranslatedFrame>,
     ruler_meshes: Option<RulerMeshes>,
     text_prep_pending: bool,
     text_prep_deadline: Option<std::time::Instant>,
     element_draw: Option<ElementDrawCache>,
+    paint_order: Option<SpreadPaintOrder>,
     inherited: Arc<Vec<CanvasElement>>,
+    wrap_obstacles: Arc<Vec<CanvasElement>>,
+    note_settings: Option<Arc<PreviewNotes>>,
+    note_revision: Option<(u64, u64)>,
     story_epoch: Option<StoryEpoch>,
     story_worker: Option<StoryWorker>,
+    text_draft: Option<(String, Arc<CanvasElement>)>,
+    text_draft_sequence: u64,
     images: HashMap<ImageKey, ArtworkPreview>,
     failed_artwork: std::collections::HashSet<ImageKey>,
     artwork_worker: Option<std::sync::mpsc::SyncSender<ArtworkJob>>,
@@ -429,6 +652,64 @@ pub struct GpuRenderCache {
 }
 
 impl GpuRenderCache {
+    pub(crate) fn set_text_draft(&mut self, frame: &TextElement, text: &str) {
+        if text == frame.text {
+            self.clear_text_draft();
+            return;
+        }
+        if self.text_draft.as_ref().is_some_and(|(id, element)| {
+            id == &frame.id
+                && matches!(element.as_ref(), CanvasElement::Text(draft) if draft.text == text)
+        }) {
+            return;
+        }
+        self.clear_text_draft();
+        self.text_draft_sequence += 1;
+        let draft_id = format!("{}#editor-draft-{}", frame.id, self.text_draft_sequence);
+        let mut draft = preview_layout(frame, &draft_id);
+        let original;
+        let styled = if frame.story_start.is_some() {
+            frame.text_content.as_ref()
+        } else {
+            preview_content(frame)
+        };
+        let content = if let Some(styled) = styled {
+            styled
+        } else {
+            let plain = if frame.story_start.is_some() {
+                &frame.text
+            } else {
+                frame.raw_story_text.as_ref().unwrap_or(&frame.text)
+            };
+            original = recto_core::story::plain_story(plain, frame.paragraph_style_id.as_deref());
+            &original
+        };
+        draft.text = text.to_owned();
+        draft.text_content = Some(recto_core::story::edit_story(content, text));
+        self.text_draft = Some((frame.id.clone(), Arc::new(CanvasElement::from(draft))));
+    }
+
+    pub(crate) fn clear_text_draft(&mut self) {
+        if let Some((_, draft)) = self.text_draft.take() {
+            self.stories.remove(draft.id());
+            if let Some(worker) = &mut self.story_worker {
+                worker.draft_revision.fetch_add(1, Ordering::Relaxed);
+                worker.latest_draft.lock().unwrap().take();
+                worker.pending.retain(|(_, id)| id != draft.id());
+            }
+        }
+    }
+
+    pub(crate) fn editing_lines(&self, frame_id: &str) -> &[StoryLine] {
+        let draft = self.text_draft.as_ref().and_then(|(id, element)| {
+            (id == frame_id)
+                .then(|| self.stories.get(element.id()))
+                .flatten()
+        });
+        draft
+            .or_else(|| self.stories.get(frame_id))
+            .map_or(&[], |story| story.comp.lines.as_slice())
+    }
     #[cfg(test)]
     pub(crate) fn loaded_artwork_count(&self) -> usize {
         self.images.len()
@@ -443,9 +724,89 @@ impl GpuRenderCache {
     }
 
     pub(crate) fn finish_frame_geometry_edit(&mut self, session: &StudioSession) {
-        if let Some(id) = session.first_selected_id() {
-            self.reuse_frame_draw_cache(session, id);
+        let Some(id) = session.first_selected_id() else {
+            return;
+        };
+        if self.geometry_layout_changed(session) && !self.update_geometry_layout(session, id) {
+            return;
         }
+        self.reuse_frame_draw_cache(session, id);
+    }
+
+    pub(crate) fn finish_frame_move(&mut self, session: &StudioSession) {
+        let layout_changed = self.geometry_layout_changed(session);
+        self.finish_frame_geometry_edit(session);
+        if layout_changed {
+            return;
+        }
+        let Some(id) = session.first_selected_id() else {
+            return;
+        };
+        let Some(meshes) = &mut self.canvas_meshes else {
+            return;
+        };
+        let Some(frame) = &mut self.translated_frame else {
+            return;
+        };
+        if meshes.view.live_element.as_deref() == Some(id)
+            && frame.view.live_element.as_deref() == Some(id)
+            && !frame.text_preview
+            && meshes.view.spread == session.state.active_spread_index
+            && frame.view.spread == meshes.view.spread
+            && meshes.view.revision.checked_add(1) == Some(session.canvas_revision)
+            && frame.view.revision == meshes.view.revision
+        {
+            // The two surrounding meshes already exclude the moved frame.
+            // Its translated mesh can paint the final position in the same stack.
+            meshes.view.revision = session.canvas_revision;
+            frame.view.revision = session.canvas_revision;
+        }
+    }
+
+    fn update_geometry_layout(&mut self, session: &StudioSession, id: &str) -> bool {
+        let epoch = (
+            session.layout_revision,
+            session.fonts.generation(),
+            session.state.active_spread_index,
+        );
+        if !self.story_epoch.is_some_and(|(revision, font, spread)| {
+            revision.checked_add(1) == Some(epoch.0) && (font, spread) == (epoch.1, epoch.2)
+        }) {
+            return false;
+        }
+        let Some(spread) = session.active_spread() else {
+            return false;
+        };
+        let Some(element) = spread.elements.iter().find(|element| element.id() == id) else {
+            return false;
+        };
+        self.stories.remove(id);
+        if let Some(index) = self
+            .wrap_obstacles
+            .iter()
+            .position(|obstacle| obstacle.id() == id)
+        {
+            Arc::make_mut(&mut self.wrap_obstacles)[index] = element.clone();
+            // Text wrap only considers obstacles on the frame's own page.
+            for frame in spread.elements.iter().chain(self.inherited.iter()) {
+                if matches!(frame, CanvasElement::Text(_)) && frame.page_id() == element.page_id() {
+                    self.stories.remove(frame.id());
+                    if let Some(draw) = &mut self.element_draw {
+                        draw.shapes.remove(frame.id());
+                    }
+                }
+            }
+        }
+        self.story_epoch = Some(epoch);
+        if let Some(worker) = &self.story_worker {
+            worker.ticket.fetch_add(1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    fn geometry_layout_changed(&self, session: &StudioSession) -> bool {
+        self.story_epoch
+            .is_some_and(|(revision, _, _)| revision != session.layout_revision)
     }
 
     fn reuse_frame_draw_cache(&mut self, session: &StudioSession, id: &str) {
@@ -461,6 +822,9 @@ impl GpuRenderCache {
     }
 
     pub(crate) fn finish_frame_text_change(&mut self, session: &StudioSession, id: &str) {
+        if self.wrap_layout_changed(session) {
+            return;
+        }
         let epoch = (
             session.layout_revision,
             session.fonts.generation(),
@@ -478,6 +842,13 @@ impl GpuRenderCache {
             }
         }
         self.reuse_frame_draw_cache(session, id);
+    }
+
+    fn wrap_layout_changed(&self, session: &StudioSession) -> bool {
+        !self.wrap_obstacles.is_empty()
+            && self
+                .story_epoch
+                .is_some_and(|(revision, _, _)| revision != session.layout_revision)
     }
 
     pub(crate) fn preparing_text(&self) -> bool {
@@ -575,6 +946,7 @@ impl GpuRenderCache {
         match std::thread::Builder::new()
             .name("recto-pdf-proof".into())
             .spawn(move || {
+                crate::lower_background_thread_priority();
                 let preview =
                     snapshot
                         .render_proof(key.1, &fonts, 1.5)
@@ -665,17 +1037,7 @@ impl GpuRenderCache {
         std::thread::Builder::new()
             .name("recto-image-preview".into())
             .spawn(move || {
-                // Preview decoding competes with the editor on low-core-count PCs.
-                #[cfg(target_os = "windows")]
-                {
-                    use windows::Win32::System::Threading::{
-                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
-                    };
-                    // SAFETY: This pseudo-handle names the calling worker thread.
-                    let _ = unsafe {
-                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
-                    };
-                }
+                crate::lower_background_thread_priority();
                 while let Ok(job) = jobs.recv() {
                     let image = decode_canvas_image_rgba(
                         &job.key.source,
@@ -706,14 +1068,19 @@ impl GpuRenderCache {
                     // frames that could not enqueue while that slot was occupied.
                     self.canvas_meshes = None;
                     let current = result.ticket == worker.ticket.load(Ordering::Relaxed)
-                        && Some(key.0) == self.story_epoch;
+                        && Some(key.0) == self.story_epoch
+                        && (!result.draft
+                            || self
+                                .text_draft
+                                .as_ref()
+                                .is_some_and(|(_, draft)| draft.id() == key.1));
                     if let Some(comp) = result.comp.filter(|_| current) {
                         if self.translated_frame.as_ref().is_some_and(|frame| {
                             frame.view.live_element.as_deref() == Some(key.1.as_str())
                         }) {
                             self.translated_frame = None;
                         }
-                        self.store_story(key.1, result.size, comp);
+                        self.store_story_with_notes(key.1, result.size, comp, result.notes);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -726,7 +1093,13 @@ impl GpuRenderCache {
         }
     }
 
-    fn store_story(&mut self, id: String, size: FrameSize, comp: StoryCompositionResult) {
+    fn store_story_with_notes(
+        &mut self,
+        id: String,
+        size: FrameSize,
+        comp: StoryCompositionResult,
+        notes: Vec<StoryLine>,
+    ) {
         if let Some(draw) = &mut self.element_draw {
             draw.shapes.remove(&id);
         }
@@ -752,8 +1125,14 @@ impl GpuRenderCache {
                 line_runs,
                 paint_scale: None,
                 text: HashMap::new(),
+                notes,
             },
         );
+    }
+
+    #[cfg(test)]
+    fn store_story(&mut self, id: String, size: FrameSize, comp: StoryCompositionResult) {
+        self.store_story_with_notes(id, size, comp, Vec::new());
     }
 
     fn get_or_layout_story(
@@ -774,29 +1153,47 @@ impl GpuRenderCache {
         let characters = state.character_styles.as_deref().unwrap_or_default();
         let grid = &state.settings.baseline_grid;
         let baseline = grid.enabled.then_some(grid);
+        let original_id = self
+            .text_draft
+            .as_ref()
+            .filter(|(_, draft)| draft.id() == frame.id)
+            .map(|(id, _)| id);
+        let frame_for_layout =
+            || preview_frame(frame, original_id.map_or(frame.id.as_str(), String::as_str));
         if let Some(worker) = self.story_worker.as_mut() {
             let epoch = self.story_epoch.expect("active canvas epoch");
             let key = (epoch, frame.id.clone());
-            if worker.pending.len() < 4
+            if (original_id.is_some() || worker.pending.len() < 4)
                 && !worker.pending.contains(&key)
-                && worker
-                    .tasks
-                    .try_send(StoryJob {
-                        epoch,
-                        ticket: worker.ticket.load(Ordering::Relaxed),
-                        frame: frame.clone(),
-                        fonts: Arc::clone(fonts),
-                        styles: state.paragraph_styles.clone(),
-                        characters: characters.to_vec(),
-                        baseline: baseline.cloned(),
-                    })
-                    .is_ok()
+                && worker.submit(StoryJob {
+                    epoch,
+                    ticket: worker.ticket.load(Ordering::Relaxed),
+                    frame: frame_for_layout(),
+                    fonts: Arc::clone(fonts),
+                    styles: state.paragraph_styles.clone(),
+                    characters: characters.to_vec(),
+                    baseline: baseline.cloned(),
+                    draft_revision: original_id
+                        .map(|_| worker.draft_revision.load(Ordering::Relaxed)),
+                    source_id: original_id.map(|_| frame.id.clone()),
+                    obstacles: Arc::clone(&self.wrap_obstacles),
+                    note_settings: self.note_settings.clone(),
+                })
             {
                 worker.pending.insert(key);
             }
         } else {
-            let comp = compose_frame(frame, &state.paragraph_styles, characters, fonts, baseline);
-            self.store_story(frame.id.clone(), size, comp);
+            let original = original_id.map(|_| frame_for_layout());
+            let (comp, notes) = compose_frame(
+                original.as_ref().unwrap_or(frame),
+                &state.paragraph_styles,
+                characters,
+                fonts,
+                baseline,
+                &self.wrap_obstacles,
+                self.note_settings.as_deref(),
+            );
+            self.store_story_with_notes(frame.id.clone(), size, comp, notes);
         }
         self.stories.get_mut(&frame.id)
     }
@@ -964,24 +1361,52 @@ pub fn hit_test_resize_handle(
     pointer_pos: Pos2,
     mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
 ) -> Option<(String, ResizeHandle)> {
-    for sel_id in selected_ids {
-        if let Some(el) = spread
+    let hit = |element: &CanvasElement| {
+        if !element_layout_editable(element, layers) {
+            return None;
+        }
+        let x = element.x() + page_offset_mm(spread, page_width_mm, element.page_id());
+        let bounds = Rect::from_min_max(
+            mm_to_pos(x, element.y()),
+            mm_to_pos(x + element.width(), element.y() + element.height()),
+        );
+        if !bounds.expand(7.0).contains(pointer_pos) {
+            return None;
+        }
+        ResizeHandle::ALL
+            .into_iter()
+            .find(|handle| (handle.pos(bounds) - pointer_pos).length_sq() <= 49.0)
+    };
+    match selected_ids {
+        [] => None,
+        [id] => spread
             .elements
             .iter()
-            .find(|e| e.id() == sel_id && element_is_selectable(e, layers))
-        {
-            let x = el.x() + page_offset_mm(spread, page_width_mm, el.page_id());
-            let tl = mm_to_pos(x, el.y());
-            let br = mm_to_pos(x + el.width(), el.y() + el.height());
-            let r = Rect::from_min_max(tl, br);
-            for handle in ResizeHandle::ALL {
-                if handle.pos(r).distance(pointer_pos) <= 7.0 {
-                    return Some((sel_id.clone(), handle));
+            .find(|element| element.id() == id && element_layout_editable(element, layers))
+            .and_then(|element| hit(element).map(|handle| (id.clone(), handle))),
+        ids => {
+            let mut priorities = HashMap::with_capacity(ids.len());
+            for (index, id) in ids.iter().enumerate() {
+                priorities.entry(id.as_str()).or_insert(index);
+            }
+            let mut best = None;
+            for element in &spread.elements {
+                let Some(&rank) = priorities.get(element.id()) else {
+                    continue;
+                };
+                if best.is_some_and(|(previous, _)| rank >= previous) {
+                    continue;
+                }
+                if let Some(handle) = hit(element) {
+                    best = Some((rank, handle));
+                    if rank == 0 {
+                        break;
+                    }
                 }
             }
+            best.map(|(rank, handle)| (ids[rank].clone(), handle))
         }
     }
-    None
 }
 
 pub fn paint_spread_gpu(
@@ -1028,17 +1453,31 @@ pub fn paint_spread_gpu(
             worker.ticket.fetch_add(1, Ordering::Relaxed);
         }
     }
+    let note_revision = (session.document_generation, session.layout_revision);
+    if cache.note_revision != Some(note_revision) {
+        cache.note_settings = PreviewNotes::from_document(&session.state.settings);
+        cache.note_revision = Some(note_revision);
+    }
     if cache.story_epoch != Some(epoch) {
         cache.inherited = Arc::new(parent_items(session, spread));
+        cache.wrap_obstacles = Arc::new(
+            cache
+                .inherited
+                .iter()
+                .chain(spread.elements.iter())
+                .filter(|element| {
+                    crate::canvas::has_text_wrap(element)
+                        && crate::canvas::element_is_visible(element, &session.state.layers)
+                })
+                .cloned()
+                .collect(),
+        );
     }
     cache.prepare_spread(epoch.0, epoch.1, epoch.2);
     cache.receive_artwork(ctx, epoch.2);
     cache.receive_story();
     cache.text_prep_pending = false;
     cache.text_prep_deadline = None;
-    if !matches!(motion, CanvasMotion::Move | CanvasMotion::LayoutPreview) {
-        cache.translated_frame = None;
-    }
     let live_element = (motion != CanvasMotion::Idle)
         .then(|| session.first_selected_id())
         .flatten();
@@ -1086,7 +1525,7 @@ pub fn paint_spread_gpu(
             Color32::WHITE,
         );
     } else {
-        let view = CanvasView {
+        let mut view = CanvasView {
             revision: session.canvas_revision,
             spread: session.state.active_spread_index,
             rect: canvas_rect,
@@ -1100,11 +1539,35 @@ pub fn paint_spread_gpu(
         };
         let atlas_size = ctx.fonts(|fonts| fonts.font_image_size());
         let content_rect = canvas_content_rect(canvas_rect);
+        let retained_move = motion == CanvasMotion::Idle
+            && cache.canvas_meshes.as_ref().is_some_and(|cached| {
+                let Some(id) = cached.view.live_element.as_ref() else {
+                    return false;
+                };
+                view.live_element = Some(id.clone());
+                let delta = Vec2::from(cached.view.pan) - Vec2::from(view.pan);
+                cached.atlas_size == atlas_size
+                    && cached.view.same_content_and_zoom(&view)
+                    && cached.coverage.contains_rect(content_rect.translate(delta))
+                    && cache.translated_frame.as_ref().is_some_and(|frame| {
+                        !frame.text_preview && frame.view.same_content_and_zoom(&view)
+                    })
+            });
+        if !retained_move {
+            view.live_element = live_element.map(str::to_owned);
+            if !matches!(motion, CanvasMotion::Move(_) | CanvasMotion::LayoutPreview) {
+                cache.translated_frame = None;
+            }
+        }
+        let live_element = view.live_element.clone();
+        let live_element = live_element.as_deref();
         let mut paper_view = view.clone();
         paper_view.live_element = None;
         let settings = &session.state.settings;
+        let paper_dimensions = [settings.width_mm, settings.height_mm];
         let paper_guides = view.guides.then(|| PaperGuides {
             bleed_mm: settings.bleed_mm,
+            facing_pages: settings.facing_pages,
             margins: settings.margins.clone(),
             column_count: settings.column_count,
             gutter_mm: settings.column_gutter_mm,
@@ -1120,7 +1583,12 @@ pub fn paint_spread_gpu(
                 || paper.view.scale != paper_view.scale
                 || paper.guides != paper_guides
                 || paper.view.pixels_per_point != paper_view.pixels_per_point
-                || paper.view.revision != paper_view.revision
+                || paper.dimensions != paper_dimensions
+                || paper
+                    .page_sides
+                    .iter()
+                    .map(String::as_str)
+                    .ne(spread.pages.iter().map(|page| page.side.as_str()))
                 || !paper.coverage.contains_rect(content_rect.translate(offset))
         }) {
             let layer = egui::LayerId::new(
@@ -1143,6 +1611,8 @@ pub fn paint_spread_gpu(
             };
             cache.paper_meshes = Some(PaperMeshes {
                 view: paper_view,
+                dimensions: paper_dimensions,
+                page_sides: spread.pages.iter().map(|page| page.side.clone()).collect(),
                 guides: paper_guides,
                 coverage,
                 meshes: record_canvas_meshes(ctx, layer, view.pixels_per_point),
@@ -1156,18 +1626,53 @@ pub fn paint_spread_gpu(
             paint_cached_meshes(painter, content_rect, &paper.meshes, delta);
         }
         trace("paper and guides");
-        let needs_recording = cache.canvas_meshes.as_ref().is_none_or(|cached| {
-            let offset = Vec2::new(
-                cached.view.pan[0] - view.pan[0],
-                cached.view.pan[1] - view.pan[1],
-            );
-            cached.atlas_size != atlas_size
-                || !cached.view.same_content_and_zoom(&view)
+        let zoom_preview = cache.canvas_meshes.as_ref().and_then(|cached| {
+            if motion != CanvasMotion::Idle
+                || cached.view.scale == view.scale
+                || live_element.is_some()
+                || cached.atlas_size != atlas_size
+                || !cached.view.same_content(&view)
+            {
+                return None;
+            }
+            let transform = view.transform_from(&cached.view);
+            if !transform.is_valid()
                 || !cached
                     .coverage
-                    .contains_rect(content_rect.translate(offset))
+                    .contains_rect(transform.inverse() * content_rect)
+            {
+                return None;
+            }
+            let now = std::time::Instant::now();
+            if cache
+                .zoom_preview_until
+                .is_none_or(|(zoom, _)| zoom != view.scale)
+            {
+                cache.zoom_preview_until =
+                    Some((view.scale, now + std::time::Duration::from_millis(80)));
+            }
+            let (_, deadline) = cache.zoom_preview_until?;
+            if deadline > now {
+                ctx.request_repaint_after(deadline - now);
+                Some(transform)
+            } else {
+                None
+            }
         });
+        let needs_recording = zoom_preview.is_none()
+            && cache.canvas_meshes.as_ref().is_none_or(|cached| {
+                let offset = Vec2::new(
+                    cached.view.pan[0] - view.pan[0],
+                    cached.view.pan[1] - view.pan[1],
+                );
+                cached.atlas_size != atlas_size
+                    || !cached.view.same_content_and_zoom(&view)
+                    || !cached
+                        .coverage
+                        .contains_rect(content_rect.translate(offset))
+            });
         if needs_recording {
+            cache.zoom_preview_until = None;
             // Artwork textures and font galleys are shared across entries. The
             // recorded shapes only survive when their positions and styling match.
             let mut element_view = view.clone();
@@ -1226,15 +1731,38 @@ pub fn paint_spread_gpu(
                 view.pan[0] - cached.view.pan[0],
                 view.pan[1] - cached.view.pan[1],
             );
-            paint_cached_meshes(painter, canvas_rect, &cached.meshes, delta);
+            let transform =
+                zoom_preview.unwrap_or_else(|| egui::emath::TSTransform::from_translation(delta));
+            paint_transformed_cached_meshes(painter, canvas_rect, &cached.meshes, transform);
         }
         if let Some(element) =
             live_element.and_then(|id| spread.elements.iter().find(|item| item.id() == id))
         {
             let clip = canvas_content_rect(canvas_rect);
             let offset = page_offset_mm(spread, session.state.settings.width_mm, element.page_id());
-            let to_page_pos = |x, y| to_pos(x + offset, y);
-            if motion == CanvasMotion::Move
+            let (dx, dy) = motion.translation().unwrap_or_default();
+            let to_page_pos = |x, y| to_pos(x + offset + dx, y + dy);
+            let draft = cache.text_draft.as_ref().and_then(|(id, draft)| {
+                (id == element.id() && motion == CanvasMotion::Edit).then(|| Arc::clone(draft))
+            });
+            let element = if let Some(draft) = draft.as_deref() {
+                if let CanvasElement::Text(text) = draft {
+                    if cache
+                        .get_or_layout_story(text, &session.state, &session.fonts)
+                        .is_some()
+                    {
+                        draft
+                    } else {
+                        element
+                    }
+                } else {
+                    element
+                }
+            } else {
+                element
+            };
+            if retained_move
+                || motion.translation().is_some()
                 || (motion == CanvasMotion::LayoutPreview
                     && matches!(element, CanvasElement::Text(_)))
             {
@@ -1269,7 +1797,15 @@ pub fn paint_spread_gpu(
         }
     }
     let accent = ctx.global_style().visuals.selection.stroke.color;
-    paint_selection_and_guides(painter, spread, session, &to_pos, &geom, accent);
+    paint_selection_and_guides(
+        &painter.with_clip_rect(canvas_content_rect(canvas_rect)),
+        spread,
+        session,
+        &to_pos,
+        &geom,
+        accent,
+        motion.translation(),
+    );
     trace("artwork and selection");
     paint_cached_rulers(
         painter,
@@ -1293,7 +1829,21 @@ pub(crate) fn paint_cached_meshes<'a>(
     meshes: impl IntoIterator<Item = &'a CachedMesh>,
     delta: Vec2,
 ) {
-    let source_view = viewport.intersect(painter.clip_rect()).translate(-delta);
+    paint_transformed_cached_meshes(
+        painter,
+        viewport,
+        meshes,
+        egui::emath::TSTransform::from_translation(delta),
+    );
+}
+
+fn paint_transformed_cached_meshes<'a>(
+    painter: &Painter,
+    viewport: Rect,
+    meshes: impl IntoIterator<Item = &'a CachedMesh>,
+    transform: egui::emath::TSTransform,
+) {
+    let source_view = transform.inverse() * viewport.intersect(painter.clip_rect());
     if !source_view.is_positive() {
         return;
     }
@@ -1306,12 +1856,8 @@ pub(crate) fn paint_cached_meshes<'a>(
                 list.add(clipped, egui::Shape::Mesh(Arc::clone(&cached.mesh)));
             }
         }
-        if delta != Vec2::ZERO {
-            list.transform_after_rounding_range(
-                start,
-                list.next_idx(),
-                egui::emath::TSTransform::from_translation(delta),
-            );
+        if transform != egui::emath::TSTransform::IDENTITY {
+            list.transform_after_rounding_range(start, list.next_idx(), transform);
         }
     });
 }
@@ -1654,17 +2200,44 @@ fn paint_spread_content(
             )
     };
     let inherited = Arc::clone(&cache.inherited);
-    let mut ordered: Vec<&CanvasElement> = inherited
-        .iter()
-        .chain(&spread.elements)
-        .filter(|element| element_is_visible(element, &session.state.layers))
-        .collect();
-    ordered.sort_by_key(|el| element_z_index(el));
+    let items = |index| {
+        if index < inherited.len() {
+            &inherited[index]
+        } else {
+            &spread.elements[index - inherited.len()]
+        }
+    };
+    if cache.paint_order.as_ref().is_none_or(|order| {
+        order.revision != session.canvas_revision
+            || order.spread != session.state.active_spread_index
+            || order.element_count != spread.elements.len()
+            || !Arc::ptr_eq(&order.inherited, &inherited)
+    }) {
+        let mut indices: Vec<_> = (0..inherited.len() + spread.elements.len())
+            .filter(|&index| element_is_visible(items(index), &session.state.layers))
+            .collect();
+        indices.sort_by_key(|&index| element_z_index(items(index)));
+        cache.paint_order = Some(SpreadPaintOrder {
+            revision: session.canvas_revision,
+            spread: session.state.active_spread_index,
+            element_count: spread.elements.len(),
+            inherited: Arc::clone(&inherited),
+            indices: Arc::new(indices),
+        });
+    }
+    let order = Arc::clone(
+        &cache
+            .paint_order
+            .as_ref()
+            .expect("paint order prepared")
+            .indices,
+    );
 
     #[cfg(test)]
     let measure = cache.measure_canvas_stages;
     let mut painter = painter;
-    for el in ordered {
+    for &index in order.iter() {
+        let el = items(index);
         if let Some((_, foreground)) = split_at.filter(|(id, _)| *id == el.id()) {
             // Only the moving frame is drawn live. Keep the surrounding meshes
             // in their original order, including frames with the same z-index.
@@ -2076,6 +2649,21 @@ fn paint_text_frame(painter: &Painter, t: &TextElement, frame_rect: Rect, px_per
             );
         }
     }
+    if let Some(rules) = recto_layout::story_layout::column_rules(t) {
+        if let Some(color) = parse_color32(rules.color, t.opacity) {
+            let painter = painter.with_clip_rect(frame_rect.intersect(painter.clip_rect()));
+            let width = (rules.width_pt * 25.4 / 72.0) as f32 * px_per_mm;
+            let top = frame_rect.top() + rules.top as f32 * px_per_mm;
+            let bottom = frame_rect.top() + rules.bottom as f32 * px_per_mm;
+            for position in rules.positions() {
+                let x = frame_rect.left() + position as f32 * px_per_mm;
+                painter.line_segment(
+                    [Pos2::new(x, top), Pos2::new(x, bottom)],
+                    Stroke::new(width, color),
+                );
+            }
+        }
+    }
 }
 
 fn paint_text_content(
@@ -2120,22 +2708,65 @@ fn paint_text_content(
     }
     let clipped = painter.with_clip_rect(visible);
     let opacity = t.opacity.clamp(0.0, 1.0) as f32;
+    let spot_preview = t
+        .spot_color
+        .as_deref()
+        .and_then(recto_layout::color::get_freetone_color)
+        .and_then(|ink| parse_color32(ink.hex, 1.0));
+    let overset = !use_previous_layout && story.comp.overset && story.size == frame_size(t);
+    if opacity == 0.0 && !overset {
+        return true;
+    }
+    let mut shapes = Vec::new();
+    if opacity > 0.0 && !story.notes.is_empty() {
+        let mut columns = std::collections::HashSet::new();
+        let color = parse_color32(&t.color, t.opacity).unwrap_or(Color32::BLACK);
+        for line in &story.notes {
+            if !columns.insert(line.column) {
+                continue;
+            }
+            let start = line.segments[0].x;
+            if let Some((end, y, stroke)) = recto_layout::story_layout::footnote_rule(
+                session.state.settings.footnote_settings.as_ref(),
+                t,
+                start,
+                line.y,
+            ) {
+                shapes.push(egui::Shape::line_segment(
+                    [
+                        tl + Vec2::new(start as f32, y as f32) * px_per_mm,
+                        tl + Vec2::new(end as f32, y as f32) * px_per_mm,
+                    ],
+                    Stroke::new((stroke * PT_TO_MM) as f32 * px_per_mm, color),
+                ));
+            }
+        }
+    }
     let mut pending = false;
     let max_padding = text_line_padding(story.max_line_font_size, px_per_mm);
-    let visible_indices = story.line_runs.iter().flat_map(|run| {
-        let lines = &story.comp.lines[run.clone()];
-        let above = lines.partition_point(|line| {
-            tl.y + line_baseline(line) as f32 * px_per_mm + max_padding < visible.top()
-        });
-        let through = lines.partition_point(|line| {
-            tl.y + line_baseline(line) as f32 * px_per_mm - max_padding <= visible.bottom()
-        });
-        run.start + above..run.start + through
-    });
-    for index in visible_indices {
-        let line = &story.comp.lines[index];
+    let visible_indices = story
+        .line_runs
+        .iter()
+        .flat_map(|run| {
+            let lines = &story.comp.lines[run.clone()];
+            let above = lines.partition_point(|line| {
+                tl.y + line_baseline(line) as f32 * px_per_mm + max_padding < visible.top()
+            });
+            let through = lines.partition_point(|line| {
+                tl.y + line_baseline(line) as f32 * px_per_mm - max_padding <= visible.bottom()
+            });
+            run.start + above..run.start + through
+        })
+        .chain(story.comp.lines.len()..story.comp.lines.len() + story.notes.len());
+    for index in visible_indices.filter(|_| opacity > 0.0) {
+        let (line, size) = if index < story.comp.lines.len() {
+            (&story.comp.lines[index], story.line_font_sizes[index])
+        } else {
+            let note = &story.notes[index - story.comp.lines.len()];
+            (note, note.segments[0].style.font_size_pt)
+        };
         let baseline = line_baseline(line) as f32 * px_per_mm;
-        let padding = text_line_padding(story.line_font_sizes[index], px_per_mm);
+        let padding = text_line_padding(size, px_per_mm);
         if tl.y + baseline + padding < visible.top() || tl.y + baseline - padding > visible.bottom()
         {
             continue;
@@ -2151,6 +2782,7 @@ fn paint_text_content(
             }
             let font_px =
                 (segment.style.font_size_pt as f32 * PT_TO_MM as f32 * px_per_mm).max(2.5);
+            let baseline = baseline + segment.baseline_offset_mm as f32 * px_per_mm;
             let font = egui_font_id_for_style(
                 &segment.style.font_family,
                 segment.style.bold,
@@ -2184,21 +2816,29 @@ fn paint_text_content(
             {
                 continue;
             }
-            let color = segment.color.gamma_multiply(opacity);
-            clipped.galley(pos, Arc::clone(&segment.galley), color);
+            let color = if index < story.comp.lines.len() {
+                spot_preview.unwrap_or(segment.color)
+            } else {
+                segment.color
+            }
+            .gamma_multiply(opacity);
+            if !segment.galley.is_empty() {
+                shapes.push(egui::Shape::galley(pos, Arc::clone(&segment.galley), color));
+            }
             if let Some((y, width, stroke)) = segment.underline {
-                clipped.line_segment(
+                shapes.push(egui::Shape::line_segment(
                     [
                         Pos2::new(pos.x, tl.y + y),
                         Pos2::new(pos.x + width, tl.y + y),
                     ],
                     Stroke::new(stroke, color),
-                );
+                ));
             }
         }
     }
+    clipped.extend(shapes);
 
-    if !use_previous_layout && story.comp.overset && story.size == frame_size(t) {
+    if overset {
         let sz = (3.8 * px_per_mm).clamp(8.0, 14.0);
         let badge = Rect::from_min_size(
             Pos2::new(frame_rect.max.x - sz - 2.0, frame_rect.max.y - sz - 2.0),
@@ -2224,26 +2864,39 @@ fn paint_selection_and_guides(
     mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
     geom: &SpreadGeometry,
     accent: Color32,
+    translation: Option<(f64, f64)>,
 ) {
-    for sel_id in &session.selected_ids {
-        if let Some(el) = spread
-            .elements
-            .iter()
-            .find(|e| e.id() == sel_id && element_is_selectable(e, &session.state.layers))
-        {
-            let x = el.x() + page_offset_mm(spread, session.state.settings.width_mm, el.page_id());
-            let srect = Rect::from_min_max(
-                mm_to_pos(x, el.y()),
-                mm_to_pos(x + el.width(), el.y() + el.height()),
-            );
+    let clip = painter.clip_rect();
+    if !clip.is_positive() {
+        return;
+    }
+    let paint_selected = |el: &CanvasElement| {
+        if element_is_selectable(el, &session.state.layers) {
+            let (dx, dy) = translation
+                .filter(|_| session.first_selected_id() == Some(el.id()))
+                .unwrap_or_default();
+            let x =
+                el.x() + page_offset_mm(spread, session.state.settings.width_mm, el.page_id()) + dx;
+            let y = el.y() + dy;
+            let srect =
+                Rect::from_min_max(mm_to_pos(x, y), mm_to_pos(x + el.width(), y + el.height()));
+            if !clip.intersects(srect.expand(5.0)) {
+                return;
+            }
             painter.rect_stroke(
                 srect,
                 CornerRadius::ZERO,
                 Stroke::new(1.5, accent),
                 StrokeKind::Outside,
             );
+            if !element_layout_editable(el, &session.state.layers) {
+                return;
+            }
             for handle in ResizeHandle::ALL {
                 let hrect = Rect::from_center_size(handle.pos(srect), Vec2::splat(6.5));
+                if !clip.intersects(hrect.expand(1.2)) {
+                    continue;
+                }
                 painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
                 painter.rect_stroke(
                     hrect,
@@ -2252,6 +2905,21 @@ fn paint_selection_and_guides(
                     StrokeKind::Outside,
                 );
             }
+        }
+    };
+    if let [id] = session.selected_ids.as_slice() {
+        if let Some(element) = spread.elements.iter().find(|element| element.id() == id) {
+            paint_selected(element);
+        }
+    } else if !session.selected_ids.is_empty() {
+        let ids: std::collections::HashSet<_> =
+            session.selected_ids.iter().map(String::as_str).collect();
+        for element in spread
+            .elements
+            .iter()
+            .filter(|element| ids.contains(element.id()))
+        {
+            paint_selected(element);
         }
     }
 
@@ -2295,6 +2963,19 @@ fn ruler_spacing(scale: f32) -> f64 {
         .into_iter()
         .find(|step| *step >= minimum)
         .unwrap_or(10.0 * power)
+}
+
+fn ruler_divisions(major: f64, scale: f64) -> i64 {
+    let magnitude = 10.0_f64.powf(major.log10().floor());
+    let candidates = if (1.5..2.5).contains(&(major / magnitude)) {
+        [10, 4, 2]
+    } else {
+        [10, 5, 2]
+    };
+    candidates
+        .into_iter()
+        .find(|&count| major * scale / count as f64 >= 7.0)
+        .unwrap_or(1)
 }
 
 fn paint_cached_rulers(
@@ -2420,27 +3101,21 @@ fn paint_ruler_ticks(
     let origin = f64::from(origin);
     let major = ruler_spacing(view.scale);
     let decimals = (-major.log10().floor()).clamp(0.0, 6.0) as usize;
-    // Divide 20 mm into 5 mm steps with a longer tick at 10 mm.
-    // The 10 and 50 mm intervals keep five evenly spaced subdivisions.
-    let magnitude = 10.0_f64.powf(major.log10().floor());
-    let divisions = if (1.5..2.5).contains(&(major / magnitude)) {
-        4
-    } else {
-        5
-    };
-    let step = major / f64::from(divisions);
+    // Use more detail when it fits without crowding adjacent ticks.
+    let divisions = ruler_divisions(major, scale);
+    let step = major / divisions as f64;
     let start = (f64::from(bounds.min[axis]) - origin) / scale;
     let end = (f64::from(bounds.max[axis]) - origin) / scale;
     for index in (start / step).ceil() as i64..=(end / step).floor() as i64 {
         let mm = index as f64 * step;
         let position = mm.mul_add(scale, origin) as f32;
-        let phase = index.rem_euclid(i64::from(divisions));
+        let phase = index.rem_euclid(divisions);
         let labeled = phase == 0;
         let tick = if index == 0 {
             10.0
         } else if labeled {
             7.0
-        } else if divisions == 4 && phase == 2 {
+        } else if divisions % 2 == 0 && phase == divisions / 2 {
             5.5
         } else {
             4.0
@@ -2470,13 +3145,19 @@ fn paint_ruler_ticks(
         ruler.line_segment([from, to], Stroke::new(1.0, color));
         if labeled {
             let value = if mm == 0.0 { 0.0 } else { mm };
-            let label = labels.layout_no_wrap(
-                format!("{value:.decimals$}"),
-                FontId::monospace(10.0),
-                color,
-            );
+            let caption = format!("{value:.decimals$}");
+            let mut label = labels.layout_no_wrap(caption.clone(), FontId::monospace(10.0), color);
+            let available = if axis == 0 {
+                (major * scale) as f32 - 6.0
+            } else {
+                label_pos.x - bounds.left() - 2.0
+            };
+            if label.size().x > available {
+                let size = (10.0 * available / label.size().x).floor().max(8.0);
+                label = labels.layout_no_wrap(caption, FontId::monospace(size), color);
+            }
             let label_rect = align.anchor_size(label_pos, label.size());
-            if bounds.contains_rect(label_rect) {
+            if label.size().x <= available && bounds.contains_rect(label_rect) {
                 // A separate clip keeps each label in its own mesh, so a
                 // translated strip can omit edge labels without remeshing.
                 labels
@@ -2513,7 +3194,421 @@ fn paint_ruler_cursor(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn overlapping_resize_handles_keep_selection_priority_and_skip_locked_frames() {
+        let mut session = StudioSession::default();
+        let a = session
+            .add_text_frame(20.0, 30.0, 90.0, 45.0, "First")
+            .unwrap();
+        let b = session
+            .add_text_frame(20.0, 30.0, 90.0, 45.0, "Second")
+            .unwrap();
+        let selection = [b.clone(), a.clone()];
+        let hit = |session: &StudioSession| {
+            hit_test_resize_handle(
+                session.active_spread().unwrap(),
+                &selection,
+                &session.state.layers,
+                session.state.settings.width_mm,
+                Pos2::new(20.0, 30.0),
+                &|x, y| Pos2::new(x as f32, y as f32),
+            )
+            .map(|(id, _)| id)
+        };
+        assert_eq!(hit(&session), Some(b.clone()));
+        session.set_frame_lock(&b, crate::canvas::FrameLock::Editorial);
+        assert_eq!(hit(&session), Some(a));
+    }
+
+    #[test]
+    fn selection_marks_only_visible_selected_objects_and_clips_to_document_view() {
+        let mut session = StudioSession::default();
+        session.active_spread_mut().unwrap().elements.clear();
+        let visible = session
+            .add_text_frame(20.0, 30.0, 90.0, 45.0, "Visible")
+            .unwrap();
+        let offscreen = session
+            .add_text_frame(600.0, 30.0, 90.0, 45.0, "Offscreen")
+            .unwrap();
+        session
+            .add_text_frame(140.0, 30.0, 40.0, 40.0, "Unselected")
+            .unwrap();
+        session.selected_ids = vec![visible, offscreen];
+        let ctx = egui::Context::default();
+        let clip = Rect::from_min_max(Pos2::new(42.0, 24.0), Pos2::new(350.0, 250.0));
+        let spread = session.active_spread().unwrap();
+        let geom = SpreadGeometry::for_spread(&session.state, spread);
+        let accent = Color32::from_rgb(36, 100, 230);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_selection_and_guides(
+                &ui.painter_at(clip),
+                spread,
+                &session,
+                &|x, y| Pos2::new(x as f32, y as f32),
+                &geom,
+                accent,
+                None,
+            );
+        });
+        output.textures_delta.clear();
+        let marks: Vec<_> = output.shapes.iter().filter(|item| {
+            matches!(&item.shape, egui::Shape::Rect(rect) if rect.stroke.color == accent)
+        }).collect();
+        assert_eq!(marks.len(), 6, "outline and five in-view handles");
+        assert!(marks.iter().all(|item| clip.contains_rect(item.clip_rect)));
+    }
+
+    #[test]
+    fn spot_ink_changes_reuse_galleys_and_restore_process_preview() {
+        let mut session = StudioSession::default();
+        let id = session
+            .add_text_frame(20.0, 20.0, 80.0, 30.0, "Ink proof")
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let ink = recto_layout::color::get_freetone_color("185 C").unwrap();
+        let spot = parse_color32(ink.hex, 1.0).unwrap();
+        let paint = |session: &StudioSession, cache: &mut GpuRenderCache| {
+            let element = session
+                .active_spread()
+                .unwrap()
+                .elements
+                .iter()
+                .find(|element| element.id() == id)
+                .unwrap();
+            let CanvasElement::Text(frame) = element else {
+                panic!("expected text")
+            };
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let bounds = Rect::from_min_size(Pos2::new(30.0, 30.0), Vec2::new(240.0, 90.0));
+                assert!(paint_text_content(
+                    &ui.painter_at(bounds),
+                    frame,
+                    bounds,
+                    3.0,
+                    session,
+                    cache,
+                    false
+                ));
+            });
+            output.textures_delta.clear();
+            let galley = Arc::clone(&cache.stories[&id].text[&0].segments[0].galley);
+            let uses_spot = output.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(text) if text.fallback_color == spot)
+            });
+            (galley, uses_spot)
+        };
+        let (original, uses_spot) = paint(&session, &mut cache);
+        assert!(!uses_spot);
+        let revision = session.layout_revision;
+        for enabled in [true, false] {
+            let CanvasElement::Text(frame) = session
+                .active_spread_mut()
+                .unwrap()
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == id)
+                .unwrap()
+            else {
+                panic!("expected text")
+            };
+            frame.spot_color = enabled.then(|| ink.name.to_owned());
+            session.commit_frame_appearance(&id, "Updated frame colors.");
+            cache.finish_frame_geometry_edit(&session);
+            let (galley, uses_spot) = paint(&session, &mut cache);
+            assert!(Arc::ptr_eq(&original, &galley));
+            assert_eq!(uses_spot, enabled);
+            assert_eq!(session.layout_revision, revision);
+        }
+    }
+
+    #[test]
+    fn ruler_tick_density_tracks_zoom_without_crowding() {
+        for scale in [0.1_f32, 0.5, 1.0, 4.0, 20.0, 200.0] {
+            let major = ruler_spacing(scale);
+            let divisions = ruler_divisions(major, f64::from(scale));
+            assert!(major * f64::from(scale) / divisions as f64 >= 7.0);
+        }
+        assert!(ruler_divisions(20.0, 5.0) > ruler_divisions(20.0, 2.6));
+    }
+
+    #[test]
+    fn newest_text_draft_replaces_older_jobs_even_when_background_queue_is_full() {
+        let (tasks, jobs) = std::sync::mpsc::sync_channel(1);
+        let (_, results) = std::sync::mpsc::sync_channel(1);
+        let worker = StoryWorker {
+            tasks,
+            results,
+            pending: Default::default(),
+            ticket: Default::default(),
+            latest_draft: Default::default(),
+            draft_revision: Default::default(),
+        };
+        let job = |id: &str, draft_revision| StoryJob {
+            epoch: (1, 1, 0),
+            ticket: 0,
+            frame: TextElement {
+                id: id.into(),
+                ..Default::default()
+            },
+            fonts: Arc::new(FontManager::new()),
+            styles: Vec::new(),
+            characters: Vec::new(),
+            baseline: None,
+            draft_revision,
+            source_id: None,
+            obstacles: Arc::default(),
+            note_settings: None,
+        };
+        assert!(worker.submit(job("background", None)));
+        assert!(worker.submit(job("obsolete draft", Some(0))));
+        assert!(worker.submit(job("latest draft", Some(1))));
+        assert_eq!(
+            worker.latest_draft.lock().unwrap().take().unwrap().frame.id,
+            "latest draft",
+        );
+        assert_eq!(jobs.try_recv().unwrap().unwrap().frame.id, "background");
+    }
+
+    #[test]
+    fn queued_thread_head_preview_owns_only_its_visible_story_slice() {
+        let frame = TextElement {
+            id: "head".into(),
+            text: "Visible text".into(),
+            story_start: Some(0),
+            story_content: Some(recto_core::story::plain_story(
+                &"Full manuscript ".repeat(4096),
+                None,
+            )),
+            raw_story_text: Some("Full manuscript ".repeat(4096)),
+            text_content: Some(recto_core::story::plain_story("Visible text", None)),
+            background_color: "#faead0".into(),
+            border_width_mm: 0.5,
+            ..Default::default()
+        };
+        let preview = preview_frame(&frame, &frame.id);
+        assert_eq!(preview.id, frame.id);
+        assert_eq!(preview.text_content, frame.text_content);
+        assert!(preview.story_content.is_none());
+        assert!(preview.raw_story_text.is_none());
+        let fonts = FontManager::new();
+        let compose =
+            |frame: &TextElement| compose_frame(frame, &[], &[], &fonts, None, &[], None).0;
+        assert_eq!(
+            serde_json::to_value(compose(&frame)).unwrap(),
+            serde_json::to_value(compose(&preview)).unwrap(),
+        );
+        let mut cache = GpuRenderCache::default();
+        cache.set_text_draft(&frame, "Edited text");
+        let (_, draft) = cache.text_draft.as_ref().unwrap();
+        let CanvasElement::Text(draft) = draft.as_ref() else {
+            panic!("Expected a text draft");
+        };
+        assert_eq!(draft.text, "Edited text");
+        assert_eq!(draft.background_color, frame.background_color);
+        assert_eq!(draft.border_width_mm, frame.border_width_mm);
+        assert!(draft.story_content.is_none());
+        assert!(draft.raw_story_text.is_none());
+        assert_eq!(
+            recto_core::story::story_text(draft.text_content.as_ref().unwrap()),
+            "Edited text"
+        );
+    }
+
+    #[test]
+    fn canvas_composes_the_inserted_footnote_below_the_body() {
+        let mut session = StudioSession::default();
+        let id = session
+            .add_text_frame(20.0, 20.0, 100.0, 80.0, "A source")
+            .unwrap();
+        session.append_footnote(&id, "The source details.").unwrap();
+        let CanvasElement::Text(frame) = session
+            .active_spread()
+            .unwrap()
+            .elements
+            .iter()
+            .find(|element| element.id() == id)
+            .unwrap()
+        else {
+            panic!("expected text frame")
+        };
+        let preview_notes = PreviewNotes::from_document(&session.state.settings).unwrap();
+        let (body, notes) = compose_frame(
+            frame,
+            &[],
+            &[],
+            &session.fonts,
+            None,
+            &[],
+            Some(&preview_notes),
+        );
+        assert!(!body.overset);
+        assert_eq!(notes[0].segments[0].text, "1. The source details.");
+        assert!(notes[0].y > body.lines[0].y + body.lines[0].height);
+        assert!(line_baseline(&notes[0]) < frame.height);
+    }
+
+    #[test]
+    fn moving_a_wrap_obstacle_recomposes_another_frame_on_canvas() {
+        use recto_core::model::types::TextWrapSettings;
+
+        let mut session = StudioSession::default();
+        session.active_spread_mut().unwrap().elements.clear();
+        let text = session
+            .add_text_frame(20.0, 20.0, 120.0, 80.0, &"Sample text ".repeat(12))
+            .unwrap();
+        let facing = session
+            .add_text_frame(20.0, 20.0, 120.0, 80.0, "Facing page")
+            .unwrap();
+        let shape = session
+            .add_shape_element("rectangle", 20.0, 20.0, 40.0, 35.0, "#aaaaaa")
+            .unwrap();
+        let spread = session.active_spread_mut().unwrap();
+        let page_id = spread.pages[1].id.clone();
+        let CanvasElement::Text(other) = spread
+            .elements
+            .iter_mut()
+            .find(|element| element.id() == facing)
+            .unwrap()
+        else {
+            panic!("expected text frame")
+        };
+        other.page_id = page_id;
+        let item = spread
+            .elements
+            .iter_mut()
+            .find(|element| element.id() == shape)
+            .unwrap();
+        let CanvasElement::Shape(item) = item else {
+            panic!("expected shape")
+        };
+        item.text_wrap = Some(TextWrapSettings {
+            mode: "boundingBox".into(),
+            standoff_mm: 3.0,
+        });
+        session.commit_active_spread("Set text wrap.");
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let paint = |session: &StudioSession, cache: &mut GpuRenderCache| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let bounds = Rect::from_min_size(Pos2::ZERO, Vec2::new(1000.0, 800.0));
+                paint_spread_gpu(
+                    &ui.painter_at(bounds),
+                    bounds,
+                    session,
+                    cache,
+                    session.active_spread().unwrap(),
+                    None,
+                    CanvasMotion::Idle,
+                );
+            });
+            output.textures_delta.clear();
+            cache.stories[&text].comp.lines[0].segments[0].x
+        };
+        let wrapped_x = paint(&session, &mut cache);
+        assert!(cache.stories.contains_key(&facing));
+        session.select_single(Some(&shape));
+        let layout_revision = session.layout_revision;
+        let CanvasElement::Shape(obstacle) = session
+            .active_spread_mut()
+            .unwrap()
+            .elements
+            .iter_mut()
+            .find(|element| element.id() == shape)
+            .unwrap()
+        else {
+            panic!("expected wrap obstacle");
+        };
+        obstacle.opacity = 0.5;
+        session.commit_frame_opacity();
+        cache.finish_frame_geometry_edit(&session);
+        assert_eq!(session.layout_revision, layout_revision);
+        assert_eq!(paint(&session, &mut cache), wrapped_x);
+        assert!(session.move_selected_live_mm(20.0, 140.0, false));
+        session.commit_frame_move("Moved wrap obstacle.");
+        cache.finish_frame_geometry_edit(&session);
+        assert!(!cache.stories.contains_key(&text));
+        assert!(cache.stories.contains_key(&facing));
+        let clear_x = paint(&session, &mut cache);
+        assert!(wrapped_x > clear_x + 30.0, "{wrapped_x} vs {clear_x}");
+
+        let spread = session.active_spread_mut().unwrap();
+        spread.elements.retain(|element| element.id() != shape);
+        spread.master_spread_id = None;
+        session.state.settings.baseline_grid.enabled = true;
+        session.state.settings.baseline_grid.increment_pt = 12.0;
+        session.state.settings.baseline_grid.start_mm = 0.0;
+        session.commit_active_spread("Enabled the baseline grid.");
+        paint(&session, &mut cache);
+        let local_y = cache.stories[&text].comp.lines[0].y;
+        session.select_single(Some(&text));
+        assert!(session.move_selected_live_mm(20.0, 21.25, false));
+        session.commit_frame_move("Moved text on the grid.");
+        cache.finish_frame_move(&session);
+        assert!(!cache.stories.contains_key(&text));
+        assert!(cache.stories.contains_key(&facing));
+        paint(&session, &mut cache);
+        let moved_y = cache.stories[&text].comp.lines[0].y;
+        assert!((moved_y - local_y).abs() > 0.1);
+    }
+
     use super::*;
+
+    #[test]
+    fn zoom_reuses_canvas_meshes_until_the_view_settles() {
+        let mut session = StudioSession::default();
+        let spread = session.active_spread_mut().unwrap();
+        spread.elements.clear();
+        spread.master_spread_id = None;
+        session
+            .add_text_frame(
+                22.0,
+                34.0,
+                110.0,
+                70.0,
+                &"This copy keeps its line breaks. ".repeat(8),
+            )
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let paint = |session: &StudioSession, cache: &mut GpuRenderCache| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(1050.0, 780.0));
+                paint_spread_gpu(
+                    &ui.painter_at(canvas),
+                    canvas,
+                    session,
+                    cache,
+                    session.active_spread().unwrap(),
+                    None,
+                    CanvasMotion::Idle,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        paint(&session, &mut cache);
+        paint(&session, &mut cache);
+        let original = cache.canvas_meshes.as_ref().unwrap();
+        let original_zoom = original.view.scale;
+        let mesh = Arc::clone(&original.meshes[0].mesh);
+        session.zoom = original_zoom * 1.15;
+        let shapes = paint(&session, &mut cache);
+        assert_eq!(
+            cache.canvas_meshes.as_ref().unwrap().view.scale,
+            original_zoom
+        );
+        assert!(shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(existing) if Arc::ptr_eq(existing, &mesh))
+                && (shape.transform_after_tessellation.scaling - 1.15).abs() < 0.001
+        }));
+        cache.zoom_preview_until = Some((session.zoom, std::time::Instant::now()));
+        paint(&session, &mut cache);
+        assert_eq!(
+            cache.canvas_meshes.as_ref().unwrap().view.scale,
+            session.zoom
+        );
+    }
 
     #[test]
     fn dragging_preserves_the_paint_order_of_overlapping_frames() {
@@ -2547,31 +3642,60 @@ mod tests {
         session.select_single(Some("moving"));
         let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let mut cache = GpuRenderCache::default();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            paint_spread_gpu(
-                &ui.painter_at(canvas),
-                canvas,
-                &session,
-                &mut cache,
-                session.active_spread().unwrap(),
-                None,
-                CanvasMotion::Move,
-            );
-        });
-        output.textures_delta.clear();
-        let actual: Vec<_> = output
-            .shapes
-            .iter()
-            .filter_map(|shape| {
-                let egui::Shape::Mesh(mesh) = &shape.shape else {
-                    return None;
-                };
-                colors
-                    .into_iter()
-                    .find(|color| mesh.vertices.iter().any(|vertex| vertex.color == *color))
-            })
-            .collect();
-        assert_eq!(actual, colors);
+        let paint = |session: &StudioSession, cache: &mut GpuRenderCache, motion| {
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                paint_spread_gpu(
+                    &ui.painter_at(canvas),
+                    canvas,
+                    session,
+                    cache,
+                    session.active_spread().unwrap(),
+                    None,
+                    motion,
+                );
+            });
+            output.textures_delta.clear();
+            output
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Mesh(mesh) = &shape.shape else {
+                        return None;
+                    };
+                    colors
+                        .into_iter()
+                        .find(|color| mesh.vertices.iter().any(|vertex| vertex.color == *color))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paint(&session, &mut cache, CanvasMotion::Move((6.0, 0.0))),
+            colors
+        );
+        let order = Arc::clone(&cache.paint_order.as_ref().unwrap().indices);
+        cache.canvas_meshes = None;
+        assert_eq!(
+            paint(&session, &mut cache, CanvasMotion::Move((9.0, 0.0))),
+            colors
+        );
+        assert!(Arc::ptr_eq(
+            &order,
+            &cache.paint_order.as_ref().unwrap().indices
+        ));
+        let paper = Arc::clone(&cache.paper_meshes.as_ref().unwrap().meshes[0].mesh);
+        let below = Arc::clone(&cache.canvas_meshes.as_ref().unwrap().meshes[0].mesh);
+        let above = Arc::clone(&cache.canvas_meshes.as_ref().unwrap().foreground[0].mesh);
+        assert!(session.move_selected_live_mm(65.0, 60.0, false));
+        session.commit_frame_move("Moved frame.");
+        cache.finish_frame_move(&session);
+        assert_eq!(paint(&session, &mut cache, CanvasMotion::Idle), colors);
+        let cached = cache.canvas_meshes.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&below, &cached.meshes[0].mesh));
+        assert!(Arc::ptr_eq(&above, &cached.foreground[0].mesh));
+        assert!(Arc::ptr_eq(
+            &paper,
+            &cache.paper_meshes.as_ref().unwrap().meshes[0].mesh
+        ));
     }
 
     #[test]
@@ -2658,6 +3782,7 @@ mod tests {
                             text: format!("Line {index}"),
                             x: if index < 1000 { 0.0 } else { 100.0 },
                             width: 60.0,
+                            baseline_offset_mm: 0.0,
                             style: style.clone(),
                         }],
                         y: (index % 1000) as f64 * 12.0,
@@ -3021,6 +4146,8 @@ mod tests {
             results,
             pending: [key.clone()].into(),
             ticket: Arc::clone(&ticket),
+            latest_draft: Default::default(),
+            draft_revision: Default::default(),
         });
         cache.prepare_spread(1, 1, 1);
         cache.prepare_spread(epoch.0, epoch.1, epoch.2);
@@ -3032,6 +4159,8 @@ mod tests {
                     ticket: generation,
                     frame_id: key.1.clone(),
                     size: (0, 0),
+                    draft: false,
+                    notes: Vec::new(),
                     comp: Some(StoryCompositionResult {
                         lines: Vec::new(),
                         consumed,
@@ -3080,6 +4209,8 @@ mod tests {
             results,
             pending: [(old_epoch, "obsolete".to_owned())].into(),
             ticket: Arc::new(AtomicU64::new(0)),
+            latest_draft: Default::default(),
+            draft_revision: Default::default(),
         });
         assert!(story_sender
             .send(PreparedStory {
@@ -3087,6 +4218,8 @@ mod tests {
                 ticket: 0,
                 frame_id: "obsolete".to_owned(),
                 size: (0, 0),
+                draft: false,
+                notes: Vec::new(),
                 comp: None,
             })
             .is_ok());
