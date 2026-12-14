@@ -1,6 +1,41 @@
 use recto_core::model::*;
 
 #[test]
+fn validates_a_long_text_thread_and_rejects_a_loop() {
+    let mut state = ProjectState::default();
+    let spread = &mut state.spreads[0];
+    let page_id = spread.pages[0].id.clone();
+    let count = 2048usize;
+    spread.elements = (0..count)
+        .map(|index| {
+            CanvasElement::from(TextElement {
+                id: format!("frame-{index}"),
+                page_id: page_id.clone(),
+                prev_frame_id: index.checked_sub(1).map(|prev| format!("frame-{prev}")),
+                next_frame_id: (index + 1 < count).then(|| format!("frame-{}", index + 1)),
+                story_content: Some(recto_core::story::plain_story("A line of text.", None)),
+                ..Default::default()
+            })
+        })
+        .collect();
+    let defaults = ProjectState::default();
+    let parsed = parse_project(&serde_json::to_string(&state).unwrap(), &defaults).unwrap();
+    assert_eq!(parsed.spreads[0].elements.len(), count);
+
+    let elements = &mut state.spreads[0].elements;
+    let CanvasElement::Text(head) = &mut elements[0] else {
+        unreachable!()
+    };
+    head.prev_frame_id = Some(format!("frame-{}", count - 1));
+    let CanvasElement::Text(tail) = &mut elements[count - 1] else {
+        unreachable!()
+    };
+    tail.next_frame_id = Some("frame-0".into());
+    let error = parse_project(&serde_json::to_string(&state).unwrap(), &defaults).unwrap_err();
+    assert_eq!(error.problem, "circular text-frame link");
+}
+
+#[test]
 fn test_default_project_initialization() {
     let default_state = ProjectState::default();
     assert_eq!(default_state.settings.title, "Recto Editorial Spread");

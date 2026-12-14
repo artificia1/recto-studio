@@ -1,3 +1,4 @@
+use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -207,6 +208,132 @@ pub(crate) struct PreparedPublication {
     composed_head: Option<String>,
 }
 
+pub(crate) enum InterchangeFormat {
+    Idml,
+    Scribus,
+    Indd,
+    Pdf,
+}
+
+impl InterchangeFormat {
+    pub(crate) fn from_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "idml" => Some(Self::Idml),
+            "sla" | "gz" => Some(Self::Scribus),
+            "indd" => Some(Self::Indd),
+            "pdf" => Some(Self::Pdf),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn read(self, path: &Path) -> Result<(PreparedPublication, String), String> {
+        if matches!(self, Self::Pdf) {
+            let limit = 128 * 1024 * 1024;
+            let size = std::fs::metadata(path)
+                .map_err(|error| format!("Failed reading input: {error}"))?
+                .len();
+            if size > limit {
+                return Err(format!(
+                    "This import accepts files up to {} MiB.",
+                    limit / (1024 * 1024)
+                ));
+            }
+        }
+        let bytes = std::fs::read(path).map_err(|e| format!("Failed reading input: {e}"))?;
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("import");
+        let (state, message) = match self {
+            Self::Idml => {
+                let st = parse_idml_package(&bytes)?;
+                (st, format!("Imported IDML {fname}."))
+            }
+            Self::Scribus => {
+                let rep = parse_scribus_document(&bytes, fname)?;
+                (
+                    rep.project,
+                    format!("Imported Scribus {fname} ({} items).", rep.imported),
+                )
+            }
+            Self::Indd => {
+                let st = parse_indd_to_project_state(&bytes, Some(fname))?;
+                (st, format!("Recovered INDD text from {fname}."))
+            }
+            Self::Pdf => {
+                let mut project = initial_editorial_state();
+                project.spreads.clear();
+                project.master_spreads.clear();
+                project.settings.facing_pages = false;
+                project.settings.preset = PagePreset::Custom;
+                project.settings.title = path
+                    .file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+                project.active_spread_index = 0;
+                let mut encoded_bytes = 0usize;
+                recto_export::pdf_flatten::visit_pdf_page_previews(
+                    bytes,
+                    100,
+                    |index, [w, h], width, height, rgba| {
+                        use recto_layout::{color::encode_rgba_png, fonts::encode_base64};
+                        let png = encode_rgba_png(width, height, rgba)?;
+                        encoded_bytes += png.len().div_ceil(3) * 4;
+                        if encoded_bytes > 40 * 1024 * 1024 {
+                            return Err(
+                                "PDF preview images exceed 40 MiB. Import a smaller section."
+                                    .into(),
+                            );
+                        }
+                        if index == 0 {
+                            project.settings.width_mm = w;
+                            project.settings.height_mm = h;
+                            project.settings.bleed_mm = 0.0;
+                        }
+                        let scale =
+                            (project.settings.width_mm / w).min(project.settings.height_mm / h);
+                        let page_number = index as u32 + 1;
+                        let page_id = format!("placed-pdf-page-{page_number}");
+                        let image = ImageElement {
+                            id: format!("placed-pdf-image-{page_number}"),
+                            page_id: page_id.clone(),
+                            opacity: 1.0,
+                            width: w * scale,
+                            height: h * scale,
+                            x: (project.settings.width_mm - w * scale) * 0.5,
+                            y: (project.settings.height_mm - h * scale) * 0.5,
+                            src: format!("data:image/png;base64,{}", encode_base64(&png)).into(),
+                            name: Some(format!("PDF page {page_number}")),
+                            ..Default::default()
+                        };
+                        project.spreads.push(Spread {
+                            id: format!("placed-pdf-spread-{page_number}"),
+                            spread_index: index as i32,
+                            master_spread_id: None,
+                            detached_master_element_ids: None,
+                            pages: vec![Page {
+                                id: page_id,
+                                page_number,
+                                side: "single".into(),
+                                section: None,
+                            }],
+                            elements: vec![CanvasElement::from(image)].into(),
+                        });
+                        Ok(())
+                    },
+                )?;
+                let pages = project.spreads.len();
+                (
+                    project,
+                    format!("Placed {pages} pages from {fname} as images."),
+                )
+            }
+        };
+        Ok((PreparedPublication::new(state), message))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum TextFit {
     Frame,
@@ -411,6 +538,7 @@ impl ImportedFont {
 
 impl PreparedPublication {
     pub(crate) fn new(mut state: ProjectState) -> Self {
+        share_embedded_artwork(&mut state);
         let next_id = next_document_id(&state);
         let preflight_issues = run_editor_preflight(&state);
         let preflight_errors = count_preflight_errors(&preflight_issues);
@@ -436,6 +564,74 @@ impl PreparedPublication {
             manager,
             definitions,
         });
+    }
+
+    pub(crate) fn prepare_shared(
+        mut state: ProjectState,
+        current: &FontManager,
+        system: &SystemFontBlobs,
+    ) -> Self {
+        let manager = Arc::new(current.snapshot());
+        let definitions = prepare_editor_fonts(&state, system, &manager);
+        // Collaborative text stores an authoritative manuscript at the head.
+        // Rebuild local text slices before showing or exporting the document.
+        let mut replacements = Vec::new();
+        {
+            let index = recto_core::story::index_story_frames(&state.spreads);
+            for head in index
+                .values()
+                .filter(|frame| frame.prev_frame_id.is_none() && frame.next_frame_id.is_some())
+            {
+                let chain = recto_core::story::story_frames_from_index(&index, &head.id);
+                let content = recto_core::references::content_of(head);
+                let paragraphs = recto_layout::story_layout::StoryParagraphIndex::new(&content);
+                let ranges = paragraphs.reflow_ranges(
+                    &chain,
+                    &state.paragraph_styles,
+                    state.character_styles.as_deref().unwrap_or_default(),
+                    &manager,
+                );
+                let last = chain.len().saturating_sub(1);
+                for (position, (frame, range)) in chain.iter().zip(ranges).enumerate() {
+                    let end = if position == last {
+                        paragraphs.len()
+                    } else {
+                        range.end
+                    };
+                    let slice = recto_core::model::types::StoryContent {
+                        version: content.version,
+                        paragraphs: paragraphs.slice(range.start, end),
+                    };
+                    replacements.push((frame.id.clone(), range.start, end, slice));
+                }
+            }
+        }
+        let mut replacements: HashMap<_, _> = replacements
+            .into_iter()
+            .map(|(id, start, end, slice)| (id, (start, end, slice)))
+            .collect();
+        for spread in &mut state.spreads {
+            for element in &mut spread.elements {
+                if let CanvasElement::Text(frame) = element {
+                    if let Some((start, end, slice)) = replacements.remove(&frame.id) {
+                        frame.text = story_text(&slice);
+                        frame.story_start = Some(start);
+                        frame.story_end = Some(end);
+                        frame.text_content = Some(slice.clone());
+                        if frame.prev_frame_id.is_some() {
+                            frame.story_content = Some(slice);
+                            frame.raw_story_text = None;
+                        }
+                    }
+                }
+            }
+        }
+        let mut publication = Self::new(state);
+        publication.fonts = Some(PreparedFonts {
+            manager,
+            definitions,
+        });
+        publication
     }
 
     fn from_manuscript(
@@ -469,6 +665,43 @@ impl PreparedPublication {
             definitions,
         });
         publication
+    }
+}
+
+fn share_embedded_artwork(state: &mut ProjectState) {
+    let mut sources = std::collections::HashSet::<Arc<str>>::new();
+    let mut shared_source = |element: &CanvasElement| {
+        let CanvasElement::Image(image) = element else {
+            return None;
+        };
+        if !image.src.starts_with("data:") {
+            return None;
+        }
+        if let Some(source) = sources.get(&image.src) {
+            return (!Arc::ptr_eq(source, &image.src)).then(|| Arc::clone(source));
+        }
+        sources.insert(Arc::clone(&image.src));
+        None
+    };
+    for spread in &mut state.spreads {
+        for index in 0..spread.elements.len() {
+            if let Some(source) = shared_source(&spread.elements[index]) {
+                if let CanvasElement::Image(image) = &mut spread.elements[index] {
+                    image.src = source;
+                }
+            }
+        }
+    }
+    for element in state
+        .master_spreads
+        .iter_mut()
+        .flat_map(|master| &mut master.elements)
+    {
+        if let Some(source) = shared_source(element) {
+            if let CanvasElement::Image(image) = element {
+                image.src = source;
+            }
+        }
     }
 }
 
@@ -594,7 +827,7 @@ impl StudioSnapshot {
         write_project(&self.into_project(), path)
     }
 
-    fn into_project(self) -> ProjectState {
+    pub(crate) fn into_project(self) -> ProjectState {
         let mut state = self.metadata;
         state.spreads = self.spreads.into_iter().map(Arc::unwrap_or_clone).collect();
         state
@@ -621,7 +854,10 @@ impl StudioSnapshot {
     ) -> Self {
         let spreads = std::mem::take(&mut state.spreads);
         let metadata = state.clone();
-        let previous = previous.filter(|snapshot| snapshot.spreads.len() == spreads.len());
+        // General captures compare each spread they can match. The active-only
+        // fast path still requires a stable spread count and ordering.
+        let edited_spread = edited_spread
+            .filter(|_| previous.is_some_and(|snapshot| snapshot.spreads.len() == spreads.len()));
         let spreads_in_history = spreads
             .iter()
             .enumerate()
@@ -754,6 +990,13 @@ struct LinkedFrameUpdate {
     source: Option<(String, recto_core::model::types::StoryContent)>,
 }
 
+#[derive(Default)]
+struct SelectedFrameIndices {
+    revision: Option<(u64, usize, usize)>,
+    ids: Vec<String>,
+    indices: Vec<(usize, usize)>,
+}
+
 pub struct StudioSession {
     pub state: ProjectState,
     history: StateHistory<StudioSnapshot>,
@@ -771,6 +1014,8 @@ pub struct StudioSession {
     pub right_tab: RightTab,
     pub modal: Option<ModalDialog>,
     pub selected_ids: Vec<String>,
+    last_frame_index: Cell<Option<usize>>,
+    selected_frame_indices: RefCell<SelectedFrameIndices>,
     snap_targets: Option<(u64, usize, SnapTargets)>,
     pub active_guides: Vec<SnapGuide>,
     pub show_guides: bool,
@@ -782,6 +1027,7 @@ pub struct StudioSession {
     pub status_message: String,
     pub canvas_revision: u64,
     pub(crate) document_generation: u64,
+    pub(crate) collaboration_id_prefix: Option<String>,
     pub(crate) layout_revision: u64,
     linked_reflow_stamp: Option<(u64, u64, String)>,
     pub(crate) preserved_spread_layout: Option<(u64, usize)>,
@@ -856,6 +1102,8 @@ impl StudioSession {
             right_tab: RightTab::Properties,
             modal: None,
             selected_ids: Vec::new(),
+            last_frame_index: Cell::new(None),
+            selected_frame_indices: RefCell::default(),
             active_guides: Vec::new(),
             snap_targets: None,
             show_guides: true,
@@ -866,6 +1114,7 @@ impl StudioSession {
             preflight_issues: issues,
             status_message: "Pure-Rust GPU Studio ready.".into(),
             canvas_revision: 1,
+            collaboration_id_prefix: None,
             document_generation: 0,
             linked_reflow_stamp: None,
             layout_revision: 1,
@@ -921,6 +1170,82 @@ impl StudioSession {
         self.selected_ids.first().map(String::as_str)
     }
 
+    fn frame_index_in(&self, spread: &Spread, id: &str) -> Option<usize> {
+        if let Some(index) = self.last_frame_index.get() {
+            if spread
+                .elements
+                .get(index)
+                .is_some_and(|frame| frame.id() == id)
+            {
+                return Some(index);
+            }
+        }
+        // The index is only a hint. Selection, undo, and stacking changes may
+        // replace or reorder the element list without updating it.
+        let index = spread.elements.iter().position(|frame| frame.id() == id);
+        self.last_frame_index.set(index);
+        index
+    }
+
+    pub(crate) fn frame_in<'a>(&self, spread: &'a Spread, id: &str) -> Option<&'a CanvasElement> {
+        spread.elements.get(self.frame_index_in(spread, id)?)
+    }
+
+    pub(crate) fn selected_frame_indices(&self, spread: &Spread) -> Ref<'_, [(usize, usize)]> {
+        {
+            let mut cache = self.selected_frame_indices.borrow_mut();
+            let revision = (
+                self.canvas_revision,
+                self.state.active_spread_index,
+                spread.elements.len(),
+            );
+            if cache.revision != Some(revision)
+                || cache.ids != self.selected_ids
+                || cache.indices.iter().any(|&(index, rank)| {
+                    spread
+                        .elements
+                        .get(index)
+                        .is_none_or(|frame| frame.id() != self.selected_ids[rank])
+                })
+            {
+                cache.revision = Some(revision);
+                cache.ids.clone_from(&self.selected_ids);
+                cache.indices.clear();
+                let mut priorities = HashMap::with_capacity(self.selected_ids.len());
+                for (rank, id) in self.selected_ids.iter().enumerate() {
+                    priorities.entry(id.as_str()).or_insert(rank);
+                }
+                cache
+                    .indices
+                    .extend(
+                        spread
+                            .elements
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(index, frame)| {
+                                priorities.get(frame.id()).map(|&rank| (index, rank))
+                            }),
+                    );
+            }
+        }
+        Ref::map(self.selected_frame_indices.borrow(), |cache| {
+            cache.indices.as_slice()
+        })
+    }
+
+    pub(crate) fn active_frame(&self, id: &str) -> Option<&CanvasElement> {
+        self.frame_in(self.active_spread()?, id)
+    }
+
+    pub(crate) fn selected_frame(&self) -> Option<&CanvasElement> {
+        self.active_frame(self.first_selected_id()?)
+    }
+
+    pub(crate) fn active_frame_mut(&mut self, id: &str) -> Option<&mut CanvasElement> {
+        let index = self.frame_index_in(self.active_spread()?, id)?;
+        self.active_spread_mut()?.elements.get_mut(index)
+    }
+
     pub fn select_single(&mut self, id: Option<&str>) {
         self.snap_targets = None;
         self.selected_ids.clear();
@@ -965,12 +1290,8 @@ impl StudioSession {
     }
 
     pub(crate) fn active_frame_layout_editable(&self, id: &str) -> bool {
-        self.active_spread().is_some_and(|spread| {
-            spread.elements.iter().any(|frame| {
-                frame.id() == id
-                    && crate::canvas::element_layout_editable(frame, &self.state.layers)
-            })
-        })
+        self.active_frame(id)
+            .is_some_and(|frame| crate::canvas::element_layout_editable(frame, &self.state.layers))
     }
 
     pub(crate) fn prepare_text_fit(&self, id: &str) -> Result<TextFitRequest, String> {
@@ -1276,7 +1597,11 @@ impl StudioSession {
     }
 
     fn commit_frame_layout_edit(&mut self, msg: impl Into<String>, typography: bool) {
-        if typography || self.selected_text_can_snap() || self.active_spread_has_wrap() {
+        if typography
+            || self.selected_text_dimensions_changed()
+            || self.selected_text_can_snap()
+            || self.active_spread_has_wrap()
+        {
             self.layout_revision += 1;
         }
         self.record_frame_change(msg);
@@ -1287,15 +1612,24 @@ impl StudioSession {
         }
     }
 
+    fn selected_text_dimensions_changed(&self) -> bool {
+        let Some(CanvasElement::Text(frame)) = self.selected_frame() else {
+            return false;
+        };
+        self.history
+            .current()
+            .and_then(|snapshot| snapshot.spreads.get(self.state.active_spread_index))
+            .and_then(|spread| self.frame_in(spread, &frame.id))
+            .is_some_and(|previous| {
+                (previous.width(), previous.height()) != (frame.width, frame.height)
+            })
+    }
+
     fn selected_text_can_snap(&self) -> bool {
         self.state.settings.baseline_grid.enabled
-            && self.first_selected_id().is_some_and(|id| {
-                self.active_spread().is_some_and(|spread| {
-                    spread.elements.iter().any(|element| matches!(element, CanvasElement::Text(frame)
-                        if frame.id == id && (frame.snap_to_baseline == Some(true)
-                            || self.state.paragraph_styles.iter().any(|style| style.snap_to_baseline))))
-                })
-            })
+            && matches!(self.selected_frame(), Some(CanvasElement::Text(frame))
+                if frame.snap_to_baseline == Some(true)
+                    || self.state.paragraph_styles.iter().any(|style| style.snap_to_baseline))
     }
 
     fn active_spread_has_wrap(&self) -> bool {
@@ -1370,6 +1704,29 @@ impl StudioSession {
         self.replace_preflight_issues(range, replacement);
     }
 
+    fn shift_preflight_spreads(&mut self, start: usize, delta: isize) {
+        let first = self
+            .preflight_issues
+            .partition_point(|issue| issue.spread_index < start);
+        for issue in &mut self.preflight_issues[first..] {
+            let index = issue
+                .spread_index
+                .checked_add_signed(delta)
+                .expect("shifted preflight spread index is valid");
+            // Editor finding IDs use preflight-kind-spread-frame.
+            let mut parts = issue.id.splitn(4, '-');
+            if let (Some("preflight"), Some(kind), Some(_), Some(frame)) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            {
+                issue.id = format!("preflight-{kind}-{index}-{frame}");
+            }
+            issue.spread_index = index;
+            if self.state.spreads[index].pages.is_empty() {
+                issue.page_number = Some(index as u32 + 1);
+            }
+        }
+    }
+
     fn replace_preflight_issues(
         &mut self,
         range: std::ops::Range<usize>,
@@ -1411,14 +1768,7 @@ impl StudioSession {
 
     pub(crate) fn commit_frame_move(&mut self, msg: impl Into<String>) {
         // Image bleed depends on position. The editor's text and ink checks do not.
-        let moved_image = self.first_selected_id().is_some_and(|id| {
-            self.active_spread().is_some_and(|spread| {
-                spread
-                    .elements
-                    .iter()
-                    .any(|element| element.id() == id && matches!(element, CanvasElement::Image(_)))
-            })
-        });
+        let moved_image = matches!(self.selected_frame(), Some(CanvasElement::Image(_)));
         if moved_image || self.selected_text_can_snap() || self.active_spread_has_wrap() {
             self.commit_frame_geometry(msg);
         } else {
@@ -1782,6 +2132,53 @@ impl StudioSession {
         self.status_message = msg.into();
     }
 
+    pub(crate) fn apply_shared_publication(
+        &mut self,
+        publication: PreparedPublication,
+        joining: bool,
+    ) {
+        let old_spread = self.active_spread().map(|spread| spread.id.clone());
+        let selected = self.selected_ids.clone();
+        let path = if joining {
+            None
+        } else {
+            self.current_file.clone()
+        };
+        let pan = self.pan_px;
+        let generation = self.document_generation;
+        let font_cache = (!joining
+            && self.state.embedded_fonts == publication.state.embedded_fonts)
+            .then(|| {
+                (
+                    Arc::clone(&self.fonts),
+                    self.font_defs.clone(),
+                    self.fonts_dirty,
+                )
+            });
+        self.replace_prepared_publication(
+            publication,
+            path,
+            "Received shared publication changes.",
+        );
+        if let Some((manager, definitions, dirty)) = font_cache {
+            self.fonts = manager;
+            self.font_defs = definitions;
+            self.fonts_dirty = dirty;
+        }
+        if !joining {
+            self.document_generation = generation;
+            if let Some(index) = old_spread
+                .and_then(|id| self.state.spreads.iter().position(|spread| spread.id == id))
+            {
+                self.state.active_spread_index = index;
+                self.pan_px = pan;
+                self.selected_ids = selected;
+                self.retain_selectable_frames();
+            }
+        }
+        self.dirty = true;
+    }
+
     pub fn new_publication(&mut self, title: &str, preset: PagePreset, facing: bool) {
         let mut st = initial_editorial_state();
         let dim = recto_core::model::types::page_preset_dimension(&preset);
@@ -1810,7 +2207,8 @@ impl StudioSession {
             .ok_or_else(|| format!("Unknown template {template_id}"))?;
         self.state.spreads.push(sp);
         self.state.active_spread_index = next_idx;
-        self.commit_mutation(format!("Added template spread ({template_id})."));
+        self.record_document_change(format!("Added template spread ({template_id})."));
+        self.refresh_active_spread_preflight();
         Ok(())
     }
 
@@ -2007,118 +2405,21 @@ impl StudioSession {
             self.replace_prepared_publication(book, None, message);
             return Ok(());
         }
+        if let Some(format) = InterchangeFormat::from_path(path) {
+            let (publication, message) = format.read(path)?;
+            self.replace_prepared_publication(publication, None, message);
+            return Ok(());
+        }
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let limit = match ext.as_str() {
-            "pdf" => Some(128 * 1024 * 1024),
-            _ => None,
-        };
-        if let Some(limit) = limit {
-            let size = std::fs::metadata(path)
-                .map_err(|error| format!("Failed reading input: {error}"))?
-                .len();
-            if size > limit {
-                return Err(format!(
-                    "This import accepts files up to {} MiB.",
-                    limit / (1024 * 1024)
-                ));
-            }
-        }
-        let bytes = std::fs::read(path).map_err(|e| format!("Failed reading input: {e}"))?;
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("import");
         match ext.as_str() {
-            "idml" => {
-                let st = parse_idml_package(&bytes)?;
-                self.replace_state(st, None, format!("Imported IDML {fname}."));
-            }
-            "sla" | "gz" => {
-                let rep = parse_scribus_document(&bytes, fname)?;
-                self.replace_state(
-                    rep.project,
-                    None,
-                    format!("Imported Scribus {fname} ({} items).", rep.imported),
-                );
-            }
-            "indd" => {
-                let st = parse_indd_to_project_state(&bytes, Some(fname))?;
-                self.replace_state(st, None, format!("Recovered INDD text from {fname}."));
-            }
-            "pdf" => {
-                let mut project = initial_editorial_state();
-                project.spreads.clear();
-                project.master_spreads.clear();
-                project.settings.facing_pages = false;
-                project.settings.preset = PagePreset::Custom;
-                project.settings.title = path
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                project.active_spread_index = 0;
-                let mut encoded_bytes = 0usize;
-                recto_export::pdf_flatten::visit_pdf_page_previews(
-                    bytes,
-                    100,
-                    |index, [w, h], width, height, rgba| {
-                        use recto_layout::{color::encode_rgba_png, fonts::encode_base64};
-                        let png = encode_rgba_png(width, height, rgba)?;
-                        encoded_bytes += png.len().div_ceil(3) * 4;
-                        if encoded_bytes > 40 * 1024 * 1024 {
-                            return Err(
-                                "PDF preview images exceed 40 MiB. Import a smaller section."
-                                    .into(),
-                            );
-                        }
-                        if index == 0 {
-                            project.settings.width_mm = w;
-                            project.settings.height_mm = h;
-                            project.settings.bleed_mm = 0.0;
-                        }
-                        let scale =
-                            (project.settings.width_mm / w).min(project.settings.height_mm / h);
-                        let page_number = index as u32 + 1;
-                        let page_id = format!("placed-pdf-page-{page_number}");
-                        let image = ImageElement {
-                            id: format!("placed-pdf-image-{page_number}"),
-                            page_id: page_id.clone(),
-                            opacity: 1.0,
-                            width: w * scale,
-                            height: h * scale,
-                            x: (project.settings.width_mm - w * scale) * 0.5,
-                            y: (project.settings.height_mm - h * scale) * 0.5,
-                            src: format!("data:image/png;base64,{}", encode_base64(&png)).into(),
-                            name: Some(format!("PDF page {page_number}")),
-                            ..Default::default()
-                        };
-                        project.spreads.push(Spread {
-                            id: format!("placed-pdf-spread-{page_number}"),
-                            spread_index: index as i32,
-                            master_spread_id: None,
-                            detached_master_element_ids: None,
-                            pages: vec![Page {
-                                id: page_id,
-                                page_number,
-                                side: "single".into(),
-                                section: None,
-                            }],
-                            elements: vec![CanvasElement::from(image)].into(),
-                        });
-                        Ok(())
-                    },
-                )?;
-                let pages = project.spreads.len();
-                self.replace_state(
-                    project,
-                    None,
-                    format!("Placed {pages} pages from {fname} as images."),
-                );
-            }
             "rectobook" => {
                 let count = self.open_book_archive_path(path)?;
                 self.status_message = format!("Opened book archive {fname} ({count} chapters).");
@@ -2127,9 +2428,14 @@ impl StudioSession {
                 self.import_dataset_path(path)?;
             }
             "xlf" | "xliff" => {
-                let xml = std::str::from_utf8(&bytes)
-                    .map_err(|_| "XLIFF file must be valid UTF-8.".to_string())?;
-                self.import_xliff_string(xml)?;
+                let xml = std::fs::read_to_string(path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::InvalidData {
+                        "XLIFF file must be valid UTF-8.".to_string()
+                    } else {
+                        format!("Failed reading input: {error}")
+                    }
+                })?;
+                self.import_xliff_string(&xml)?;
             }
             "rectostyles" => {
                 self.import_styles_path(path)?;
@@ -2456,10 +2762,11 @@ impl StudioSession {
         sp.spread_index = new_idx as i32;
         self.state.spreads.push(sp);
         self.state.active_spread_index = new_idx;
-        self.commit_mutation(format!(
+        self.record_document_change(format!(
             "Imported spread layout into Spread {}.",
             new_idx + 1
         ));
+        self.refresh_active_spread_preflight();
         Ok(new_idx)
     }
 
@@ -2507,7 +2814,11 @@ impl StudioSession {
     fn alloc_id(&mut self, prefix: &str) -> String {
         let n = self.next_id_seq;
         self.next_id_seq += 1;
-        format!("{prefix}-{n}")
+        if let Some(session) = &self.collaboration_id_prefix {
+            format!("{prefix}-{session}-{n}")
+        } else {
+            format!("{prefix}-{n}")
+        }
     }
 
     fn active_page_id(&self) -> Option<String> {
@@ -2830,11 +3141,8 @@ impl StudioSession {
         let sel_id = self.first_selected_id()?;
         let sp_idx = self.state.active_spread_index;
         let spread = self.state.spreads.get(sp_idx)?;
-        let (element_index, el) = spread
-            .elements
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.id() == sel_id)?;
+        let element_index = self.frame_index_in(spread, sel_id)?;
+        let el = &spread.elements[element_index];
         if !crate::canvas::element_layout_editable(el, &self.state.layers) {
             return None;
         }
@@ -2877,15 +3185,10 @@ impl StudioSession {
     }
 
     pub fn resize_selected_live_mm(&mut self, nx: f64, ny: f64, nw: f64, nh: f64) -> bool {
-        let Some(sel_id) = self.first_selected_id().map(str::to_string) else {
-            return false;
-        };
         let sp_idx = self.state.active_spread_index;
-        if let Some((element_index, element)) = self.state.spreads.get(sp_idx).and_then(|s| {
-            s.elements
-                .iter()
-                .enumerate()
-                .find(|(_, e)| e.id() == sel_id)
+        if let Some((element_index, element)) = self.active_spread().and_then(|spread| {
+            let index = self.frame_index_in(spread, self.first_selected_id()?)?;
+            Some((index, &spread.elements[index]))
         }) {
             if !crate::canvas::element_layout_editable(element, &self.state.layers) {
                 return false;
@@ -3623,7 +3926,7 @@ impl StudioSession {
             detached_master_element_ids: None,
         });
         self.state.active_spread_index = sp_idx;
-        self.commit_mutation(format!("Added page {next_num}."));
+        self.record_document_change(format!("Added page {next_num}."));
     }
 
     pub fn duplicate_active_spread(&mut self) -> Result<usize, String> {
@@ -3678,10 +3981,12 @@ impl StudioSession {
         }
         self.state.active_spread_index = insert_idx;
         self.select_single(None);
-        self.commit_mutation(format!(
+        self.record_document_change(format!(
             "Duplicated spread into position {}.",
             insert_idx + 1
         ));
+        self.shift_preflight_spreads(insert_idx, 1);
+        self.refresh_active_spread_preflight();
         Ok(insert_idx)
     }
 
@@ -3690,30 +3995,44 @@ impl StudioSession {
             return Err("A publication must keep at least one spread.".into());
         }
         let idx = self.state.active_spread_index;
+        let findings = self.preflight_range(idx);
         self.state.spreads.remove(idx);
         for (i, sp) in self.state.spreads.iter_mut().enumerate() {
             sp.spread_index = i as i32;
         }
         self.state.active_spread_index = idx.min(self.state.spreads.len().saturating_sub(1));
         self.select_single(None);
-        self.commit_mutation("Deleted active spread.");
+        self.record_document_change("Deleted active spread.");
+        self.replace_preflight_issues(findings, Vec::new());
+        self.shift_preflight_spreads(idx + 1, -1);
         Ok(())
     }
 
     pub fn move_active_spread(&mut self, delta: isize) -> Result<usize, String> {
         let len = self.state.spreads.len() as isize;
         let cur = self.state.active_spread_index as isize;
-        let target = cur + delta;
-        if target < 0 || target >= len {
-            return Err("Spread is already at that edge.".into());
+        let target = cur
+            .checked_add(delta)
+            .filter(|target| (0..len).contains(target))
+            .ok_or("Spread is already at that edge.")? as usize;
+        let cur = cur as usize;
+        if target == cur {
+            return Ok(target);
         }
-        self.state.spreads.swap(cur as usize, target as usize);
+        self.state.spreads.swap(cur, target);
+        // Older projects can carry stale stored indices. Keep normalizing
+        // those while refreshing findings only where page content moved.
         for (i, sp) in self.state.spreads.iter_mut().enumerate() {
             sp.spread_index = i as i32;
         }
-        self.state.active_spread_index = target as usize;
-        self.commit_mutation(format!("Moved spread to position {}.", target + 1));
-        Ok(target as usize)
+        self.state.active_spread_index = target;
+        self.record_document_change(format!("Moved spread to position {}.", target + 1));
+        for index in [cur, target] {
+            let range = self.preflight_range(index);
+            let replacement = run_spread_preflight(&self.state, index);
+            self.replace_preflight_issues(range, replacement);
+        }
+        Ok(target)
     }
 
     pub fn pasteboard_hex(&self) -> &'static str {
@@ -3975,6 +4294,23 @@ mod history_tests {
     use super::*;
 
     #[test]
+    fn prepared_publications_share_reopened_embedded_sources() {
+        let mut state = initial_editorial_state();
+        for spread in &mut state.spreads {
+            spread.elements.push(CanvasElement::from(ImageElement {
+                src: "data:image/png;base64,AA==".into(),
+                ..Default::default()
+            }));
+        }
+        let prepared = PreparedPublication::new(state);
+        let source = |index: usize| match prepared.state.spreads[index].elements.last().unwrap() {
+            CanvasElement::Image(image) => &image.src,
+            _ => panic!("expected embedded image"),
+        };
+        assert!(Arc::ptr_eq(source(0), source(1)));
+    }
+
+    #[test]
     fn history_keeps_the_viewed_spread_when_it_moves_or_another_spread_changes() {
         let mut studio = StudioSession::default();
         let original_title = studio.state.settings.title.clone();
@@ -3993,20 +4329,74 @@ mod history_tests {
         assert_eq!(studio.active_spread().unwrap().id, visible);
 
         assert_eq!(studio.move_active_spread(1), Ok(1));
+        assert_eq!(
+            studio.preflight_issues(),
+            run_editor_preflight(&studio.state)
+        );
         assert!(studio.undo());
+        assert_eq!(
+            studio.preflight_issues(),
+            run_editor_preflight(&studio.state)
+        );
         assert_eq!(studio.state.active_spread_index, 0);
         assert_eq!(studio.active_spread().unwrap().id, visible);
         assert_eq!(studio.pan_px, pan);
         assert!(studio.redo());
         assert_eq!(studio.state.active_spread_index, 1);
         assert_eq!(studio.active_spread().unwrap().id, visible);
+        assert_eq!(
+            studio.preflight_issues(),
+            run_editor_preflight(&studio.state)
+        );
+    }
+
+    #[test]
+    fn duplicating_and_deleting_spreads_preserves_preflight_findings() {
+        let mut studio = StudioSession::default();
+        for (index, spread) in studio.state.spreads.iter_mut().enumerate() {
+            spread.elements.push(CanvasElement::from(ImageElement {
+                id: format!("low-dpi-image-{index}"),
+                page_id: spread.pages[0].id.clone(),
+                actual_dpi: Some(100.0),
+                ..Default::default()
+            }));
+        }
+        studio.commit_mutation("Added low-resolution artwork.");
+        let check = |studio: &StudioSession| {
+            let expected = run_editor_preflight(&studio.state);
+            assert_eq!(studio.preflight_issues(), expected);
+            assert_eq!(
+                studio.preflight_error_count(),
+                count_preflight_errors(&expected)
+            );
+        };
+        studio.state.active_spread_index = 0;
+        studio.duplicate_active_spread().unwrap();
+        check(&studio);
+        studio.delete_active_spread().unwrap();
+        check(&studio);
+        assert!(studio.undo());
+        check(&studio);
+        assert!(studio.redo());
+        check(&studio);
     }
 
     #[test]
     fn undoing_a_new_spread_opens_a_neighbor_with_a_centered_view() {
         let mut studio = StudioSession::default();
+        let previous = studio.history.current().unwrap().spreads.clone();
         let previous_last = studio.state.spreads.last().unwrap().id.clone();
         studio.add_page();
+        let appended = studio.history.current().unwrap();
+        assert_eq!(appended.spreads.len(), previous.len() + 1);
+        assert!(previous
+            .iter()
+            .zip(&appended.spreads)
+            .all(|(old, new)| Arc::ptr_eq(old, new)));
+        assert_eq!(
+            studio.preflight_issues(),
+            run_editor_preflight(&studio.state)
+        );
         let new_spread = studio.active_spread().unwrap();
         assert_eq!(
             studio
@@ -4206,10 +4596,16 @@ mod history_tests {
             key(&first).cmp(&key(&second))
         };
         assert!(relative_order(&studio).is_lt());
+        assert_eq!(studio.selected_frame().unwrap().id(), second);
+        let original_index = studio.last_frame_index.get();
         studio.arrange_frame(&first, true);
         assert!(relative_order(&studio).is_gt());
+        assert_eq!(studio.selected_frame().unwrap().id(), second);
+        assert_ne!(studio.last_frame_index.get(), original_index);
         assert!(studio.undo());
         assert!(relative_order(&studio).is_lt());
+        assert_eq!(studio.selected_frame().unwrap().id(), second);
+        assert_eq!(studio.last_frame_index.get(), original_index);
         studio.arrange_frame(&second, false);
         assert!(relative_order(&studio).is_gt());
     }

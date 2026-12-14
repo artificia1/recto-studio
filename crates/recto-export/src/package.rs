@@ -1,5 +1,5 @@
 use std::fmt::Write as _;
-use std::io::{Cursor, Seek, Write as _};
+use std::io::{BufWriter, Cursor, Seek, Write as _};
 
 use recto_core::model::types::{CanvasElement, ProjectState};
 use recto_core::preflight::run_editor_preflight;
@@ -89,15 +89,25 @@ pub fn write_print_package_zip(
     {
         let mut zip = ZipWriter::new(output);
         let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        // The PDF already compresses its page streams and resources. Use a
+        // fast outer pass to pick up repeated PDF syntax without recompressing
+        // each stream at the same effort as the uncompressed project JSON.
+        let pdf_opts = opts.compression_level(Some(1));
 
-        zip.start_file(format!("{base_name}.pdf"), opts)
+        zip.start_file(format!("{base_name}.pdf"), pdf_opts)
             .map_err(|e| e.to_string())?;
         zip.write_all(&pdf.bytes).map_err(|e| e.to_string())?;
         drop(pdf);
 
         zip.start_file(format!("{base_name}.recto"), opts)
             .map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(&mut zip, state).map_err(|e| e.to_string())?;
+        {
+            // Serialize in bounded chunks instead of feeding every JSON
+            // token separately into the ZIP writer and deflate stream.
+            let mut project = BufWriter::with_capacity(64 * 1024, &mut zip);
+            serde_json::to_writer_pretty(&mut project, state).map_err(|e| e.to_string())?;
+            project.flush().map_err(|e| e.to_string())?;
+        }
 
         zip.start_file("Instructions.txt", opts)
             .map_err(|e| e.to_string())?;

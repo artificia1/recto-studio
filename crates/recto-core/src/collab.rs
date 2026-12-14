@@ -8,7 +8,7 @@ use yrs::{
 };
 
 use crate::model::types::{ProjectState, StoryContent, StoryParagraph, StoryRun};
-use crate::story::{plain_story, story_text};
+use crate::story::{edit_story, plain_story, story_text};
 
 pub const SHARED_PROJECT_KEYS: &[&str] = &[
     "settings",
@@ -129,7 +129,6 @@ fn sync_story_text(txn: &mut yrs::TransactionMut<'_>, text_ref: &TextRef, conten
     let target = story_text(content);
     let current = text_ref.get_string(txn);
     if current != target {
-        let len = current.chars().count() as u32;
         let old_chars: Vec<char> = current.chars().collect();
         let new_chars: Vec<char> = target.chars().collect();
         let mut prefix = 0usize;
@@ -146,13 +145,20 @@ fn sync_story_text(txn: &mut yrs::TransactionMut<'_>, text_ref: &TextRef, conten
         {
             suffix += 1;
         }
-        let remove = (len as usize) - prefix - suffix;
+        let offset = old_chars[..prefix]
+            .iter()
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
+        let remove = old_chars[prefix..old_chars.len() - suffix]
+            .iter()
+            .map(|c| c.len_utf8())
+            .sum::<usize>();
         if remove > 0 {
-            text_ref.remove_range(txn, prefix as u32, remove as u32);
+            text_ref.remove_range(txn, offset as u32, remove as u32);
         }
         let insert_str: String = new_chars[prefix..new_chars.len() - suffix].iter().collect();
         if !insert_str.is_empty() {
-            text_ref.insert(txn, prefix as u32, &insert_str);
+            text_ref.insert(txn, offset as u32, &insert_str);
         }
     }
 }
@@ -164,6 +170,15 @@ fn sync_value(
     value: &Value,
     item_kind: Option<&str>,
 ) {
+    if key == "settings" {
+        if let Some(object) = value.as_object() {
+            let wrapper = ensure_wrapper(txn, parent, key, "object");
+            if let Some(Out::YMap(data)) = wrapper.get(txn, "data") {
+                sync_object(txn, &data, object, None);
+                return;
+            }
+        }
+    }
     if let Value::Array(arr) = value {
         if is_collection_key(key) {
             let wrapper = ensure_wrapper(txn, parent, key, "list");
@@ -184,6 +199,11 @@ fn sync_value(
                 };
                 if let Some(obj) = item.as_object() {
                     sync_object(txn, &entry_map, obj, Some(key));
+                }
+                let position = Any::Number(yrs::any::Number::Int(idx as i64));
+                if !matches!(entry_map.get(txn, "__rectoOrder"), Some(Out::Any(ref old)) if old == &position)
+                {
+                    entry_map.insert(txn, "__rectoOrder", position);
                 }
             }
             let existing_keys: Vec<String> = items.keys(txn).map(str::to_string).collect();
@@ -214,18 +234,13 @@ fn sync_object(
 ) {
     let is_text_el = collection_kind == Some("elements")
         && obj.get("type").and_then(Value::as_str) == Some("text");
+    let generated = obj.get("generated").is_some_and(|value| !value.is_null());
     let mut wanted = HashMap::new();
     for (k, v) in obj {
         if v.is_null() {
             continue;
         }
-        if is_text_el && is_derived_text_key(k) {
-            continue;
-        }
-        if collection_kind == Some("spreads") && k == "spreadIndex" {
-            continue;
-        }
-        if collection_kind == Some("pages") && k == "pageNumber" {
+        if is_text_el && !generated && is_derived_text_key(k) {
             continue;
         }
         wanted.insert(k.as_str(), v);
@@ -233,7 +248,7 @@ fn sync_object(
 
     let existing: Vec<String> = map.keys(txn).map(str::to_string).collect();
     for k in existing {
-        if k != "manuscript" && !wanted.contains_key(k.as_str()) {
+        if k != "manuscript" && k != "__rectoOrder" && !wanted.contains_key(k.as_str()) {
             map.remove(txn, &k);
         }
     }
@@ -244,11 +259,12 @@ fn sync_object(
     }
 
     if is_text_el {
-        let is_head = obj.get("prevFrameId").is_none() && obj.get("generated").is_none();
+        let is_head = obj.get("prevFrameId").is_none() && !generated;
         if is_head {
             let wrapper = ensure_wrapper(txn, map, "manuscript", "story");
             let story: StoryContent = obj
                 .get("storyContent")
+                .or_else(|| obj.get("textContent"))
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_else(|| {
                     let raw = obj
@@ -256,16 +272,15 @@ fn sync_object(
                         .or_else(|| obj.get("text"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    plain_story(raw, None)
+                    plain_story(raw, obj.get("paragraphStyleId").and_then(Value::as_str))
                 });
             if let Some(Out::YText(text_ref)) = wrapper.get(txn, "data") {
                 sync_story_text(txn, &text_ref, &story);
             }
-            wrapper.insert(
-                txn,
-                "meta",
-                json_to_any(&serde_json::to_value(&story).unwrap_or(Value::Null)),
-            );
+            let meta = json_to_any(&serde_json::to_value(&story).unwrap_or(Value::Null));
+            if !matches!(wrapper.get(txn, "meta"), Some(Out::Any(ref old)) if old == &meta) {
+                wrapper.insert(txn, "meta", meta);
+            }
         } else {
             map.remove(txn, "manuscript");
         }
@@ -336,6 +351,26 @@ impl CollaborativeDocument {
         any_to_json(&self.root.to_json(&txn))
     }
 
+    /// Materialize the shared document into the normal portable project schema.
+    /// Local viewport and selection fields are deliberately supplied by the caller.
+    pub fn materialize(&self, local: &ProjectState) -> Result<ProjectState, String> {
+        let mut value = serde_json::to_value(local).map_err(|e| e.to_string())?;
+        let root = value.as_object_mut().ok_or("Invalid local project")?;
+        let shared = self.to_project_value();
+        let fields = shared.as_object().ok_or("Invalid shared project")?;
+        for &key in SHARED_PROJECT_KEYS {
+            match fields.get(key) {
+                Some(value) => {
+                    root.insert(key.into(), restore_value(value)?);
+                }
+                None => {
+                    root.remove(key);
+                }
+            }
+        }
+        crate::model::validation::validate_project_value(value, local).map_err(|e| e.to_string())
+    }
+
     pub fn read_manuscript_text(&self, spread_id: &str, element_id: &str) -> Option<String> {
         let txn = self.doc.transact();
         let Out::YMap(spreads_wrapper) = self.root.get(&txn, "spreads")? else {
@@ -383,11 +418,169 @@ impl CollaborativeDocument {
     }
 }
 
+fn restore_value(value: &Value) -> Result<Value, String> {
+    let Some(object) = value.as_object() else {
+        return Ok(value.clone());
+    };
+    if object.get("kind").and_then(Value::as_str) == Some("list") {
+        let data = object
+            .get("data")
+            .and_then(Value::as_object)
+            .ok_or("Invalid shared collection")?;
+        let mut ordered: Vec<_> = data.iter().collect();
+        ordered.sort_by(|(id_a, a), (id_b, b)| {
+            let order = |item: &Value| {
+                item.get("__rectoOrder")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(i64::MAX)
+            };
+            order(a).cmp(&order(b)).then_with(|| id_a.cmp(id_b))
+        });
+        return ordered
+            .into_iter()
+            .map(|(_, item)| restore_value(item))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array);
+    }
+    if object.get("kind").and_then(Value::as_str) == Some("object") {
+        return restore_value(object.get("data").ok_or("Invalid shared object")?);
+    }
+    let mut result = JsonMap::new();
+    for (key, val) in object {
+        if key != "__rectoOrder" && key != "manuscript" {
+            result.insert(key.clone(), restore_value(val)?);
+        }
+    }
+    if let Some(manuscript) = object.get("manuscript").and_then(Value::as_object) {
+        let text = manuscript
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or("Invalid shared manuscript")?;
+        let style = result.get("paragraphStyleId").and_then(Value::as_str);
+        let metadata = manuscript
+            .get("meta")
+            .and_then(|value| serde_json::from_value::<StoryContent>(value.clone()).ok())
+            .unwrap_or_else(|| plain_story(text, style));
+        let content = edit_story(&metadata, text);
+        let story = serde_json::to_value(&content).map_err(|e| e.to_string())?;
+        result.insert("storyContent".into(), story.clone());
+        result.insert("rawStoryText".into(), Value::String(text.into()));
+        result.insert("textContent".into(), story);
+        result.insert("text".into(), Value::String(text.into()));
+    } else if result.get("type").and_then(Value::as_str) == Some("text")
+        && !result.contains_key("text")
+    {
+        result.insert("text".into(), Value::String(String::new()));
+    }
+    Ok(Value::Object(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::defaults::initial_editorial_state;
     use crate::model::types::CanvasElement;
+
+    #[test]
+    fn concurrent_geometry_and_manuscript_edits_converge() {
+        let mut base = initial_editorial_state();
+        let spread = &mut base.spreads[0];
+        let index = spread
+            .elements
+            .iter()
+            .position(|element| matches!(element, CanvasElement::Text(_)))
+            .unwrap();
+        let CanvasElement::Text(frame) = &mut spread.elements[index] else {
+            unreachable!()
+        };
+        frame.story_content = Some(plain_story("Original text", None));
+        frame.text_content = frame.story_content.clone();
+        frame.text = "Original text".into();
+        let mut editor = base.clone();
+        let mut designer = base.clone();
+        let a = CollaborativeDocument::new(&base).unwrap();
+        let b = CollaborativeDocument::from_update(&a.encode_full_state()).unwrap();
+        let CanvasElement::Text(frame) = &mut editor.spreads[0].elements[index] else {
+            unreachable!()
+        };
+        frame.story_content = Some(plain_story("Revised text", None));
+        frame.text_content = frame.story_content.clone();
+        frame.text = "Revised text".into();
+        let CanvasElement::Text(frame) = &mut designer.spreads[0].elements[index] else {
+            unreachable!()
+        };
+        frame.x += 12.0;
+        let expected_x = frame.x;
+        let shared = a.state_vector();
+        a.apply_local_state(&editor).unwrap();
+        b.apply_local_state(&designer).unwrap();
+        let update_a = a.encode_diff(&shared).unwrap();
+        let update_b = b.encode_diff(&shared).unwrap();
+        a.apply_update(&update_b).unwrap();
+        b.apply_update(&update_a).unwrap();
+        for replica in [&a, &b] {
+            let project = replica.materialize(&base).unwrap();
+            let CanvasElement::Text(frame) = &project.spreads[0].elements[index] else {
+                unreachable!()
+            };
+            assert_eq!(frame.text, "Revised text");
+            assert_eq!(frame.x, expected_x);
+        }
+    }
+
+    #[test]
+    fn materializes_unicode_manuscripts_and_preserves_page_order() {
+        let mut project = initial_editorial_state();
+        let spread_id = project.spreads[0].id.clone();
+        let element_id = project.spreads[0]
+            .elements
+            .iter()
+            .find_map(|element| match element {
+                CanvasElement::Text(frame) => Some(frame.id.clone()),
+                _ => None,
+            })
+            .unwrap();
+        let edit = |state: &mut ProjectState, text: &str| {
+            if let Some(CanvasElement::Text(frame)) = state.spreads[0]
+                .elements
+                .iter_mut()
+                .find(|element| element.id() == element_id)
+            {
+                frame.text = text.into();
+                frame.raw_story_text = Some(text.into());
+                frame.story_content = Some(plain_story(text, None));
+                frame.text_content = frame.story_content.clone();
+            }
+        };
+        edit(&mut project, "Русский 😀 日本語");
+        let host = CollaborativeDocument::new(&project).unwrap();
+        let guest = CollaborativeDocument::from_update(&host.encode_full_state()).unwrap();
+        edit(&mut project, "Русский 😀 新しい 日本語");
+        host.apply_local_state(&project).unwrap();
+        guest
+            .apply_update(&host.encode_diff(&guest.state_vector()).unwrap())
+            .unwrap();
+        let merged = guest.materialize(&project).unwrap();
+        assert_eq!(
+            host.read_manuscript_text(&spread_id, &element_id).unwrap(),
+            "Русский 😀 新しい 日本語"
+        );
+        assert_eq!(
+            merged
+                .spreads
+                .iter()
+                .map(|spread| &spread.id)
+                .collect::<Vec<_>>(),
+            project
+                .spreads
+                .iter()
+                .map(|spread| &spread.id)
+                .collect::<Vec<_>>()
+        );
+        assert!(merged.spreads[0].elements.iter().any(|element| {
+            matches!(element, CanvasElement::Text(frame) if frame.id == element_id && frame.text == "Русский 😀 新しい 日本語")
+        }));
+    }
 
     #[test]
     fn syncs_changes_between_two_yrs_replicas() {

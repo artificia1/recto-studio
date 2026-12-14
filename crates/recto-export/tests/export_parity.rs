@@ -1,8 +1,8 @@
 use recto_core::model::defaults::initial_editorial_state;
 use recto_core::model::types::{
     BezierNode, CanvasElement, ColorManagementSettings, FillGradient, GradientStop,
-    IccProfileAsset, Point, ShapeElement, StoryContent, StoryParagraph, StoryRun, TableCell,
-    TableElement, TextElement, VectorDecoration, VectorPathElement,
+    IccProfileAsset, ImageElement, Point, ShapeElement, StoryContent, StoryParagraph, StoryRun,
+    TableCell, TableElement, TextElement, VectorDecoration, VectorPathElement,
 };
 use recto_export::{
     count_pdf_pages, export_document_to_idml_bytes, export_document_to_pdf_bytes,
@@ -35,6 +35,52 @@ fn encode_base64(input: &[u8]) -> String {
         });
     }
     out
+}
+
+#[test]
+fn pdf_shares_embedded_artwork_and_its_alpha_mask_across_pages() {
+    let mut state = initial_editorial_state();
+    state.master_spreads.clear();
+    let png = recto_layout::color::encode_rgba_png(1, 1, &[220, 40, 100, 160]).unwrap();
+    let source: std::sync::Arc<str> =
+        format!("data:image/png;base64,{}", encode_base64(&png)).into();
+    for (index, spread) in state.spreads.iter_mut().enumerate() {
+        spread.master_spread_id = None;
+        spread.elements = vec![CanvasElement::from(ImageElement {
+            id: format!("shared-artwork-{index}"),
+            page_id: spread.pages[0].id.clone(),
+            src: source.clone(),
+            x: 15.0,
+            y: 20.0,
+            width: 40.0,
+            height: 40.0,
+            opacity: 1.0,
+            ..Default::default()
+        })]
+        .into();
+    }
+    assert!(state.spreads.len() >= 2);
+    let reopened: recto_core::model::types::ProjectState =
+        serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    let image_source = |spread_index: usize| match &reopened.spreads[spread_index].elements[0] {
+        CanvasElement::Image(image) => &image.src,
+        _ => panic!("expected embedded artwork"),
+    };
+    assert_eq!(image_source(0), image_source(1));
+    assert!(!std::sync::Arc::ptr_eq(image_source(0), image_source(1)));
+
+    let fonts = FontManager::new();
+    let options = PdfExportOptions::default();
+    let original_pdf = export_document_to_pdf_bytes(&state, &options, &fonts).unwrap();
+    let reopened_pdf = export_document_to_pdf_bytes(&reopened, &options, &fonts).unwrap();
+    assert_eq!(original_pdf.bytes, reopened_pdf.bytes);
+    let syntax = String::from_utf8_lossy(&reopened_pdf.bytes);
+    assert_eq!(syntax.matches("/Subtype /Image ").count(), 2);
+    assert!(syntax.matches("/RectoImg1 ").count() >= 2);
+    assert_eq!(
+        count_pdf_pages(reopened_pdf.bytes).unwrap(),
+        reopened_pdf.page_count
+    );
 }
 
 #[test]
@@ -71,6 +117,7 @@ fn ranged_pdf_keeps_text_flow_from_the_previous_spread() {
         &state,
         &PdfExportOptions {
             spread_range: Some(vec![1]),
+            visual_proof: true,
             ..Default::default()
         },
         &fonts,
@@ -86,6 +133,27 @@ fn ranged_pdf_keeps_text_flow_from_the_previous_spread() {
         .iter()
         .any(|pixel| pixel[0] < 100));
     assert_eq!(actual, expected);
+}
+
+#[test]
+fn independent_spread_proof_matches_the_corresponding_export_page() {
+    let state = initial_editorial_state();
+    let fonts = FontManager::new();
+    let full = export_document_to_pdf_bytes(&state, &PdfExportOptions::default(), &fonts).unwrap();
+    let proof = export_document_to_pdf_bytes(
+        &state,
+        &PdfExportOptions {
+            spread_range: Some(vec![1]),
+            visual_proof: true,
+            ..Default::default()
+        },
+        &fonts,
+    )
+    .unwrap();
+    use recto_export::pdf_flatten::render_pdf_page_rgba;
+    let before = render_pdf_page_rgba(full.bytes, state.spreads[0].pages.len(), 0.5).unwrap();
+    let after = render_pdf_page_rgba(proof.bytes, 0, 0.5).unwrap();
+    assert_eq!(before, after);
 }
 
 fn make_rich_state() -> recto_core::model::types::ProjectState {
@@ -550,6 +618,7 @@ fn exports_valid_epub_flipbook_package_and_idml_roundtrip() {
     let mut pzip = ZipArchive::new(std::io::Cursor::new(&pkg)).unwrap();
     let mut has_instr = false;
     let mut has_pdf = false;
+    let mut project = None;
     for i in 0..pzip.len() {
         let name = pzip
             .by_index(i)
@@ -563,8 +632,14 @@ fn exports_valid_epub_flipbook_package_and_idml_roundtrip() {
         if name.ends_with(".pdf") {
             has_pdf = true;
         }
+        if name.ends_with(".recto") {
+            project = Some(
+                serde_json::from_reader::<_, serde_json::Value>(pzip.by_index(i).unwrap()).unwrap(),
+            );
+        }
     }
     assert!(has_instr && has_pdf);
+    assert_eq!(project.unwrap(), serde_json::to_value(&state).unwrap());
 
     let idml = export_document_to_idml_bytes(&state).unwrap();
     assert!(ZipArchive::new(std::io::Cursor::new(&idml)).unwrap().len() >= 6);

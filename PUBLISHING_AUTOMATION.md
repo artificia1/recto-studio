@@ -7,18 +7,18 @@ review files through a workspace you choose.
 
 ## Start the server
 
-From a Recto Studio source checkout, use Node.js 24 and run `npm ci` once. In
-your MCP client’s local server settings, set the executable to Node and give it
-the full path to `bin/recto.js`. Pass the path to a folder containing copies of the
-publications, datasets, and assets you want to share with that client.
+In your MCP client’s local server settings, set the command to the absolute
+path to the `recto` CLI executable (`recto.exe` on Windows). To build the CLI
+from a source checkout, run `cargo build --locked --release -p recto-cli`.
+Pass the path to the folder containing the publications, datasets, and assets
+you want to share with that client.
 
 ```json
 {
   "mcpServers": {
     "recto": {
-      "command": "node",
+      "command": "/absolute/path/to/recto",
       "args": [
-        "/absolute/path/to/recto-studio/bin/recto.js",
         "mcp",
         "--workspace",
         "/absolute/path/to/publishing-workspace"
@@ -28,13 +28,14 @@ publications, datasets, and assets you want to share with that client.
 }
 ```
 
-Use an absolute Node executable path if your client cannot find it. On Windows,
-use forward slashes (for example, `C:/Publishing/Recto Projects`) or JSON-escaped
-backslashes in the configuration. Tool paths inside that folder are relative
-and use forward slashes, for example `catalogs/autumn.recto`.
+On Windows, use forward slashes (for example, `C:/Publishing/Recto Projects`)
+or JSON-escaped backslashes in the configuration. Tool paths inside that folder
+are relative and use forward slashes, for example `catalogs/autumn.recto`.
+The server accepts UTF-8 requests up to 16 MiB per line. Pass large inputs by
+workspace-relative file path.
 
-To verify the executable from your source checkout, run
-`node bin/recto.js mcp --help`. After restarting or reloading the configured
+To verify the executable, run `recto mcp --help` with your executable path.
+After restarting or reloading the configured
 client, ask it to call `recto_available_features` to verify the connection.
 
 The default connection allows inspection and previews. Add `"--allow-write"`
@@ -45,17 +46,9 @@ or run plugins, shell commands, or document scripts. Your MCP host receives
 the text and metadata returned by tools. Use a dedicated workspace and a
 trusted host for confidential publications.
 
-### Native inspection
+### Signature planning
 
-Build the standalone Rust executable with
-`cargo build --locked --release --manifest-path native/Cargo.toml --bin recto-native`.
-Run `recto-native inspect publication.recto` for source-file inventory.
-Use `recto-native mcp --workspace <folder>` for read-only inspection over
-stdio. It exposes `recto_inspect_publication` for saved spreads, pages, and
-element counts, and `recto_plan_imposition` for printer-order sheet maps.
-The Node entry point above serves proofs, edits, and exports.
-
-Both servers accept a page count, trim dimensions, binding mode, and optional
+The server accepts a page count, trim dimensions, binding mode, and optional
 signature size or creep in `recto_plan_imposition`. Walk `nextOffset` for
 long jobs. With write access, `recto_export_imposition_proof` takes a saved
 project and its revision and writes a fresh PDF. Mini-zine mode places eight

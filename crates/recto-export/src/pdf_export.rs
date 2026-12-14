@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use recto_core::export::imposition::plan_imposition;
 use recto_core::model::types::{
@@ -84,8 +85,16 @@ struct ImageXObjectSpec {
     width: u32,
     height: u32,
     is_cmyk: bool,
-    color_data: Vec<u8>,
+    color_data: Arc<Vec<u8>>,
     alpha_data: Option<Vec<u8>>,
+}
+
+type PageImages = Vec<(String, Arc<ImageXObjectSpec>)>;
+
+#[derive(Default)]
+struct SharedImages {
+    by_source: HashMap<Arc<str>, Arc<ImageXObjectSpec>>,
+    by_address: HashMap<*const u8, Arc<ImageXObjectSpec>>,
 }
 
 type PageElements<'a> = (u32, Vec<(&'a CanvasElement, bool)>);
@@ -298,7 +307,8 @@ struct PageRenderEnv<'a> {
     fonts: &'a FontManager,
     pdf_fonts: &'a mut PdfFontRegistry,
     colors: &'a mut PdfColorContext,
-    images: &'a mut Vec<(String, ImageXObjectSpec)>,
+    images: &'a mut PageImages,
+    shared_images: &'a mut SharedImages,
     tags: &'a mut Vec<StructTag>,
     groups: &'a mut Vec<StructGroup>,
     options: &'a PdfExportOptions,
@@ -781,6 +791,46 @@ impl<'a> PageRenderEnv<'a> {
         img: &ImageElement,
         is_master: bool,
     ) -> Result<(), String> {
+        // Cloned frames can share one allocation. Reopened projects may
+        // contain equal data URLs in separate allocations.
+        let source =
+            (img.equation.is_none() && img.adjustments.is_none() && img.src.starts_with("data:"))
+                .then_some(&img.src);
+        let cached = source.and_then(|source| {
+            self.shared_images
+                .by_address
+                .get(&source.as_ptr())
+                .or_else(|| self.shared_images.by_source.get(source))
+                .cloned()
+        });
+        let spec = if let Some(spec) = cached {
+            spec
+        } else {
+            let Some(spec) = self.prepare_image(img)? else {
+                return Ok(());
+            };
+            let spec = Arc::new(spec);
+            if let Some(source) = source {
+                self.shared_images
+                    .by_source
+                    .insert(Arc::clone(source), Arc::clone(&spec));
+            }
+            spec
+        };
+        if let Some(source) = source {
+            self.shared_images
+                .by_address
+                .entry(source.as_ptr())
+                .or_insert_with(|| Arc::clone(&spec));
+        }
+        let (w_px, h_px) = (spec.width, spec.height);
+        let img_name = format!("RectoImg{}", self.images.len() + 1);
+        self.images.push((img_name.clone(), spec));
+
+        self.place_image(buf, img, is_master, &img_name, [w_px, h_px])
+    }
+
+    fn prepare_image(&self, img: &ImageElement) -> Result<Option<ImageXObjectSpec>, String> {
         let mut raw_bytes: Option<Vec<u8>> = None;
         if let Some(ref eq) = img.equation {
             let rendered = render_equation(&eq.latex, eq.font_size_pt, &eq.color)?;
@@ -798,7 +848,7 @@ impl<'a> PageRenderEnv<'a> {
         }
 
         let Some(bytes) = raw_bytes else {
-            return Ok(());
+            return Ok(None);
         };
         let (w_px, h_px, mut rgba) = decode_rgba_from_bytes(&bytes)?;
         if let Some(ref adj) = img.adjustments {
@@ -824,18 +874,23 @@ impl<'a> PageRenderEnv<'a> {
             (false, rgb)
         };
 
-        let img_name = format!("RectoImg{}", self.images.len() + 1);
-        self.images.push((
-            img_name.clone(),
-            ImageXObjectSpec {
-                width: w_px,
-                height: h_px,
-                is_cmyk,
-                color_data,
-                alpha_data,
-            },
-        ));
+        Ok(Some(ImageXObjectSpec {
+            width: w_px,
+            height: h_px,
+            is_cmyk,
+            color_data: Arc::new(color_data),
+            alpha_data,
+        }))
+    }
 
+    fn place_image(
+        &mut self,
+        buf: &mut String,
+        img: &ImageElement,
+        is_master: bool,
+        img_name: &str,
+        [w_px, h_px]: [u32; 2],
+    ) -> Result<(), String> {
         let img_w_mm = img.original_width.unwrap_or(f64::from(w_px)) * 25.4 / 96.0;
         let img_h_mm = img.original_height.unwrap_or(f64::from(h_px)) * 25.4 / 96.0;
         let fit = calculate_image_fitting(
@@ -1621,20 +1676,6 @@ pub fn export_document_to_pdf_from_spreads(
         }
     }
 
-    let mut used_families = collect_font_families(state, spreads);
-    used_families.sort();
-    let mut pdf_fonts = PdfFontRegistry::new();
-    let mut warnings = pdf_fonts.register_manager_fonts(fonts, &used_families, strict_fonts)?;
-    if accessible {
-        for fam in &used_families {
-            if !pdf_fonts.has_embedded_font(fam) {
-                return Err(format!(
-                    "Accessible PDF requires an embedded font for “{fam}”."
-                ));
-            }
-        }
-    }
-
     let mut colors = PdfColorContext::from_state(state, options.overprint_black)?;
     let include_marks = options.include_crop_marks
         || options.include_registration_marks
@@ -1672,6 +1713,38 @@ pub fn export_document_to_pdf_from_spreads(
         }
     }
 
+    let elements_on_requested_pages = || {
+        pages_data
+            .iter()
+            .flat_map(|(_, elements)| elements.iter().map(|(element, _)| *element))
+    };
+    // A proof of independent frames has no need to inspect stories on
+    // unrelated spreads. Threaded frames can inherit content from elsewhere.
+    let independent_proof = options.visual_proof
+        && !strict_fonts
+        && options.spread_range.is_some()
+        && !elements_on_requested_pages().any(|element| {
+            matches!(element, CanvasElement::Text(frame)
+                if frame.prev_frame_id.is_some() || frame.next_frame_id.is_some())
+        });
+    let mut used_families = if independent_proof {
+        collect_fonts_from_elements(state, elements_on_requested_pages())
+    } else {
+        collect_font_families(state, spreads)
+    };
+    used_families.sort();
+    let mut pdf_fonts = PdfFontRegistry::new();
+    let mut warnings = pdf_fonts.register_manager_fonts(fonts, &used_families, strict_fonts)?;
+    if accessible {
+        for fam in &used_families {
+            if !pdf_fonts.has_embedded_font(fam) {
+                return Err(format!(
+                    "Accessible PDF requires an embedded font for “{fam}”."
+                ));
+            }
+        }
+    }
+
     // Optional booklet imposition sheet ordering:
     if let Some(ref bmode) = options.booklet {
         let mode = match bmode.as_str() {
@@ -1697,8 +1770,8 @@ pub fn export_document_to_pdf_from_spreads(
     }
 
     let mut page_streams: Vec<String> = Vec::with_capacity(pages_data.len());
-    let mut page_images: Vec<Vec<(String, ImageXObjectSpec)>> =
-        Vec::with_capacity(pages_data.len());
+    let mut page_images: Vec<PageImages> = Vec::with_capacity(pages_data.len());
+    let mut shared_images = SharedImages::default();
     let mut tags: Vec<StructTag> = Vec::new();
     let mut groups: Vec<StructGroup> = Vec::new();
 
@@ -1710,7 +1783,6 @@ pub fn export_document_to_pdf_from_spreads(
         position_text: true,
         baseline_grid: Some(&state.settings.baseline_grid),
     };
-    let frame_index = recto_core::story::index_story_frames(spreads);
     let requested_frames: HashSet<_> = pages_data
         .iter()
         .flat_map(|(_, elements)| elements)
@@ -1719,7 +1791,13 @@ pub fn export_document_to_pdf_from_spreads(
             _ => None,
         })
         .collect();
-    for sp in spreads.iter().map(std::borrow::Borrow::borrow) {
+    let story_spreads = if independent_proof {
+        &spreads[..0]
+    } else {
+        spreads
+    };
+    let frame_index = recto_core::story::index_story_frames(story_spreads);
+    for sp in story_spreads.iter().map(std::borrow::Borrow::borrow) {
         for el in &sp.elements {
             if let CanvasElement::Text(head) = el {
                 if head.prev_frame_id.is_none() && head.next_frame_id.is_some() {
@@ -1785,6 +1863,7 @@ pub fn export_document_to_pdf_from_spreads(
                 pdf_fonts: &mut pdf_fonts,
                 colors: &mut colors,
                 images: &mut imgs,
+                shared_images: &mut shared_images,
                 tags: &mut tags,
                 groups: &mut groups,
                 options,
@@ -1889,13 +1968,25 @@ pub fn export_document_to_pdf_from_spreads(
     let gs_re = regex::Regex::new(r"/GS_\d+_[A-Za-z]+ gs\s*").map_err(|e| e.to_string())?;
     let mut flattened_streams = page_streams.clone();
     let mut flattened_images = Vec::with_capacity(page_images.len());
+    let mut opaque_images = HashMap::new();
     for (p_idx, imgs) in page_images.into_iter().enumerate() {
         let els: Vec<&CanvasElement> = pages_data[p_idx].1.iter().map(|(e, _)| *e).collect();
         let regions =
             plan_page_flatten_regions(&els, media_w_pt, media_h_pt, inset_mm, options.flatten_dpi)?;
         let mut p_imgs = Vec::new();
         for (name, mut spec) in imgs {
-            spec.alpha_data = None;
+            if spec.alpha_data.is_some() {
+                let key = Arc::as_ptr(&spec.color_data);
+                spec = Arc::clone(opaque_images.entry(key).or_insert_with(|| {
+                    Arc::new(ImageXObjectSpec {
+                        width: spec.width,
+                        height: spec.height,
+                        is_cmyk: spec.is_cmyk,
+                        color_data: Arc::clone(&spec.color_data),
+                        alpha_data: None,
+                    })
+                }));
+            }
             p_imgs.push((name, spec));
         }
         if !regions.is_empty() {
@@ -1936,13 +2027,13 @@ pub fn export_document_to_pdf_from_spreads(
                 );
                 p_imgs.push((
                     tname,
-                    ImageXObjectSpec {
+                    Arc::new(ImageXObjectSpec {
                         width: width as u32,
                         height: height as u32,
                         is_cmyk: true,
-                        color_data: tile.cmyk_bytes,
+                        color_data: Arc::new(tile.cmyk_bytes),
                         alpha_data: None,
-                    },
+                    }),
                 ));
             }
             let stripped = gs_re.replace_all(&flattened_streams[p_idx], "");
@@ -1994,7 +2085,7 @@ fn serialize_complete_pdf(
     colors: &PdfColorContext,
     pdf_fonts: &PdfFontRegistry,
     page_streams: &[String],
-    page_images: &[Vec<(String, ImageXObjectSpec)>],
+    page_images: &[PageImages],
     tags: &[StructTag],
     groups: &[StructGroup],
     dims_mm: [f64; 6], // [media_w, media_h, trim_inset, bleed_inset, trim_w, trim_h]
@@ -2008,7 +2099,7 @@ fn serialize_complete_pdf(
     let catalog_id = store.alloc();
     let pages_id = store.alloc();
 
-    let font_res = pdf_fonts.write_font_resources(&mut store);
+    let font_res = pdf_fonts.write_font_resources(&mut store)?;
     let media_w = pt(dims_mm[0]);
     let media_h = pt(dims_mm[1]);
     let trim_x0 = pt(dims_mm[2]);
@@ -2021,6 +2112,7 @@ fn serialize_complete_pdf(
     let bleed_y1 = bleed_y0 + pt(dims_mm[5] + (dims_mm[2] - dims_mm[3]) * 2.0);
 
     let mut page_ids = Vec::with_capacity(page_streams.len());
+    let mut image_ids = HashMap::new();
     for (p_idx, (stream, imgs)) in page_streams.iter().zip(page_images.iter()).enumerate() {
         let page_id = store.alloc();
         page_ids.push(page_id);
@@ -2028,6 +2120,11 @@ fn serialize_complete_pdf(
 
         let mut xobj_entries = Vec::new();
         for (name, spec) in imgs {
+            let key = Arc::as_ptr(spec);
+            if let Some(id) = image_ids.get(&key) {
+                xobj_entries.push(format!("/{name} {id} 0 R"));
+                continue;
+            }
             let smask_entry = if let Some(ref alpha) = spec.alpha_data {
                 let smask_id = store.push_stream(
                     &format!(
@@ -2055,6 +2152,7 @@ fn serialize_complete_pdf(
                 true,
             );
             xobj_entries.push(format!("/{name} {img_id} 0 R"));
+            image_ids.insert(key, img_id);
         }
         let xobj_res = if xobj_entries.is_empty() {
             String::new()
@@ -2283,14 +2381,33 @@ fn collect_font_families(
     state: &ProjectState,
     spreads: &[impl std::borrow::Borrow<Spread>],
 ) -> Vec<String> {
-    let mut out = HashSet::new();
-    for asset in state.embedded_fonts.as_deref().unwrap_or(&[]) {
-        out.insert(asset.family.as_str());
-    }
     let used_masters: HashSet<&str> = spreads
         .iter()
         .filter_map(|s| s.borrow().master_spread_id.as_deref())
         .collect();
+    collect_fonts_from_elements(
+        state,
+        spreads
+            .iter()
+            .flat_map(|s| s.borrow().elements.iter())
+            .chain(
+                state
+                    .master_spreads
+                    .iter()
+                    .filter(|m| used_masters.contains(m.id.as_str()))
+                    .flat_map(|m| m.elements.iter()),
+            ),
+    )
+}
+
+fn collect_fonts_from_elements<'a>(
+    state: &'a ProjectState,
+    elements: impl IntoIterator<Item = &'a CanvasElement>,
+) -> Vec<String> {
+    let mut out = HashSet::new();
+    for asset in state.embedded_fonts.as_deref().unwrap_or(&[]) {
+        out.insert(asset.family.as_str());
+    }
     let pstyles: HashMap<&str, &str> = state
         .paragraph_styles
         .iter()
@@ -2308,17 +2425,7 @@ fn collect_font_families(
         })
         .collect();
 
-    for el in spreads
-        .iter()
-        .flat_map(|s| s.borrow().elements.iter())
-        .chain(
-            state
-                .master_spreads
-                .iter()
-                .filter(|m| used_masters.contains(m.id.as_str()))
-                .flat_map(|m| m.elements.iter()),
-        )
-    {
+    for el in elements {
         match el {
             CanvasElement::Text(t)
                 if !t.pasteboard.unwrap_or(false) && !t.editorial_only.unwrap_or(false) =>

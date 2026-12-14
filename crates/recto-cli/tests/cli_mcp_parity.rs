@@ -40,6 +40,76 @@ fn mcp_session(workspace: &std::path::Path, writable: bool, requests: &[Value]) 
 }
 
 #[test]
+fn mcp_answers_ping_and_only_dispatches_well_formed_tool_requests() {
+    let temp = tempfile::tempdir().unwrap();
+    let responses = mcp_session(
+        temp.path(),
+        true,
+        &[
+            json!({ "jsonrpc": "2.0", "id": "health", "method": "ping" }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call",
+                "params": { "name": "recto_create_publication", "arguments": { "output": "unexpected.recto", "title": "Unrequested", "pagePreset": "A4", "facingPages": false } }
+            }),
+            json!({ "jsonrpc": "2.0", "method": "ping", "id": true }),
+            json!({ "jsonrpc": "2.0", "method": "tools/call", "id": 2, "params": {} }),
+            json!({
+                "jsonrpc": "2.0", "method": "tools/call", "id": 3,
+                "params": { "name": "recto_create_publication", "arguments": [] }
+            }),
+            json!({ "jsonrpc": "2.0", "id": 4, "method": "initialize" }),
+        ],
+    );
+    assert_eq!(responses.len(), 5);
+    assert_eq!(responses[0]["id"], "health");
+    assert_eq!(responses[0]["result"], json!({}));
+    assert_eq!(responses[1]["id"], Value::Null);
+    assert_eq!(responses[1]["error"]["code"], -32600);
+    assert_eq!(responses[2]["error"]["code"], -32602);
+    assert_eq!(responses[3]["error"]["code"], -32602);
+    assert!(responses[4]["result"]["instructions"]
+        .as_str()
+        .unwrap()
+        .contains("review drafts"));
+    assert!(!temp.path().join("unexpected.recto").exists());
+}
+
+#[test]
+fn mcp_recovers_from_oversized_and_invalid_utf8_messages() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut child = Command::new(bin())
+        .arg("mcp")
+        .arg("--workspace")
+        .arg(temp.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        let chunk = vec![b' '; 1024 * 1024];
+        for _ in 0..=16 {
+            stdin.write_all(&chunk).unwrap();
+        }
+        stdin.write_all(b"\n\xff\n").unwrap();
+        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"ping"}}"#).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 3);
+    assert_eq!(responses[0]["error"]["code"], -32600);
+    assert_eq!(responses[1]["error"]["code"], -32700);
+    assert_eq!(responses[2]["id"], 1);
+    assert_eq!(responses[2]["result"], json!({}));
+}
+
+#[test]
 fn cli_build_render_compile_book_preflight_inspect_parity() {
     let tmp = tempfile::tempdir().unwrap();
     let ws = tmp.path();

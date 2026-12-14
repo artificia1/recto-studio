@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::{Arc, Mutex, Weak};
 
 use recto_layout::fonts::{FontManager, LoadedFont};
 use skrifa::raw::TableProvider;
@@ -12,6 +12,55 @@ pub type EncodedGlyphRun = (String, Vec<(u16, f64)>);
 
 const MAX_CACHED_RUNS: usize = 4096;
 const MAX_CACHED_RUN_BYTES: usize = 128;
+const MAX_CACHED_SUBSETS: usize = 8;
+const MAX_CACHED_SUBSET_BYTES: usize = 256 * 1024;
+
+struct CachedSubset {
+    source: Weak<Vec<u8>>,
+    glyph_order: Vec<u16>,
+    bytes: Arc<Vec<u8>>,
+}
+
+static FONT_SUBSETS: Mutex<VecDeque<CachedSubset>> = Mutex::new(VecDeque::new());
+
+fn subset_font(
+    source: &Arc<Vec<u8>>,
+    remapper: &GlyphRemapper,
+) -> Result<Arc<Vec<u8>>, subsetter::Error> {
+    let identity = Arc::downgrade(source);
+    {
+        let mut cache = FONT_SUBSETS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.retain(|entry| entry.source.strong_count() != 0);
+        if let Some(index) = cache.iter().position(|entry| {
+            entry.source.ptr_eq(&identity)
+                && entry
+                    .glyph_order
+                    .iter()
+                    .copied()
+                    .eq(remapper.remapped_gids())
+        }) {
+            let entry = cache.remove(index).expect("matching subset exists");
+            let bytes = Arc::clone(&entry.bytes);
+            cache.push_front(entry);
+            return Ok(bytes);
+        }
+    }
+    let bytes = Arc::new(subsetter::subset(source, 0, remapper)?);
+    if bytes.len() <= MAX_CACHED_SUBSET_BYTES {
+        let mut cache = FONT_SUBSETS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        cache.push_front(CachedSubset {
+            source: identity,
+            glyph_order: remapper.remapped_gids().collect(),
+            bytes: Arc::clone(&bytes),
+        });
+        cache.truncate(MAX_CACHED_SUBSETS);
+    }
+    Ok(bytes)
+}
 
 struct CachedRun {
     glyphs: Vec<(u16, i32)>,
@@ -30,7 +79,7 @@ pub struct EmbeddedFontRecord {
     pub resource: String,
     pub loaded: Arc<LoadedFont>,
     pub remapper: GlyphRemapper,
-    pub can_subset: bool,
+    can_subset: Option<bool>,
     pub glyph_map: HashMap<(u16, String), EncodedGlyph>,
     pub cid_to_unicode: BTreeMap<u16, String>,
     pub cid_widths: BTreeMap<u16, u32>,
@@ -100,13 +149,11 @@ impl PdfFontRegistry {
             let resource = format!("RectoFont{}", idx + 1);
             let mut remapper = GlyphRemapper::new();
             remapper.remap(0);
-            let can_subset = !loaded.permissions.no_subsetting
-                && subsetter::subset(&loaded.sfnt_bytes, 0, &remapper).is_ok();
             self.records.push(EmbeddedFontRecord {
                 resource,
                 loaded,
                 remapper,
-                can_subset,
+                can_subset: None,
                 glyph_map: HashMap::new(),
                 cid_to_unicode: BTreeMap::new(),
                 cid_widths: BTreeMap::new(),
@@ -198,9 +245,16 @@ impl PdfFontRegistry {
         let font_ref = FontRef::from_index(&rec.loaded.sfnt_bytes, 0)
             .map_err(|error| format!("Font metrics error: {error}"))?;
         let hmtx = font_ref.hmtx().ok();
+        // A spread proof may register many fonts used elsewhere in the book.
+        // Probe subsetting only once the font actually contributes glyphs.
+        let can_subset = !shaped.glyphs.is_empty()
+            && *rec.can_subset.get_or_insert_with(|| {
+                !rec.loaded.permissions.no_subsetting
+                    && subset_font(&rec.loaded.sfnt_bytes, &rec.remapper).is_ok()
+            });
         let mut glyphs = Vec::with_capacity(shaped.glyphs.len());
         for (index, glyph) in shaped.glyphs.iter().enumerate() {
-            let cid = if rec.can_subset {
+            let cid = if can_subset {
                 rec.remapper.remap(glyph.glyph_id)
             } else {
                 glyph.glyph_id
@@ -237,7 +291,7 @@ impl PdfFontRegistry {
         Ok(Some((rec.resource.clone(), encoded)))
     }
 
-    pub fn write_font_resources(&self, store: &mut PdfObjectStore) -> String {
+    pub fn write_font_resources(&self, store: &mut PdfObjectStore) -> Result<String, String> {
         let mut entries = Vec::new();
         for (res, base_name) in &self.std14_used {
             let id = store.push(
@@ -251,20 +305,26 @@ impl PdfFontRegistry {
             if rec.cid_widths.is_empty() {
                 continue;
             }
-            let subset_bytes = if rec.can_subset {
-                subsetter::subset(&rec.loaded.sfnt_bytes, 0, &rec.remapper)
-                    .unwrap_or_else(|_| (*rec.loaded.sfnt_bytes).clone())
+            let subset = if rec.can_subset == Some(true) {
+                // Page streams already contain remapped glyph IDs. Embedding
+                // the original font here would make those IDs point elsewhere.
+                Some(
+                    subset_font(&rec.loaded.sfnt_bytes, &rec.remapper).map_err(|error| {
+                        format!("Unable to subset font “{}”: {error}.", rec.loaded.family)
+                    })?,
+                )
             } else {
-                (*rec.loaded.sfnt_bytes).clone()
+                None
             };
+            let subset_bytes = subset.as_deref().unwrap_or(&rec.loaded.sfnt_bytes);
 
             let is_cff = rec.loaded.has_cff && !rec.loaded.has_glyf;
             let file_stream_id = if is_cff {
-                store.push_stream("/Subtype /OpenType", &subset_bytes, true)
+                store.push_stream("/Subtype /OpenType", subset_bytes, true)
             } else {
                 store.push_stream(
                     &format!("/Length1 {}", subset_bytes.len()),
-                    &subset_bytes,
+                    subset_bytes,
                     true,
                 )
             };
@@ -330,11 +390,11 @@ impl PdfFontRegistry {
             entries.push(format!("/{} {type0_id} 0 R", rec.resource));
         }
 
-        if entries.is_empty() {
+        Ok(if entries.is_empty() {
             String::new()
         } else {
             format!("/Font << {} >>", entries.join(" "))
-        }
+        })
     }
 }
 
@@ -405,6 +465,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn font_subsets_reuse_only_identical_sources_and_glyph_order() {
+        let source =
+            Arc::new(include_bytes!("../tests/fixtures/fonts/OpenSans-Regular.ttf").to_vec());
+        let first = GlyphRemapper::new_from_glyphs(&[1, 2]);
+        let other_order = GlyphRemapper::new_from_glyphs(&[2, 1]);
+        let bytes = subset_font(&source, &first).unwrap();
+        assert!(Arc::ptr_eq(&bytes, &subset_font(&source, &first).unwrap()));
+        assert!(!Arc::ptr_eq(
+            &bytes,
+            &subset_font(&source, &other_order).unwrap()
+        ));
+        let other_source = Arc::new(source.as_ref().clone());
+        assert!(!Arc::ptr_eq(
+            &bytes,
+            &subset_font(&other_source, &first).unwrap()
+        ));
+    }
+
+    #[test]
     fn cached_pdf_runs_scale_and_keep_strict_missing_glyph_checks() {
         let fonts = FontManager::new();
         let family = "Open Sans".to_owned();
@@ -414,12 +493,14 @@ mod tests {
         registry
             .register_manager_fonts(&fonts, std::slice::from_ref(&family), true)
             .unwrap();
+        assert_eq!(registry.records[0].can_subset, None);
 
         let (resource, small) = registry
             .encode_text(&family, "office", 12.0, true)
             .unwrap()
             .unwrap();
         assert!(!small.is_empty());
+        assert_eq!(registry.records[0].can_subset, Some(true));
         let (again, large) = registry
             .encode_text(&family, "office", 24.0, true)
             .unwrap()
@@ -438,5 +519,14 @@ mod tests {
             .is_some());
         assert_eq!(registry.cached_runs, 2);
         assert!(registry.encode_text(&family, missing, 12.0, true).is_err());
+
+        let mut store = PdfObjectStore::new();
+        assert!(registry.write_font_resources(&mut store).is_ok());
+        registry.records[0].remapper.remap(u16::MAX);
+        let error = registry.write_font_resources(&mut store).unwrap_err();
+        assert!(
+            error.contains("Unable to subset font “Open Sans”"),
+            "{error}"
+        );
     }
 }

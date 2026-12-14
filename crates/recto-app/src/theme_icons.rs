@@ -163,6 +163,37 @@ fn blend_color(from: Color32, to: Color32, amount: f32) -> Color32 {
     )
 }
 
+pub(crate) fn style_inspector_controls(style: &mut egui::Style) {
+    let visuals = &mut style.visuals;
+    visuals.button_frame = true;
+    let panel = visuals.panel_fill;
+    let widgets = &mut visuals.widgets;
+    let border = widgets.hovered.bg_stroke.color;
+    let surface = widgets.inactive.weak_bg_fill;
+    widgets.inactive.weak_bg_fill = if surface == Color32::TRANSPARENT {
+        blend_color(panel, border, 0.12)
+    } else {
+        blend_color(surface, border, 0.08)
+    };
+    widgets.inactive.bg_stroke = Stroke::new(1.0, blend_color(panel, border, 0.78));
+    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    for widget in [
+        &mut widgets.inactive,
+        &mut widgets.hovered,
+        &mut widgets.active,
+        &mut widgets.open,
+    ] {
+        widget.corner_radius = CornerRadius::same(7);
+        widget.expansion = 0.0;
+    }
+}
+
+pub(crate) fn inspector_choice(label: &str, selected: bool) -> egui::Button<'_> {
+    egui::Button::selectable(selected, label)
+        .frame(true)
+        .frame_when_inactive(true)
+}
+
 pub fn paint_tool_icon(painter: &Painter, center: Pos2, tool: ToolMode, color: Color32) {
     let s = 7.0;
     let stroke = Stroke::new(1.5, color);
@@ -384,5 +415,42 @@ pub fn parse_color32(hex: &str, opacity: f64) -> Option<Color32> {
             Some(Color32::from_rgba_unmultiplied(r, g, b, scaled))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod inspector_tests {
+    use super::*;
+
+    #[test]
+    fn inactive_inspector_tabs_and_actions_have_rounded_outlines_in_each_theme() {
+        for theme in [Theme::Light, Theme::Dark, Theme::Oled, Theme::Midnight] {
+            let ctx = egui::Context::default();
+            apply_studio_style(
+                &ctx,
+                &Appearance {
+                    theme,
+                    button_style: ButtonStyle::Minimal,
+                    ..Appearance::default()
+                },
+            );
+            let mut buttons = [Rect::NOTHING; 2];
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                style_inspector_controls(ui.style_mut());
+                buttons[0] = ui.add(inspector_choice("Styles", false)).rect;
+                buttons[1] = ui.button("Export styles…").rect;
+            });
+            output.textures_delta.clear();
+            for button in buttons {
+                assert!(
+                    output.shapes.iter().any(|item| {
+                        matches!(&item.shape, egui::Shape::Rect(shape)
+                        if shape.rect == button && shape.stroke.width > 0.0
+                            && shape.corner_radius.nw >= 7 && shape.fill != Color32::TRANSPARENT)
+                    }),
+                    "Missing inspector button frame in {theme:?}"
+                );
+            }
+        }
     }
 }

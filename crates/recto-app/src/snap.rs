@@ -1,6 +1,8 @@
-use crate::canvas::{element_is_selectable, element_is_visible, element_z_index, page_offset_mm};
+use crate::canvas::{
+    element_is_selectable, element_is_visible, element_layer_id, element_z_index, page_offset_mm,
+};
 use recto_core::model::types::{CanvasElement, DocumentSettings, Layer, Spread};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SnapGuide {
@@ -64,16 +66,6 @@ impl SnapLabel {
 }
 
 impl SnapTarget {
-    fn add(targets: &mut Vec<Self>, coord: f64, label: SnapLabel) {
-        if coord.is_finite() {
-            targets.push(Self {
-                coord,
-                order: targets.len(),
-                label,
-            });
-        }
-    }
-
     fn sort(targets: &mut Vec<Self>) {
         targets.sort_unstable_by(|a, b| {
             a.coord
@@ -82,6 +74,81 @@ impl SnapTarget {
                 .then_with(|| a.order.cmp(&b.order))
         });
         targets.dedup_by(|a, b| a.coord == b.coord);
+    }
+}
+
+#[derive(Default)]
+struct SnapTargetBuilder {
+    targets: Vec<SnapTarget>,
+    seen: Option<SnapCoordinates>,
+    duplicates: usize,
+}
+
+const RECENT_COORDINATE_SLOTS: usize = 1024;
+
+struct SnapCoordinates {
+    all: HashSet<u64>,
+    recent: [u64; RECENT_COORDINATE_SLOTS],
+}
+
+impl SnapCoordinates {
+    fn new() -> Self {
+        Self {
+            all: HashSet::new(),
+            recent: [u64::MAX; RECENT_COORDINATE_SLOTS],
+        }
+    }
+
+    fn insert(&mut self, key: u64) -> bool {
+        // Check an exact recent key first. A slot collision falls through to
+        // the set, so it cannot hide a new coordinate or change guide priority.
+        let mixed = (key ^ (key >> 32)).wrapping_mul(0x9e3779b97f4a7c15);
+        let index = (mixed >> (u64::BITS - RECENT_COORDINATE_SLOTS.ilog2())) as usize;
+        let slot = &mut self.recent[index];
+        if *slot == key {
+            return false;
+        }
+        *slot = key;
+        self.all.insert(key)
+    }
+}
+
+impl SnapTargetBuilder {
+    fn new(deduplicate: bool) -> Self {
+        Self {
+            seen: deduplicate.then(SnapCoordinates::new),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, coord: f64, label: SnapLabel) {
+        if !coord.is_finite() {
+            return;
+        }
+        // The first guide at a shared coordinate wins, including ±0. Group
+        // repeated page edges and grid-aligned artwork before sorting.
+        if let Some(seen) = &mut self.seen {
+            let key = if coord == 0.0 { 0 } else { coord.to_bits() };
+            if !seen.insert(key) {
+                self.duplicates += 1;
+                return;
+            }
+            if seen.all.len() == 2048 && self.duplicates < 256 {
+                // Irregular artwork offers little reuse on this axis. Stop
+                // hashing and let the final sort handle later duplicates.
+                self.seen = None;
+            }
+        }
+        self.targets.push(SnapTarget {
+            coord,
+            order: self.targets.len(),
+            label,
+        });
+    }
+
+    fn finish(mut self) -> Vec<SnapTarget> {
+        SnapTarget::sort(&mut self.targets);
+        self.targets
     }
 }
 
@@ -145,10 +212,11 @@ impl SnapTargets {
         layers: &[Layer],
         selected_ids: &[String],
     ) -> Self {
-        let mut x_targets = Vec::new();
-        let mut y_targets = Vec::new();
-        let mut add_x = |coord, label| SnapTarget::add(&mut x_targets, coord, label);
-        let mut add_y = |coord, label| SnapTarget::add(&mut y_targets, coord, label);
+        let many_frames = spread.elements.len() >= 256;
+        let mut x_targets = SnapTargetBuilder::new(many_frames);
+        let mut y_targets = SnapTargetBuilder::new(many_frames);
+        let mut add_x = |coord, label| x_targets.add(coord, label);
+        let mut add_y = |coord, label| y_targets.add(coord, label);
 
         for (pi, page) in spread.pages.iter().enumerate() {
             let px0 = pi as f64 * settings.width_mm;
@@ -208,11 +276,38 @@ impl SnapTargets {
                 |selection| selection.contains(id),
             )
         };
+        let layer_visibility = (layers.len() > 4).then(|| {
+            let mut visibility = HashMap::with_capacity(layers.len());
+            for layer in layers {
+                visibility.entry(layer.id.as_str()).or_insert(layer.visible);
+            }
+            visibility
+        });
+        let page_indexes = (spread.pages.len() > 4).then(|| {
+            let mut indexes = HashMap::with_capacity(spread.pages.len());
+            for (index, page) in spread.pages.iter().enumerate() {
+                indexes.entry(page.id.as_str()).or_insert(index);
+            }
+            indexes
+        });
         for el in &spread.elements {
-            if selected(el.id()) || !element_is_visible(el, layers) {
+            if selected(el.id())
+                || !layer_visibility.as_ref().map_or_else(
+                    || element_is_visible(el, layers),
+                    |visibility| {
+                        element_layer_id(el).and_then(|id| visibility.get(id)) != Some(&false)
+                    },
+                )
+            {
                 continue;
             }
-            let ex = el.x() + page_offset_mm(spread, settings.width_mm, el.page_id());
+            let page_offset = page_indexes.as_ref().map_or_else(
+                || page_offset_mm(spread, settings.width_mm, el.page_id()),
+                |indexes| {
+                    indexes.get(el.page_id()).copied().unwrap_or(0) as f64 * settings.width_mm
+                },
+            );
+            let ex = el.x() + page_offset;
             let ey = el.y();
             let ew = el.width();
             let eh = el.height();
@@ -225,11 +320,9 @@ impl SnapTargets {
             add_y(ey + eh, SnapLabel::Frame(tag, 'B'));
         }
 
-        SnapTarget::sort(&mut x_targets);
-        SnapTarget::sort(&mut y_targets);
         Self {
-            x: x_targets,
-            y: y_targets,
+            x: x_targets.finish(),
+            y: y_targets.finish(),
         }
     }
 
@@ -284,11 +377,11 @@ mod tests {
             (12.0, "duplicate"),
             (0.0, "trim"),
         ];
-        let mut targets = Vec::new();
+        let mut targets = SnapTargetBuilder::new(true);
         for (coord, label) in source {
-            SnapTarget::add(&mut targets, coord, label.into());
+            targets.add(coord, label.into());
         }
-        SnapTarget::sort(&mut targets);
+        let targets = targets.finish();
         for step in -20..=80 {
             let start = f64::from(step) / 4.0;
             let span = 4.0;
@@ -310,6 +403,44 @@ mod tests {
                 guide.as_ref().map(|guide| guide.label.as_str()),
                 expected.map(|(_, label)| label)
             );
+        }
+    }
+
+    #[test]
+    #[ignore = "profiles construction of snap guides for a dense spread"]
+    fn report_dense_snap_guide_build_times() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        for repeat_coordinates in [true, false] {
+            let coordinate = |index: usize| {
+                if repeat_coordinates {
+                    (index % 512) as f64 / 8.0
+                } else {
+                    index as f64 / 8.0
+                }
+            };
+            let mut times = [Vec::new(), Vec::new()];
+            for step in 0..10 {
+                for offset in 0..2 {
+                    let variant = (step + offset) % 2;
+                    let start = Instant::now();
+                    let mut builder = SnapTargetBuilder::new(variant != 0);
+                    for index in (0..180_000).rev() {
+                        builder.add(black_box(coordinate(index)), SnapLabel::Frame("text", 'L'));
+                    }
+                    let targets = black_box(builder.finish());
+                    times[variant].push(start.elapsed().as_secs_f64() * 1000.0);
+                    assert_eq!(
+                        targets.len(),
+                        if repeat_coordinates { 512 } else { 180_000 }
+                    );
+                }
+            }
+            for series in &mut times {
+                series.sort_by(f64::total_cmp);
+            }
+            println!("Repeated guides: {repeat_coordinates}, sorting {:.2} ms, deduplicating before sorting {:.2} ms", times[0][5], times[1][5]);
         }
     }
 
@@ -346,5 +477,49 @@ mod tests {
         assert_eq!((result.x_mm, result.y_mm), (39.0, 77.0));
         assert_eq!(result.guides[0].label, "shape L");
         assert_eq!(result.guides[1].label, "shape T");
+    }
+
+    #[test]
+    fn dense_snap_guides_respect_hidden_layers_and_later_pages() {
+        use recto_core::model::types::{default_layers, ProjectState, ShapeElement};
+
+        let state = ProjectState::default();
+        let mut spread = state.spreads[0].clone();
+        let source_page = spread.pages[0].clone();
+        spread.pages = (0..6)
+            .map(|index| {
+                let mut page = source_page.clone();
+                page.id = format!("page-{index}");
+                page.page_number = index + 1;
+                page
+            })
+            .collect();
+        let template = default_layers().remove(0);
+        let layers: Vec<_> = (0..6)
+            .map(|index| Layer {
+                id: format!("layer-{index}"),
+                visible: index != 5,
+                ..template.clone()
+            })
+            .collect();
+        spread.elements = (0..300)
+            .map(|index| {
+                CanvasElement::from(ShapeElement {
+                    id: format!("frame-{index}"),
+                    page_id: "page-5".into(),
+                    layer_id: Some(if index == 0 { "layer-5" } else { "layer-0" }.into()),
+                    x: if index == 0 { 88.0 } else { 89.0 },
+                    y: 74.0,
+                    width: 10.0,
+                    height: 10.0,
+                    ..Default::default()
+                })
+            })
+            .collect();
+        let targets = SnapTargets::new(&spread, &state.settings, &layers, &[]);
+        let page_offset = state.settings.width_mm * 5.0;
+        let snap = targets.snap([page_offset + 88.1, 74.0, 0.0, 0.0], 0.95);
+        assert_eq!(snap.x_mm, page_offset + 89.0);
+        assert_eq!(snap.guides[0].label, "shape L");
     }
 }

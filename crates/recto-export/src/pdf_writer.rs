@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::Write;
 
 use flate2::write::ZlibEncoder;
@@ -99,10 +100,10 @@ impl PdfObjectStore {
 
     pub fn push_stream(&mut self, extra_dict: &str, data: &[u8], compress: bool) -> u32 {
         let id = self.alloc();
-        let (filter, payload): (&str, Vec<u8>) = if compress {
-            ("/Filter /FlateDecode ", deflate_bytes(data))
+        let (filter, payload) = if compress {
+            ("/Filter /FlateDecode ", Cow::Owned(deflate_bytes(data)))
         } else {
-            ("", data.to_vec())
+            ("", Cow::Borrowed(data))
         };
         let extra = extra_dict.trim();
         let mut buf = Vec::with_capacity(payload.len() + 128);
@@ -123,22 +124,26 @@ impl PdfObjectStore {
 
     pub fn serialize(&self, version: PdfVersion, catalog_id: u32, info_id: Option<u32>) -> Vec<u8> {
         let count = self.objects.len();
-        let mut out = Vec::with_capacity(count * 256);
+        // Page and image streams are already built. Reserve for their actual
+        // size and leave room for object headers, the xref table and trailer.
+        let bodies: usize = self.objects.iter().flatten().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(bodies + count * 64 + 192);
         out.extend_from_slice(version.header());
 
         let mut offsets = vec![0usize; count];
         for (id, slot) in self.objects.iter().enumerate().skip(1) {
             offsets[id] = out.len();
             let body = slot.as_deref().unwrap_or(b"null");
-            out.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            writeln!(out, "{id} 0 obj").expect("writing to a Vec cannot fail");
             out.extend_from_slice(body);
             out.extend_from_slice(b"\nendobj\n");
         }
 
         let xref_offset = out.len();
-        out.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+        writeln!(out, "xref\n0 {count}\n0000000000 65535 f ")
+            .expect("writing to a Vec cannot fail");
         for off in offsets.iter().skip(1) {
-            out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+            writeln!(out, "{off:010} 00000 n ").expect("writing to a Vec cannot fail");
         }
 
         let info_ref = info_id

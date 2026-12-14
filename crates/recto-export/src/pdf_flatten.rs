@@ -247,6 +247,21 @@ pub fn visit_pdf_page_previews_at_scale(
     preferred_scale: f32,
     mut visit: impl FnMut(usize, [f64; 2], u32, u32, &[u8]) -> Result<(), String>,
 ) -> Result<(), String> {
+    visit_pdf_page_previews_owned(
+        bytes,
+        page_limit,
+        preferred_scale,
+        |index, size, width, height, rgba| visit(index, size, width, height, &rgba),
+    )
+}
+
+/// Transfers each rendered raster to callers that retain it after the visit.
+pub fn visit_pdf_page_previews_owned(
+    bytes: Vec<u8>,
+    page_limit: usize,
+    preferred_scale: f32,
+    mut visit: impl FnMut(usize, [f64; 2], u32, u32, Vec<u8>) -> Result<(), String>,
+) -> Result<(), String> {
     let pdf =
         Pdf::new(Arc::new(bytes)).map_err(|error| format!("Failed to read PDF: {error:?}"))?;
     if pdf.pages().is_empty() || pdf.pages().len() > page_limit {
@@ -267,7 +282,7 @@ pub fn visit_pdf_page_previews_at_scale(
             ],
             width,
             height,
-            &rgba,
+            rgba,
         )?;
     }
     Ok(())

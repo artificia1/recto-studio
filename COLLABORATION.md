@@ -1,33 +1,46 @@
-# Collaboration behavior
+# Live collaboration
 
-Peers in the same room exchange an initial document snapshot and supported element
-add/update/delete commands. Operations carry spread IDs, so peers can view different
-spreads without edits landing on the wrong page. Receiving an element edit does not
-change local pan, zoom, spread, or selection except when a selected element is deleted.
+Recto Studio supports direct, two-editor sessions in the native desktop app.
+Both editors must use the same release. No account or cloud service is required.
 
-A join snapshot is targeted to its requester and accepted only once. Local element
-editing cancels a pending snapshot to prevent late synchronization from overwriting
-new work. Join an existing session before starting to edit. Opening a room joins the
-shared publication; export a copy of any separate local publication first.
+## Start a session
 
-New operations carry logical counters and peer IDs. Concurrent changes to the same
-element resolve to the same complete element on all peers, using the counter and
-peer-ID order. Deletion versions prevent delayed updates from resurrecting elements.
-This is element-level last-writer-wins, not character-level collaborative text merging.
-Simultaneous typing in the same frame can lose one participant's edit.
+1. Save your publication and open **Share** in the toolbar.
+2. Enter your computer's private IPv4 address and a port, for example `192.168.1.20:45782`. For two instances on one computer, use `127.0.0.1:45782`.
+3. Generate an invitation code, confirm that you trust the network and editor,
+   and choose **Host publication**.
+4. Give your collaborator the address and invitation code privately. They open
+   **Share**, enter both values, confirm trust, and choose **Join**. Save any
+   unrelated open document before joining.
+5. When connected, you can close the panel and continue editing. Save your own
+   copy when needed. Choose **Disconnect** to stop sharing.
 
-Supported local element commands use the existing mutation hooks. Page/spread changes,
-style definitions, undo/redo, bulk scripts, and commands that bypass those hooks are
-not continuously synchronized. Initial synchronization includes those document fields.
-Reviewed data batches, authority marks/lists and imported font assets are among
-these document changes; do not assume they synchronize live between existing peers.
-Mixed older clients have no conflict guarantees; legacy operations are accepted only
-when their target can be identified unambiguously by element/page ID.
+The session uses a direct private-network TCP connection with a random
+invitation code. It is **not encrypted**; do not expose the port to the public
+internet. Use only a trusted private LAN or an encrypted private VPN.
 
-Malformed remote elements and snapshots are validated before committing. Wrong-room,
-wrong-recipient, and unauthorized messages are ignored. The existing room password
-hash is not a replacement for a full authentication or authorization system.
+## What's synchronized
 
-Automated tests exercise independent state managers through queued BroadcastChannel
-messages. Live internet/WebRTC connectivity, simultaneous room creation, reconnect
-reconciliation, and packet loss/recovery still require browser/network testing.
+The initial publication and subsequent committed edits are exchanged as Yrs
+CRDT updates. Independent frame properties and manuscript text changes can
+merge rather than replacing the whole document. The editor validates incoming
+publications and reconstructs threaded text before showing it. Local pan,
+zoom, and selection are not shared. A guest receives an independent, unsaved
+copy of the publication.
+
+## Current limits
+
+- Two editors per session, not a hosted room or a multi-peer relay.
+- Updates are applied at edit-commit boundaries; active local drags and text
+  editing defer incoming changes. Live cursors and per-keystroke presence are
+  not implemented.
+- Complex simultaneous formatting, structural edits and references still need
+  coordinated review. Receiving remote changes resets local undo history so an
+  undo cannot silently roll back another editor's edits.
+- No automatic reconnection or offline reconciliation. Save your work before
+  starting a new session. Individual wire updates are limited to 128 MiB.
+
+Loopback integration tests exercise real network connections and bidirectional
+updates between two independent editor sessions. CRDT tests cover Unicode text,
+collection ordering and independent concurrent changes. Cross-machine firewall
+and VPN configuration still depends on the user's network.

@@ -1,4 +1,5 @@
 pub mod canvas;
+mod collaboration;
 pub mod color_wheel;
 #[cfg(target_os = "windows")]
 pub mod d3d11_host;

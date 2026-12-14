@@ -70,6 +70,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reference insertion rejects split Unicode characters and partial note/reference markers.
 - Navigating to an object centers it in the canvas instead of leaving it off screen.
 
+## [1.6.1] - 2026-12-14
+
+### Live collaboration
+
+- Share a publication directly with another editor on a trusted private network, using an invitation code and CRDT-based synchronization of committed edits.
+- Preserve local canvas navigation while applying incoming changes; validate incoming publications and rebuild linked stories before display.
+- The first native collaboration release supports two editors, not cloud rooms or encrypted transport. See the collaboration guide for setup and limitations.
+
+### Editor and performance
+
+- Refined inspector controls, style panels, canvas selection and navigation; added a dedicated Share action and connection status.
+- Improve spread preview reuse, overview rendering budgets, image and text interactions, and table painting.
+- Keep the workspace responsive during supported document processing and import workflows.
+
+### Downloads
+
+- Windows x64 portable ZIP and Linux x64 tarball, including the desktop editor and CLI, with SHA-256 checksums.
+
 ## [1.6.0] - 2026-12-03
 
 ### Downloads

@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::Path;
 
 use recto_core::appearance::{parse_appearance, Appearance};
@@ -20,6 +20,7 @@ use recto_export::pdf_export::{export_document_to_pdf_bytes, PdfExportOptions};
 use recto_importers::idml::parse_idml_package;
 use recto_importers::scribus::parse_scribus_document;
 use recto_layout::fonts::FontManager;
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::compile::{
@@ -38,6 +39,7 @@ use crate::proof::{
 };
 
 pub const PROTOCOL_VERSION: &str = "2024-11-05";
+const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 fn encode_base64(input: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1418,13 +1420,61 @@ fn dispatch_tool(
 
 fn reply(output: &mut impl Write, id: Option<&Value>, payload: Value) -> io::Result<()> {
     let Some(id) = id else { return Ok(()) };
+    write_response(output, id, payload)
+}
+
+fn write_response(output: &mut impl Write, id: &Value, result: impl Serialize) -> io::Result<()> {
+    #[derive(Serialize)]
+    struct Response<'a, T> {
+        jsonrpc: &'static str,
+        id: &'a Value,
+        result: T,
+    }
     serde_json::to_writer(
         &mut *output,
-        &json!({ "jsonrpc": "2.0", "id": id, "result": payload }),
+        &Response {
+            jsonrpc: "2.0",
+            id,
+            result,
+        },
     )
     .map_err(io::Error::other)?;
     output.write_all(b"\n")?;
     output.flush()
+}
+
+struct ToolContent {
+    text: String,
+    images: Vec<Vec<u8>>,
+}
+
+impl Serialize for ToolContent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+
+        #[derive(Serialize)]
+        #[serde(tag = "type", rename_all = "lowercase")]
+        enum Content<'a> {
+            Text {
+                text: &'a str,
+            },
+            Image {
+                #[serde(rename = "mimeType")]
+                mime_type: &'static str,
+                data: String,
+            },
+        }
+
+        let mut sequence = serializer.serialize_seq(Some(1 + self.images.len()))?;
+        sequence.serialize_element(&Content::Text { text: &self.text })?;
+        for png in &self.images {
+            sequence.serialize_element(&Content::Image {
+                mime_type: "image/png",
+                data: encode_base64(png),
+            })?;
+        }
+        sequence.end()
+    }
 }
 
 fn reply_error(
@@ -1460,47 +1510,87 @@ pub fn handle_message(
             );
         }
     };
-    let id = message.get("id").filter(|value| !value.is_null());
-    match message.get("method").and_then(Value::as_str) {
-        Some("initialize") => reply(
+    let requested_id = message.get("id");
+    let id = requested_id.filter(|value| value.is_string() || value.is_i64() || value.is_u64());
+    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || (requested_id.is_some() && id.is_none())
+    {
+        return reply_error(
+            output,
+            id.or(Some(&Value::Null)),
+            -32600,
+            "Invalid JSON-RPC request.",
+        );
+    }
+    let Some(method) = message
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+    else {
+        return reply_error(
+            output,
+            id.or(Some(&Value::Null)),
+            -32600,
+            "Invalid JSON-RPC request.",
+        );
+    };
+    // Notifications have no response channel and cannot run a publishing tool.
+    let Some(request_id) = id else {
+        return Ok(());
+    };
+    match method {
+        "initialize" => reply(
             output,
             id,
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
                 "capabilities": { "tools": {} },
-                "serverInfo": { "name": "recto", "version": env!("CARGO_PKG_VERSION") }
+                "serverInfo": { "name": "recto", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": if workspace.writable {
+                    "Paths are relative to the configured workspace. Preview and review drafts before applying changes."
+                } else {
+                    "Paths are relative to the configured workspace. This server is running in read-only mode."
+                }
             }),
         ),
-        Some("notifications/initialized") => Ok(()),
-        Some("tools/list") => reply(
+        "ping" => reply(output, id, json!({})),
+        "tools/list" => reply(
             output,
             id,
             json!({ "tools": descriptors(workspace.writable) }),
         ),
-        Some("tools/call") => {
+        "tools/call" => {
             let params = message.get("params");
-            let name = params
+            let Some(name) = params
                 .and_then(|v| v.get("name"))
                 .and_then(Value::as_str)
-                .unwrap_or("");
+                .filter(|name| !name.trim().is_empty())
+            else {
+                return reply_error(output, id, -32602, "tools/call requires a tool name.");
+            };
             let empty_obj = json!({});
             let args = params
                 .and_then(|v| v.get("arguments"))
                 .unwrap_or(&empty_obj);
+            if !args.is_object() {
+                return reply_error(output, id, -32602, "Tool arguments must be a JSON object.");
+            }
             match dispatch_tool(name, args, workspace, plans) {
                 Ok((val, imgs)) => {
-                    let mut content = vec![json!({
-                        "type": "text",
-                        "text": serde_json::to_string(&val).unwrap_or_default()
-                    })];
-                    for png in imgs {
-                        content.push(json!({
-                            "type": "image",
-                            "mimeType": "image/png",
-                            "data": encode_base64(&png),
-                        }));
+                    #[derive(Serialize)]
+                    struct ToolResult {
+                        content: ToolContent,
                     }
-                    reply(output, id, json!({ "content": content }))
+                    write_response(
+                        output,
+                        request_id,
+                        ToolResult {
+                            content: ToolContent {
+                                text: serde_json::to_string(&val).map_err(io::Error::other)?,
+                                images: imgs,
+                            },
+                        },
+                    )
                 }
                 Err(msg) => reply(
                     output,
@@ -1509,8 +1599,7 @@ pub fn handle_message(
                 ),
             }
         }
-        Some(_) => reply_error(output, id, -32601, "Unsupported MCP method."),
-        None => reply_error(output, id, -32600, "Invalid JSON-RPC request."),
+        _ => reply_error(output, id, -32601, "Unsupported MCP method."),
     }
 }
 
@@ -1518,13 +1607,45 @@ pub fn serve(dir: &Path, writable: bool) -> Result<(), String> {
     let workspace = PublishingWorkspace::open(dir, writable)?;
     let mut plans = DraftPlans::default();
     let stdin = io::stdin();
-    let mut stdout = io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|_| "Could not read standard input.".to_string())?;
-        if !line.trim().is_empty() {
-            handle_message(&line, &workspace, &mut plans, &mut stdout)
-                .map_err(|_| "Could not write MCP response.".to_string())?;
+    let mut input = stdin.lock();
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut input)
+            .take((MAX_REQUEST_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)
+            .map_err(|_| "Could not read standard input.".to_string())?;
+        if read == 0 {
+            return Ok(());
+        }
+        let response = if read > MAX_REQUEST_BYTES {
+            if line.last() != Some(&b'\n') {
+                input
+                    .skip_until(b'\n')
+                    .map_err(|_| "Could not read standard input.".to_string())?;
+            }
+            reply_error(
+                &mut stdout,
+                Some(&Value::Null),
+                -32600,
+                "MCP request exceeds 16 MiB. Use workspace files for large publishing inputs.",
+            )
+        } else {
+            match std::str::from_utf8(&line) {
+                Ok(text) if text.trim().is_empty() => Ok(()),
+                Ok(text) => handle_message(text, &workspace, &mut plans, &mut stdout),
+                Err(_) => reply_error(
+                    &mut stdout,
+                    Some(&Value::Null),
+                    -32700,
+                    "MCP request must use UTF-8.",
+                ),
+            }
+        };
+        response.map_err(|_| "Could not write MCP response.".to_string())?;
+        if line.capacity() > 1024 * 1024 {
+            line = Vec::new();
         }
     }
-    Ok(())
 }

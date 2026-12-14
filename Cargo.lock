@@ -2571,7 +2571,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3112,13 +3112,14 @@ dependencies = [
 
 [[package]]
 name = "recto-app"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "arboard",
  "bytemuck",
  "eframe",
  "egui",
  "egui-winit",
+ "getrandom 0.4.3",
  "image",
  "raw-window-handle",
  "recto-core",
@@ -3137,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "recto-cli"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "cap-std",
  "hayro",
@@ -3155,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "recto-core"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "regex",
  "roxmltree 0.21.2",
@@ -3169,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "recto-export"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "flate2",
  "hayro",
@@ -3187,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "recto-importers"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "flate2",
  "psd",
@@ -3203,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "recto-layout"
-version = "1.6.0"
+version = "1.6.1"
 dependencies = [
  "flate2",
  "image",

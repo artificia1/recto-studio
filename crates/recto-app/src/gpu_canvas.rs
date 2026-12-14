@@ -31,6 +31,7 @@ use crate::theme_icons::{parse_color32, pasteboard_color, ACCENT_BLEED, ACCENT_M
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
 const CANVAS_OVERSCAN: f32 = 256.0;
+const MAX_CACHED_ZOOM_SCALE: f32 = 1.5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeHandle {
@@ -94,6 +95,44 @@ struct PreparedLine {
     next_segment: usize,
 }
 
+#[derive(Default)]
+struct SharedGlyphs {
+    by_font: HashMap<(egui::FontFamily, u32), HashMap<String, Arc<egui::Galley>>>,
+    entries: usize,
+}
+
+impl SharedGlyphs {
+    fn layout(
+        &mut self,
+        fonts: &mut egui::epaint::text::FontsView<'_>,
+        text: &str,
+        font: &FontId,
+    ) -> Arc<egui::Galley> {
+        const MAX_ENTRIES: usize = 2048;
+        const MAX_TEXT_BYTES: usize = 48;
+        let key = (font.family.clone(), font.size.to_bits());
+        if text.len() <= MAX_TEXT_BYTES {
+            if let Some(galley) = self.by_font.get(&key).and_then(|words| words.get(text)) {
+                return Arc::clone(galley);
+            }
+        }
+        let galley = fonts.layout(
+            text.to_owned(),
+            font.clone(),
+            Color32::PLACEHOLDER,
+            f32::INFINITY,
+        );
+        if self.entries < MAX_ENTRIES && text.len() <= MAX_TEXT_BYTES {
+            self.by_font
+                .entry(key)
+                .or_default()
+                .insert(text.to_owned(), Arc::clone(&galley));
+            self.entries += 1;
+        }
+        galley
+    }
+}
+
 struct CachedStory {
     size: (u64, u64),
     comp: StoryCompositionResult,
@@ -103,6 +142,31 @@ struct CachedStory {
     paint_scale: Option<(u32, u32)>,
     text: HashMap<usize, PreparedLine>,
     notes: Vec<StoryLine>,
+}
+
+impl CachedStory {
+    fn new(size: FrameSize, comp: StoryCompositionResult, notes: Vec<StoryLine>) -> Self {
+        let line_font_sizes: Vec<_> = comp
+            .lines
+            .iter()
+            .map(|line| {
+                line.segments
+                    .iter()
+                    .map(|segment| segment.style.font_size_pt)
+                    .fold(0.0, f64::max)
+            })
+            .collect();
+        Self {
+            size,
+            max_line_font_size: line_font_sizes.iter().copied().fold(0.0, f64::max),
+            line_runs: vertical_line_runs(&comp.lines),
+            comp,
+            line_font_sizes,
+            paint_scale: None,
+            text: HashMap::new(),
+            notes,
+        }
+    }
 }
 
 fn line_baseline(line: &StoryLine) -> f64 {
@@ -144,10 +208,6 @@ struct CanvasView {
 }
 
 impl CanvasView {
-    fn same_content_and_zoom(&self, other: &Self) -> bool {
-        self.scale == other.scale && self.same_content(other)
-    }
-
     fn same_content(&self, other: &Self) -> bool {
         self.revision == other.revision
             && self.spread == other.spread
@@ -160,11 +220,20 @@ impl CanvasView {
     }
 
     fn transform_from(&self, old: &Self) -> egui::emath::TSTransform {
+        if self.scale == old.scale {
+            return egui::emath::TSTransform::from_translation(
+                Vec2::from(self.pan) - Vec2::from(old.pan),
+            );
+        }
         let scale = self.scale / old.scale;
         let center = canvas_content_rect(self.rect).center().to_vec2();
         let from = center + Vec2::from(old.pan);
         let to = center + Vec2::from(self.pan);
         egui::emath::TSTransform::new(to - from * scale, scale)
+    }
+
+    fn reusable_zoom(&self, old: &Self) -> bool {
+        (MAX_CACHED_ZOOM_SCALE.recip()..=MAX_CACHED_ZOOM_SCALE).contains(&(self.scale / old.scale))
     }
 }
 
@@ -187,12 +256,26 @@ pub(crate) struct CachedMesh {
     mesh: Arc<egui::Mesh>,
 }
 
+impl CachedMesh {
+    pub(crate) fn bytes_used(&self) -> usize {
+        self.mesh.bytes_used()
+    }
+}
+
 struct CanvasMeshes {
     view: CanvasView,
     atlas_size: [usize; 2],
     coverage: Rect,
     meshes: Vec<CachedMesh>,
     foreground: Vec<CachedMesh>,
+    complete: bool,
+    contains_all_artwork: bool,
+}
+
+impl CanvasMeshes {
+    fn covers(&self, source_view: Rect) -> bool {
+        self.contains_all_artwork || self.coverage.contains_rect(source_view)
+    }
 }
 
 #[derive(PartialEq)]
@@ -306,6 +389,7 @@ struct ArtworkJob {
 struct ArtworkPreview {
     texture: TextureHandle,
     raster_limit: u32,
+    last_used: u64,
 }
 
 fn raster_preview_limit(display_side: u32, texture_limit: u32) -> u32 {
@@ -358,10 +442,8 @@ struct PreparedStory {
     epoch: StoryEpoch,
     ticket: u64,
     frame_id: String,
-    size: FrameSize,
-    comp: Option<StoryCompositionResult>,
+    story: Option<CachedStory>,
     draft: bool,
-    notes: Vec<StoryLine>,
 }
 
 struct StoryWorker {
@@ -401,30 +483,27 @@ impl StoryWorker {
                             current_draft.load(Ordering::Relaxed) == revision
                         })
                 };
-                let comp = is_current().then(|| {
-                    compose_frame(
-                        &job.frame,
-                        &job.styles,
-                        &job.characters,
-                        &job.fonts,
-                        job.baseline.as_ref(),
-                        &job.obstacles,
-                        job.note_settings.as_deref(),
-                    )
-                });
-                let comp = comp.filter(|_| is_current());
-                let (comp, notes) =
-                    comp.map_or((None, Vec::new()), |(body, notes)| (Some(body), notes));
-                let size = frame_size(&job.frame);
+                let story = is_current()
+                    .then(|| {
+                        let (comp, notes) = compose_frame(
+                            &job.frame,
+                            &job.styles,
+                            &job.characters,
+                            &job.fonts,
+                            job.baseline.as_ref(),
+                            &job.obstacles,
+                            job.note_settings.as_deref(),
+                        );
+                        CachedStory::new(frame_size(&job.frame), comp, notes)
+                    })
+                    .filter(|_| is_current());
                 if send
                     .send(PreparedStory {
                         epoch: job.epoch,
                         ticket: job.ticket,
                         frame_id: job.source_id.unwrap_or(job.frame.id),
-                        size,
-                        comp,
+                        story,
                         draft: job.draft_revision.is_some(),
-                        notes,
                     })
                     .is_err()
                 {
@@ -619,6 +698,11 @@ struct RecentSpread {
 
 const RECENT_SPREAD_LIMIT: usize = 2;
 const RECENT_SEGMENT_LIMIT: usize = 12_000;
+const CROSS_SPREAD_ARTWORK_BYTES: usize = 24 * 1024 * 1024;
+const ARTWORK_DECODERS: usize = 2;
+const STORY_PREVIEW_QUEUE_LIMIT: usize = 4;
+const INTERACTIVE_GLYPH_BUDGET_MS: u64 = 10;
+const IDLE_GLYPH_BUDGET_MS: u64 = 18;
 
 #[derive(Default)]
 pub struct GpuRenderCache {
@@ -626,13 +710,16 @@ pub struct GpuRenderCache {
     pub(crate) measure_canvas_stages: bool,
     stories: HashMap<String, CachedStory>,
     recent_spreads: VecDeque<RecentSpread>,
+    ruler_unit_galley: Option<Arc<egui::Galley>>,
+    shared_glyphs: SharedGlyphs,
     canvas_meshes: Option<CanvasMeshes>,
-    zoom_preview_until: Option<(f32, std::time::Instant)>,
     paper_meshes: Option<PaperMeshes>,
     translated_frame: Option<TranslatedFrame>,
     ruler_meshes: Option<RulerMeshes>,
     text_prep_pending: bool,
     text_prep_deadline: Option<std::time::Instant>,
+    idle_text_prep: bool,
+    text_viewport: Option<Rect>,
     element_draw: Option<ElementDrawCache>,
     paint_order: Option<SpreadPaintOrder>,
     inherited: Arc<Vec<CanvasElement>>,
@@ -644,11 +731,15 @@ pub struct GpuRenderCache {
     text_draft: Option<(String, Arc<CanvasElement>)>,
     text_draft_sequence: u64,
     images: HashMap<ImageKey, ArtworkPreview>,
+    artwork_use_sequence: u64,
+    artwork_document: Option<u64>,
     failed_artwork: std::collections::HashSet<ImageKey>,
     artwork_worker: Option<std::sync::mpsc::SyncSender<ArtworkJob>>,
-    pending_artwork: Option<PendingArtwork>,
-    proof: Option<(ProofKey, Result<TextureHandle, String>)>,
-    pending_proof: Option<PendingProof>,
+    pending_artwork: Vec<PendingArtwork>,
+    artwork_preview_ready: bool,
+    proofs: VecDeque<(ProofKey, TextureHandle)>,
+    proof_error: Option<(ProofKey, String)>,
+    pending_proofs: Vec<PendingProof>,
 }
 
 impl GpuRenderCache {
@@ -777,10 +868,18 @@ impl GpuRenderCache {
         let Some(spread) = session.active_spread() else {
             return false;
         };
-        let Some(element) = spread.elements.iter().find(|element| element.id() == id) else {
+        let Some(element) = session.frame_in(spread, id) else {
             return false;
         };
-        self.stories.remove(id);
+        // Keep the previous lines clipped to the new bounds while the worker
+        // prepares a resized frame. Position-only edits can change the layout
+        // without changing its size, so they must invalidate the old result.
+        let keep_resize_preview = self.story_worker.is_some()
+            && matches!(element, CanvasElement::Text(text)
+                if self.stories.get(id).is_some_and(|story| story.size != frame_size(text)));
+        if !keep_resize_preview {
+            self.stories.remove(id);
+        }
         if let Some(index) = self
             .wrap_obstacles
             .iter()
@@ -800,6 +899,11 @@ impl GpuRenderCache {
         self.story_epoch = Some(epoch);
         if let Some(worker) = &self.story_worker {
             worker.ticket.fetch_add(1, Ordering::Relaxed);
+        }
+        if let CanvasElement::Text(frame) = element {
+            // Start final composition as soon as the edit commits so it can
+            // overlap painting the release frame and its retained text.
+            self.queue_story_preview(frame, &session.state, &session.fonts);
         }
         true
     }
@@ -840,6 +944,9 @@ impl GpuRenderCache {
             if let Some(worker) = &self.story_worker {
                 worker.ticket.fetch_add(1, Ordering::Relaxed);
             }
+            if let Some(CanvasElement::Text(frame)) = session.active_frame(id) {
+                self.queue_story_preview(frame, &session.state, &session.fonts);
+            }
         }
         self.reuse_frame_draw_cache(session, id);
     }
@@ -871,6 +978,17 @@ impl GpuRenderCache {
     }
 
     #[cfg(test)]
+    pub(crate) fn has_prepared_frame_glyphs(&self, id: &str) -> bool {
+        self.stories.get(id).is_some_and(|story| {
+            story
+                .text
+                .values()
+                .flat_map(|line| &line.segments)
+                .any(|segment| !segment.galley.is_empty())
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn prepared_frame_size(&self, id: &str) -> Option<(f64, f64)> {
         self.stories
             .get(id)
@@ -882,6 +1000,25 @@ impl GpuRenderCache {
         self.story_worker
             .as_ref()
             .is_some_and(|worker| worker.pending.iter().any(|(_, frame_id)| frame_id == id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discard_recent_glyphs_for_benchmark(&mut self) {
+        for spread in &mut self.recent_spreads {
+            for story in spread.stories.values_mut() {
+                story.text.clear();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn preview_work_pending(&self) -> (bool, bool) {
+        (
+            self.story_worker
+                .as_ref()
+                .is_some_and(|worker| !worker.pending.is_empty()),
+            self.text_prep_pending,
+        )
     }
 
     #[cfg(test)]
@@ -902,10 +1039,16 @@ impl GpuRenderCache {
     }
 
     pub(crate) fn proof_message(&self, session: &StudioSession) -> Option<&str> {
-        match &self.proof {
-            Some((key, Ok(_))) if *key == Self::proof_key(session) => None,
-            Some((key, Err(error))) if *key == Self::proof_key(session) => Some(error),
-            _ => Some("Rendering PDF proof…"),
+        let key = Self::proof_key(session);
+        if self.proofs.iter().any(|(cached, _)| *cached == key) {
+            None
+        } else {
+            Some(
+                self.proof_error
+                    .as_ref()
+                    .filter(|(failed, _)| *failed == key)
+                    .map_or("Rendering PDF proof…", |(_, error)| error.as_str()),
+            )
         }
     }
 
@@ -915,30 +1058,53 @@ impl GpuRenderCache {
         session: &StudioSession,
     ) -> Option<TextureHandle> {
         let key = Self::proof_key(session);
-        if let Some(pending) = &self.pending_proof {
+        let same_revision = |other: ProofKey| (other.0, other.2) == (key.0, key.2);
+        self.proofs.retain(|(cached, _)| same_revision(*cached));
+        self.pending_proofs.retain(|pending| {
+            use std::sync::mpsc::TryRecvError;
             let result = match pending.result.try_recv() {
                 Ok(result) => result,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    Err("The PDF proof worker stopped.".into())
-                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => Err("The PDF proof worker stopped.".into()),
             };
-            if pending.key == key {
-                self.proof = Some((
-                    key,
-                    result.map(|image| {
-                        ctx.load_texture("recto-pdf-proof", image, TextureOptions::LINEAR)
-                    }),
-                ));
+            if same_revision(pending.key) {
+                match result {
+                    Ok(image) => {
+                        let texture =
+                            ctx.load_texture("recto-pdf-proof", image, TextureOptions::LINEAR);
+                        self.proofs.push_front((pending.key, texture));
+                    }
+                    Err(error) if pending.key == key => {
+                        self.proof_error = Some((key, error));
+                    }
+                    Err(_) => {}
+                }
             }
-            self.pending_proof = None;
+            false
+        });
+        if let Some(index) = self.proofs.iter().position(|(cached, _)| *cached == key) {
+            let entry = self.proofs.remove(index).expect("cached proof exists");
+            let texture = entry.1.clone();
+            self.proofs.push_front(entry);
+            self.proofs.truncate(2);
+            return Some(texture);
         }
-        if let Some((cached, result)) = &self.proof {
-            if *cached == key {
-                return result.as_ref().ok().cloned();
-            }
+        self.proofs.truncate(2);
+        // Let the newly selected spread render alongside the previous one.
+        // Keep the worker count bounded during rapid navigation.
+        if self.pending_proofs.len() >= 2
+            || self.pending_proofs.iter().any(|pending| pending.key == key)
+        {
+            return None;
         }
-        self.proof = None;
+        if self
+            .proof_error
+            .as_ref()
+            .is_some_and(|(failed, _)| *failed == key)
+        {
+            return None;
+        }
+        self.proof_error = None;
         let snapshot = session.snapshot_for_proof();
         let fonts = session.fonts.snapshot();
         let (sender, result) = std::sync::mpsc::sync_channel(1);
@@ -959,12 +1125,39 @@ impl GpuRenderCache {
                 let _ = sender.send(preview);
                 redraw.request_repaint();
             }) {
-            Ok(_) => self.pending_proof = Some(PendingProof { key, result }),
+            Ok(_) => self.pending_proofs.push(PendingProof { key, result }),
             Err(error) => {
-                self.proof = Some((key, Err(format!("Unable to start PDF proof: {error}"))))
+                self.proof_error = Some((key, format!("Unable to start PDF proof: {error}")))
             }
         }
         None
+    }
+
+    fn retain_recent_embedded_artwork(&mut self, budget: usize) {
+        // Linked files may have changed while their spread was closed.
+        self.images.retain(|key, _| key.source.starts_with("data:"));
+        let mut bytes: usize = self
+            .images
+            .values()
+            .map(|image| image.texture.byte_size())
+            .sum();
+        if bytes <= budget {
+            return;
+        }
+        let mut by_use: Vec<_> = self
+            .images
+            .iter()
+            .map(|(key, image)| (image.last_used, key.clone()))
+            .collect();
+        by_use.sort_unstable_by_key(|(used, _)| *used);
+        for (_, key) in by_use {
+            if let Some(image) = self.images.remove(&key) {
+                bytes -= image.texture.byte_size();
+            }
+            if bytes <= budget {
+                break;
+            }
+        }
     }
 
     fn prepare_spread(&mut self, revision: u64, font_generation: u64, spread: usize) {
@@ -975,12 +1168,14 @@ impl GpuRenderCache {
 
         if let Some((old_revision, old_font, previous)) = self.story_epoch {
             if previous != spread {
-                self.images.clear();
+                self.artwork_preview_ready = false;
                 self.element_draw = None;
                 self.canvas_meshes = None;
+                self.translated_frame = None;
+                self.retain_recent_embedded_artwork(CROSS_SPREAD_ARTWORK_BYTES);
             }
             if old_revision == revision && old_font == font_generation {
-                let mut previous_stories = std::mem::take(&mut self.stories);
+                let previous_stories = std::mem::take(&mut self.stories);
                 if let Some(position) = self
                     .recent_spreads
                     .iter()
@@ -995,15 +1190,10 @@ impl GpuRenderCache {
 
                 let cost = previous_stories
                     .values()
-                    .flat_map(|story| &story.comp.lines)
+                    .flat_map(|story| story.comp.lines.iter().chain(&story.notes))
                     .map(|line| line.segments.len())
                     .sum::<usize>();
                 if cost <= RECENT_SEGMENT_LIMIT {
-                    for story in previous_stories.values_mut() {
-                        // Keep composition independent of the window's current font atlas.
-                        story.paint_scale = None;
-                        story.text = HashMap::new();
-                    }
                     self.recent_spreads.push_front(RecentSpread {
                         index: previous,
                         stories: previous_stories,
@@ -1022,6 +1212,37 @@ impl GpuRenderCache {
         self.story_epoch = Some(epoch);
     }
 
+    fn refresh_font_atlas(&mut self, painter: &Painter) {
+        let unit = painter.layout_no_wrap(
+            "mm".into(),
+            FontId::proportional(RULER_LABEL_SIZE),
+            Color32::PLACEHOLDER,
+        );
+        // egui clears cached galleys when it repacks the atlas, which can
+        // happen without a size change. Touch the unit label every canvas pass
+        // so losing its cached galley also invalidates our atlas references.
+        if self
+            .ruler_unit_galley
+            .as_ref()
+            .is_some_and(|old| !Arc::ptr_eq(old, &unit))
+        {
+            self.shared_glyphs = SharedGlyphs::default();
+            for story in self.stories.values_mut().chain(
+                self.recent_spreads
+                    .iter_mut()
+                    .flat_map(|spread| spread.stories.values_mut()),
+            ) {
+                story.text.clear();
+            }
+            self.canvas_meshes = None;
+            self.element_draw = None;
+            self.paper_meshes = None;
+            self.translated_frame = None;
+            self.ruler_meshes = None;
+        }
+        self.ruler_unit_galley = Some(unit);
+    }
+
     pub(crate) fn start_story_worker(&mut self, ctx: &egui::Context) {
         match StoryWorker::start(ctx.clone()) {
             Ok(worker) => self.story_worker = Some(worker),
@@ -1033,24 +1254,36 @@ impl GpuRenderCache {
         if self.artwork_worker.is_some() {
             return Ok(());
         }
-        let (send, jobs) = std::sync::mpsc::sync_channel::<ArtworkJob>(1);
-        std::thread::Builder::new()
-            .name("recto-image-preview".into())
-            .spawn(move || {
-                crate::lower_background_thread_priority();
-                while let Ok(job) = jobs.recv() {
-                    let image = decode_canvas_image_rgba(
-                        &job.key.source,
-                        job.raster_limit,
-                        job.key.svg_size,
-                    )
-                    .map(|(w, h, rgba)| {
-                        ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
-                    });
-                    let _ = job.result.send(image);
-                    job.redraw.request_repaint();
-                }
-            })?;
+        let (send, jobs) = std::sync::mpsc::sync_channel::<ArtworkJob>(ARTWORK_DECODERS);
+        let jobs = Arc::new(std::sync::Mutex::new(jobs));
+        let mut started = 0;
+        for index in 0..ARTWORK_DECODERS {
+            let jobs = Arc::clone(&jobs);
+            let worker = std::thread::Builder::new()
+                .name(format!("recto-image-preview-{index}"))
+                .spawn(move || {
+                    crate::lower_background_thread_priority();
+                    loop {
+                        let job = jobs.lock().expect("artwork queue lock").recv();
+                        let Ok(job) = job else { break };
+                        let image = decode_canvas_image_rgba(
+                            &job.key.source,
+                            job.raster_limit,
+                            job.key.svg_size,
+                        )
+                        .map(|(w, h, rgba)| {
+                            ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba)
+                        });
+                        let _ = job.result.send(image);
+                        job.redraw.request_repaint();
+                    }
+                });
+            match worker {
+                Ok(_) => started += 1,
+                Err(error) if started == 0 => return Err(error),
+                Err(_) => break,
+            }
+        }
         self.artwork_worker = Some(send);
         Ok(())
     }
@@ -1064,9 +1297,23 @@ impl GpuRenderCache {
                 Ok(result) => {
                     let key = (result.epoch, result.frame_id);
                     worker.pending.remove(&key);
-                    // A canceled job still frees a queue slot. Revisit visible
-                    // frames that could not enqueue while that slot was occupied.
-                    self.canvas_meshes = None;
+                    let rendered_id = if result.draft {
+                        self.text_draft
+                            .as_ref()
+                            .and_then(|(id, draft)| (draft.id() == key.1).then_some(id.as_str()))
+                    } else {
+                        Some(key.1.as_str())
+                    };
+                    // A job frees a queue slot, so retry incomplete stationary
+                    // artwork. A completed split mesh excludes the live frame
+                    // and can survive a text result for that frame.
+                    if self.canvas_meshes.as_ref().is_some_and(|meshes| {
+                        !meshes.complete
+                            || rendered_id.is_none()
+                            || meshes.view.live_element.as_deref() != rendered_id
+                    }) {
+                        self.canvas_meshes = None;
+                    }
                     let current = result.ticket == worker.ticket.load(Ordering::Relaxed)
                         && Some(key.0) == self.story_epoch
                         && (!result.draft
@@ -1074,13 +1321,13 @@ impl GpuRenderCache {
                                 .text_draft
                                 .as_ref()
                                 .is_some_and(|(_, draft)| draft.id() == key.1));
-                    if let Some(comp) = result.comp.filter(|_| current) {
+                    if let Some(story) = result.story.filter(|_| current) {
                         if self.translated_frame.as_ref().is_some_and(|frame| {
                             frame.view.live_element.as_deref() == Some(key.1.as_str())
                         }) {
                             self.translated_frame = None;
                         }
-                        self.store_story_with_notes(key.1, result.size, comp, result.notes);
+                        self.store_story_preview(key.1, story);
                     }
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -1093,46 +1340,16 @@ impl GpuRenderCache {
         }
     }
 
-    fn store_story_with_notes(
-        &mut self,
-        id: String,
-        size: FrameSize,
-        comp: StoryCompositionResult,
-        notes: Vec<StoryLine>,
-    ) {
+    fn store_story_preview(&mut self, id: String, story: CachedStory) {
         if let Some(draw) = &mut self.element_draw {
             draw.shapes.remove(&id);
         }
-        let line_font_sizes: Vec<_> = comp
-            .lines
-            .iter()
-            .map(|line| {
-                line.segments
-                    .iter()
-                    .map(|segment| segment.style.font_size_pt)
-                    .fold(0.0, f64::max)
-            })
-            .collect();
-        let max_line_font_size = line_font_sizes.iter().copied().fold(0.0, f64::max);
-        let line_runs = vertical_line_runs(&comp.lines);
-        self.stories.insert(
-            id,
-            CachedStory {
-                size,
-                comp,
-                line_font_sizes,
-                max_line_font_size,
-                line_runs,
-                paint_scale: None,
-                text: HashMap::new(),
-                notes,
-            },
-        );
+        self.stories.insert(id, story);
     }
 
     #[cfg(test)]
     fn store_story(&mut self, id: String, size: FrameSize, comp: StoryCompositionResult) {
-        self.store_story_with_notes(id, size, comp, Vec::new());
+        self.store_story_preview(id, CachedStory::new(size, comp, Vec::new()));
     }
 
     fn get_or_layout_story(
@@ -1150,52 +1367,70 @@ impl GpuRenderCache {
             return self.stories.get_mut(&frame.id);
         }
 
-        let characters = state.character_styles.as_deref().unwrap_or_default();
-        let grid = &state.settings.baseline_grid;
-        let baseline = grid.enabled.then_some(grid);
+        if self.story_worker.is_some() {
+            self.queue_story_preview(frame, state, fonts);
+        } else {
+            let original = self.draft_source(frame).map(|id| preview_frame(frame, id));
+            let grid = &state.settings.baseline_grid;
+            let (comp, notes) = compose_frame(
+                original.as_ref().unwrap_or(frame),
+                &state.paragraph_styles,
+                state.character_styles.as_deref().unwrap_or_default(),
+                fonts,
+                grid.enabled.then_some(grid),
+                &self.wrap_obstacles,
+                self.note_settings.as_deref(),
+            );
+            self.store_story_preview(frame.id.clone(), CachedStory::new(size, comp, notes));
+        }
+        self.stories.get_mut(&frame.id)
+    }
+
+    fn draft_source(&self, frame: &TextElement) -> Option<&str> {
+        self.text_draft
+            .as_ref()
+            .filter(|(_, draft)| draft.id() == frame.id)
+            .map(|(id, _)| id.as_str())
+    }
+
+    fn queue_story_preview(
+        &mut self,
+        frame: &TextElement,
+        state: &ProjectState,
+        fonts: &Arc<FontManager>,
+    ) {
+        let Some(worker) = self.story_worker.as_mut() else {
+            return;
+        };
+        let epoch = self.story_epoch.expect("active canvas epoch");
+        let key = (epoch, frame.id.clone());
         let original_id = self
             .text_draft
             .as_ref()
             .filter(|(_, draft)| draft.id() == frame.id)
-            .map(|(id, _)| id);
-        let frame_for_layout =
-            || preview_frame(frame, original_id.map_or(frame.id.as_str(), String::as_str));
-        if let Some(worker) = self.story_worker.as_mut() {
-            let epoch = self.story_epoch.expect("active canvas epoch");
-            let key = (epoch, frame.id.clone());
-            if (original_id.is_some() || worker.pending.len() < 4)
-                && !worker.pending.contains(&key)
-                && worker.submit(StoryJob {
-                    epoch,
-                    ticket: worker.ticket.load(Ordering::Relaxed),
-                    frame: frame_for_layout(),
-                    fonts: Arc::clone(fonts),
-                    styles: state.paragraph_styles.clone(),
-                    characters: characters.to_vec(),
-                    baseline: baseline.cloned(),
-                    draft_revision: original_id
-                        .map(|_| worker.draft_revision.load(Ordering::Relaxed)),
-                    source_id: original_id.map(|_| frame.id.clone()),
-                    obstacles: Arc::clone(&self.wrap_obstacles),
-                    note_settings: self.note_settings.clone(),
-                })
-            {
-                worker.pending.insert(key);
-            }
-        } else {
-            let original = original_id.map(|_| frame_for_layout());
-            let (comp, notes) = compose_frame(
-                original.as_ref().unwrap_or(frame),
-                &state.paragraph_styles,
-                characters,
-                fonts,
-                baseline,
-                &self.wrap_obstacles,
-                self.note_settings.as_deref(),
-            );
-            self.store_story_with_notes(frame.id.clone(), size, comp, notes);
+            .map(|(id, _)| id.as_str());
+        if (original_id.is_none() && worker.pending.len() >= STORY_PREVIEW_QUEUE_LIMIT)
+            || worker.pending.contains(&key)
+        {
+            return;
         }
-        self.stories.get_mut(&frame.id)
+        let characters = state.character_styles.as_deref().unwrap_or_default();
+        let grid = &state.settings.baseline_grid;
+        if worker.submit(StoryJob {
+            epoch,
+            ticket: worker.ticket.load(Ordering::Relaxed),
+            frame: preview_frame(frame, original_id.unwrap_or(&frame.id)),
+            fonts: Arc::clone(fonts),
+            styles: state.paragraph_styles.clone(),
+            characters: characters.to_vec(),
+            baseline: grid.enabled.then(|| grid.clone()),
+            draft_revision: original_id.map(|_| worker.draft_revision.load(Ordering::Relaxed)),
+            source_id: original_id.map(|_| frame.id.clone()),
+            obstacles: Arc::clone(&self.wrap_obstacles),
+            note_settings: self.note_settings.clone(),
+        }) {
+            worker.pending.insert(key);
+        }
     }
 
     fn get_or_load_image(
@@ -1232,14 +1467,26 @@ impl GpuRenderCache {
             _ => target_w_px.max(target_h_px),
         };
         let raster_limit = raster_preview_limit(display_side, max_side);
-        let previous = self.images.get(&key);
+        let previous = self.images.get_mut(&key).map(|preview| {
+            self.artwork_use_sequence += 1;
+            preview.last_used = self.artwork_use_sequence;
+            &*preview
+        });
         let texture = previous.map(|preview| preview.texture.clone());
+        self.artwork_preview_ready |= texture.is_some();
         if previous.is_some_and(|preview| is_svg || preview.raster_limit >= raster_limit)
             || self.failed_artwork.contains(&key)
         {
             return (texture, true);
         }
-        if self.pending_artwork.is_some() {
+        let decoder_limit = if self.artwork_preview_ready {
+            ARTWORK_DECODERS
+        } else {
+            1
+        };
+        if self.pending_artwork.len() >= decoder_limit
+            || self.pending_artwork.iter().any(|job| job.key == key)
+        {
             return (texture, false);
         }
 
@@ -1249,7 +1496,7 @@ impl GpuRenderCache {
             self.failed_artwork.insert(key);
             return (texture, true);
         }
-        if self
+        if let Err(error) = self
             .artwork_worker
             .as_ref()
             .expect("worker started")
@@ -1259,13 +1506,15 @@ impl GpuRenderCache {
                 result: send,
                 redraw: ctx.clone(),
             })
-            .is_err()
         {
+            if matches!(error, std::sync::mpsc::TrySendError::Full(_)) {
+                return (texture, false);
+            }
             self.artwork_worker = None;
             self.failed_artwork.insert(key);
             return (texture, true);
         }
-        self.pending_artwork = Some(PendingArtwork {
+        self.pending_artwork.push(PendingArtwork {
             spread: self.story_epoch.map_or(0, |epoch| epoch.2),
             raster_limit,
             key,
@@ -1275,33 +1524,46 @@ impl GpuRenderCache {
     }
 
     fn receive_artwork(&mut self, ctx: &egui::Context, spread: usize) {
-        let Some(pending) = &self.pending_artwork else {
+        // Upload at most one texture per UI pass and never wait for a slower
+        // request when another decoder has already finished.
+        let Some((index, result)) =
+            self.pending_artwork
+                .iter()
+                .enumerate()
+                .find_map(|(index, job)| match job.result.try_recv() {
+                    Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                    result => Some((index, result)),
+                })
+        else {
             return;
         };
-        let result = match pending.result.try_recv() {
+        let result = match result {
             Ok(image) => image,
-            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Empty) => unreachable!("empty results are skipped"),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.artwork_worker = None;
                 None
             }
         };
-        let pending = self
-            .pending_artwork
-            .take()
-            .expect("checked pending artwork");
+        let pending = self.pending_artwork.remove(index);
+        if !self.pending_artwork.is_empty() {
+            ctx.request_repaint();
+        }
         // Revisit the current spread even if this job belonged to another one.
-        // A visible image may have been waiting for the single decoder slot.
+        // A visible image may have been waiting for a decoder slot.
         self.canvas_meshes = None;
         if pending.spread == spread {
             if let Some(image) = result {
                 let texture =
                     ctx.load_texture("placed-artwork-preview", image, TextureOptions::LINEAR);
+                self.artwork_preview_ready = true;
+                self.artwork_use_sequence += 1;
                 let replaced = self.images.insert(
                     pending.key,
                     ArtworkPreview {
                         texture,
                         raster_limit: pending.raster_limit,
+                        last_used: self.artwork_use_sequence,
                     },
                 );
                 if let Some(previous) = replaced {
@@ -1361,29 +1623,96 @@ pub fn hit_test_resize_handle(
     pointer_pos: Pos2,
     mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
 ) -> Option<(String, ResizeHandle)> {
-    let hit = |element: &CanvasElement| {
-        if !element_layout_editable(element, layers) {
-            return None;
+    find_resize_handle(
+        spread,
+        selected_ids,
+        layers,
+        page_width_mm,
+        pointer_pos,
+        mm_to_pos,
+    )
+    .map(|(frame, handle)| (frame.id().to_owned(), handle))
+}
+
+pub(crate) fn hit_test_active_resize_handle<'a>(
+    session: &'a StudioSession,
+    pointer: Pos2,
+    mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
+) -> Option<(&'a CanvasElement, ResizeHandle)> {
+    let spread = session.active_spread()?;
+    let selected = &session.selected_ids;
+    let layers = &session.state.layers;
+    let page_width = session.state.settings.width_mm;
+    match selected.as_slice() {
+        [] => None,
+        [id] => {
+            let frame = session.frame_in(spread, id)?;
+            let handle = resize_handle_at(frame, spread, layers, page_width, pointer, mm_to_pos)?;
+            Some((frame, handle))
         }
-        let x = element.x() + page_offset_mm(spread, page_width_mm, element.page_id());
-        let bounds = Rect::from_min_max(
-            mm_to_pos(x, element.y()),
-            mm_to_pos(x + element.width(), element.y() + element.height()),
-        );
-        if !bounds.expand(7.0).contains(pointer_pos) {
-            return None;
+        _ => {
+            let indices = session.selected_frame_indices(spread);
+            let mut best = None;
+            for &(index, rank) in indices.iter() {
+                if best.is_some_and(|(previous, _, _)| rank >= previous) {
+                    continue;
+                }
+                let frame = &spread.elements[index];
+                if let Some(handle) =
+                    resize_handle_at(frame, spread, layers, page_width, pointer, mm_to_pos)
+                {
+                    best = Some((rank, frame, handle));
+                    if rank == 0 {
+                        break;
+                    }
+                }
+            }
+            best.map(|(_, frame, handle)| (frame, handle))
         }
-        ResizeHandle::ALL
-            .into_iter()
-            .find(|handle| (handle.pos(bounds) - pointer_pos).length_sq() <= 49.0)
-    };
+    }
+}
+
+fn resize_handle_at(
+    element: &CanvasElement,
+    spread: &Spread,
+    layers: &[Layer],
+    page_width_mm: f64,
+    pointer_pos: Pos2,
+    mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
+) -> Option<ResizeHandle> {
+    if !element_layout_editable(element, layers) {
+        return None;
+    }
+    let x = element.x() + page_offset_mm(spread, page_width_mm, element.page_id());
+    let bounds = Rect::from_min_max(
+        mm_to_pos(x, element.y()),
+        mm_to_pos(x + element.width(), element.y() + element.height()),
+    );
+    if !bounds.expand(7.0).contains(pointer_pos) {
+        return None;
+    }
+    ResizeHandle::ALL
+        .into_iter()
+        .find(|handle| (handle.pos(bounds) - pointer_pos).length_sq() <= 49.0)
+}
+
+fn find_resize_handle<'a>(
+    spread: &'a Spread,
+    selected_ids: &[String],
+    layers: &[Layer],
+    page_width_mm: f64,
+    pointer_pos: Pos2,
+    mm_to_pos: &dyn Fn(f64, f64) -> Pos2,
+) -> Option<(&'a CanvasElement, ResizeHandle)> {
+    let hit =
+        |frame| resize_handle_at(frame, spread, layers, page_width_mm, pointer_pos, mm_to_pos);
     match selected_ids {
         [] => None,
         [id] => spread
             .elements
             .iter()
             .find(|element| element.id() == id && element_layout_editable(element, layers))
-            .and_then(|element| hit(element).map(|handle| (id.clone(), handle))),
+            .and_then(|element| hit(element).map(|handle| (element, handle))),
         ids => {
             let mut priorities = HashMap::with_capacity(ids.len());
             for (index, id) in ids.iter().enumerate() {
@@ -1394,17 +1723,17 @@ pub fn hit_test_resize_handle(
                 let Some(&rank) = priorities.get(element.id()) else {
                     continue;
                 };
-                if best.is_some_and(|(previous, _)| rank >= previous) {
+                if best.is_some_and(|(previous, _, _)| rank >= previous) {
                     continue;
                 }
                 if let Some(handle) = hit(element) {
-                    best = Some((rank, handle));
+                    best = Some((rank, element, handle));
                     if rank == 0 {
                         break;
                     }
                 }
             }
-            best.map(|(rank, handle)| (ids[rank].clone(), handle))
+            best.map(|(_, element, handle)| (element, handle))
         }
     }
 }
@@ -1434,6 +1763,7 @@ pub fn paint_spread_gpu(
     #[cfg(not(test))]
     let trace = |_: &str| {};
     let ctx = painter.ctx();
+    cache.refresh_font_atlas(painter);
     let generation = session.fonts.generation();
     let epoch = (
         session.layout_revision,
@@ -1473,11 +1803,32 @@ pub fn paint_spread_gpu(
                 .collect(),
         );
     }
+    if cache.artwork_document.replace(session.document_generation)
+        != Some(session.document_generation)
+    {
+        cache.images.clear();
+        cache.artwork_preview_ready = false;
+        cache.failed_artwork.clear();
+        for job in &mut cache.pending_artwork {
+            job.spread = usize::MAX;
+        }
+        cache.canvas_meshes = None;
+        cache.element_draw = None;
+        cache.translated_frame = None;
+    }
     cache.prepare_spread(epoch.0, epoch.1, epoch.2);
     cache.receive_artwork(ctx, epoch.2);
     cache.receive_story();
     cache.text_prep_pending = false;
     cache.text_prep_deadline = None;
+    cache.text_viewport = Some(canvas_content_rect(canvas_rect).intersect(painter.clip_rect()));
+    cache.idle_text_prep = motion == CanvasMotion::Idle
+        && !ctx.input(|input| {
+            input.pointer.any_down()
+                || input.pointer.delta() != Vec2::ZERO
+                || input.smooth_scroll_delta != Vec2::ZERO
+                || input.zoom_delta() != 1.0
+        });
     let live_element = (motion != CanvasMotion::Idle)
         .then(|| session.first_selected_id())
         .flatten();
@@ -1485,7 +1836,7 @@ pub fn paint_spread_gpu(
     // Keep the frame under the pointer responsive while the rest of the page prepares.
     if motion != CanvasMotion::LayoutPreview && cache.story_worker.is_some() {
         if let Some(CanvasElement::Text(frame)) =
-            live_element.and_then(|id| spread.elements.iter().find(|element| element.id() == id))
+            live_element.and_then(|id| session.frame_in(spread, id))
         {
             cache.get_or_layout_story(frame, &session.state, &session.fonts);
         }
@@ -1545,12 +1896,16 @@ pub fn paint_spread_gpu(
                     return false;
                 };
                 view.live_element = Some(id.clone());
-                let delta = Vec2::from(cached.view.pan) - Vec2::from(view.pan);
+                let transform = view.transform_from(&cached.view);
                 cached.atlas_size == atlas_size
-                    && cached.view.same_content_and_zoom(&view)
-                    && cached.coverage.contains_rect(content_rect.translate(delta))
+                    && cached.view.same_content(&view)
+                    && view.reusable_zoom(&cached.view)
+                    && transform.is_valid()
+                    && cached.covers(transform.inverse() * content_rect)
                     && cache.translated_frame.as_ref().is_some_and(|frame| {
-                        !frame.text_preview && frame.view.same_content_and_zoom(&view)
+                        !frame.text_preview
+                            && frame.view.same_content(&view)
+                            && view.reusable_zoom(&frame.view)
                     })
             });
         if !retained_move {
@@ -1626,53 +1981,24 @@ pub fn paint_spread_gpu(
             paint_cached_meshes(painter, content_rect, &paper.meshes, delta);
         }
         trace("paper and guides");
-        let zoom_preview = cache.canvas_meshes.as_ref().and_then(|cached| {
-            if motion != CanvasMotion::Idle
-                || cached.view.scale == view.scale
-                || live_element.is_some()
-                || cached.atlas_size != atlas_size
-                || !cached.view.same_content(&view)
-            {
+        let cached_transform = cache.canvas_meshes.as_ref().and_then(|cached| {
+            if cached.atlas_size != atlas_size || !cached.view.same_content(&view) {
                 return None;
             }
             let transform = view.transform_from(&cached.view);
-            if !transform.is_valid()
-                || !cached
-                    .coverage
-                    .contains_rect(transform.inverse() * content_rect)
+            // Scale the existing glyph meshes while their resolution is usable.
+            // Re-record only at a substantial scale change or on newly exposed artwork.
+            if transform.scaling != 1.0
+                && (motion != CanvasMotion::Idle || !view.reusable_zoom(&cached.view))
             {
                 return None;
             }
-            let now = std::time::Instant::now();
-            if cache
-                .zoom_preview_until
-                .is_none_or(|(zoom, _)| zoom != view.scale)
-            {
-                cache.zoom_preview_until =
-                    Some((view.scale, now + std::time::Duration::from_millis(80)));
+            if !transform.is_valid() || !cached.covers(transform.inverse() * content_rect) {
+                return None;
             }
-            let (_, deadline) = cache.zoom_preview_until?;
-            if deadline > now {
-                ctx.request_repaint_after(deadline - now);
-                Some(transform)
-            } else {
-                None
-            }
+            Some(transform)
         });
-        let needs_recording = zoom_preview.is_none()
-            && cache.canvas_meshes.as_ref().is_none_or(|cached| {
-                let offset = Vec2::new(
-                    cached.view.pan[0] - view.pan[0],
-                    cached.view.pan[1] - view.pan[1],
-                );
-                cached.atlas_size != atlas_size
-                    || !cached.view.same_content_and_zoom(&view)
-                    || !cached
-                        .coverage
-                        .contains_rect(content_rect.translate(offset))
-            });
-        if needs_recording {
-            cache.zoom_preview_until = None;
+        if cached_transform.is_none() {
             // Artwork textures and font galleys are shared across entries. The
             // recorded shapes only survive when their positions and styling match.
             let mut element_view = view.clone();
@@ -1702,7 +2028,7 @@ pub fn paint_spread_gpu(
                 );
                 Painter::new(ctx.clone(), layer, coverage)
             });
-            paint_spread_content(
+            let (complete, contains_all_artwork, coverage) = paint_spread_content(
                 ctx,
                 &recorder,
                 canvas_rect,
@@ -1724,20 +2050,16 @@ pub fn paint_spread_gpu(
                 coverage,
                 meshes,
                 foreground,
+                complete,
+                contains_all_artwork,
             });
         }
+        let stationary_text_pending = cache.text_prep_pending;
+        let transform = cached_transform.unwrap_or(egui::emath::TSTransform::IDENTITY);
         if let Some(cached) = &cache.canvas_meshes {
-            let delta = Vec2::new(
-                view.pan[0] - cached.view.pan[0],
-                view.pan[1] - cached.view.pan[1],
-            );
-            let transform =
-                zoom_preview.unwrap_or_else(|| egui::emath::TSTransform::from_translation(delta));
             paint_transformed_cached_meshes(painter, canvas_rect, &cached.meshes, transform);
         }
-        if let Some(element) =
-            live_element.and_then(|id| spread.elements.iter().find(|item| item.id() == id))
-        {
+        if let Some(element) = live_element.and_then(|id| session.frame_in(spread, id)) {
             let clip = canvas_content_rect(canvas_rect);
             let offset = page_offset_mm(spread, session.state.settings.width_mm, element.page_id());
             let (dx, dy) = motion.translation().unwrap_or_default();
@@ -1791,13 +2113,20 @@ pub fn paint_spread_gpu(
         }
         if let Some(cached) = &cache.canvas_meshes {
             if !cached.foreground.is_empty() {
-                let delta = Vec2::from(view.pan) - Vec2::from(cached.view.pan);
-                paint_cached_meshes(painter, canvas_rect, &cached.foreground, delta);
+                paint_transformed_cached_meshes(
+                    painter,
+                    canvas_rect,
+                    &cached.foreground,
+                    transform,
+                );
             }
+        }
+        if stationary_text_pending {
+            cache.canvas_meshes = None;
         }
     }
     let accent = ctx.global_style().visuals.selection.stroke.color;
-    paint_selection_and_guides(
+    let selection_bounds = paint_selection_and_guides(
         &painter.with_clip_rect(canvas_content_rect(canvas_rect)),
         spread,
         session,
@@ -1814,11 +2143,11 @@ pub fn paint_spread_gpu(
         to_pos(0.0, 0.0),
         scale,
         generation,
+        selection_bounds,
     );
     paint_ruler_cursor(painter, canvas_rect, mouse_pos, accent);
     trace("rulers");
     if cache.text_prep_pending {
-        cache.canvas_meshes = None;
         ctx.request_repaint();
     }
 }
@@ -1892,13 +2221,18 @@ fn paint_translated_frame(
         return;
     }
     let atlas_size = ctx.fonts(|fonts| fonts.font_image_size());
+    let transform_from = |frame: &TranslatedFrame| {
+        let scale = view.scale / frame.view.scale;
+        egui::emath::TSTransform::new(origin.to_vec2() - frame.origin.to_vec2() * scale, scale)
+    };
     if cache.translated_frame.as_ref().is_none_or(|frame| {
+        let transform = transform_from(frame);
         frame.atlas_size != atlas_size
             || frame.text_preview != text_preview
-            || !frame.view.same_content_and_zoom(&view)
-            || !frame
-                .coverage
-                .contains_rect(viewport.translate(frame.origin - origin))
+            || !frame.view.same_content(&view)
+            || !view.reusable_zoom(&frame.view)
+            || !transform.is_valid()
+            || !frame.coverage.contains_rect(transform.inverse() * viewport)
     }) {
         cache.translated_frame = None;
         let layer = egui::LayerId::new(
@@ -1934,7 +2268,7 @@ fn paint_translated_frame(
             return;
         }
         cache.translated_frame = Some(TranslatedFrame {
-            view,
+            view: view.clone(),
             atlas_size: ctx.fonts(|fonts| fonts.font_image_size()),
             origin,
             coverage,
@@ -1943,7 +2277,7 @@ fn paint_translated_frame(
         });
     }
     if let Some(frame) = &cache.translated_frame {
-        paint_cached_meshes(painter, clip, &frame.meshes, origin - frame.origin);
+        paint_transformed_cached_meshes(painter, clip, &frame.meshes, transform_from(frame));
     }
 }
 
@@ -2165,15 +2499,25 @@ fn paint_baseline_grid(painter: &Painter, page: Rect, scale: f32, grid: &Baselin
     } else {
         origin
     };
-    let stroke = Stroke::new(0.6, Color32::from_rgba_unmultiplied(14, 165, 233, 45));
     let count = ((bottom - first) / step).ceil().max(0.0) as usize;
+    if count == 0 {
+        return;
+    }
+    let color = Color32::from_rgba_unmultiplied(14, 165, 233, 45);
+    let mut lines = egui::Mesh::default();
+    lines.vertices.reserve(count * 4);
+    lines.indices.reserve(count * 6);
     for index in 0..count {
         let y = (first + index as f64 * step) as f32;
-        painter.line_segment(
-            [Pos2::new(visible.left(), y), Pos2::new(visible.right(), y)],
-            stroke,
+        lines.add_colored_rect(
+            Rect::from_min_max(
+                Pos2::new(visible.left(), y - 0.3),
+                Pos2::new(visible.right(), y + 0.3),
+            ),
+            color,
         );
     }
+    painter.add(egui::Shape::mesh(lines));
 }
 
 fn paint_spread_content(
@@ -2184,7 +2528,7 @@ fn paint_spread_content(
     cache: &mut GpuRenderCache,
     spread: &Spread,
     split_at: Option<(&str, &Painter)>,
-) {
+) -> (bool, bool, Rect) {
     let (geom, px_per_mm, origin) = spread_transform(
         canvas_rect,
         &session.state,
@@ -2233,9 +2577,42 @@ fn paint_spread_content(
             .indices,
     );
 
+    // The paint pass includes overscan for panning. Fill the worker queue
+    // with on-screen text first, without changing the spread's paint order.
+    if let Some(viewport) = cache.text_viewport.filter(|rect| rect.is_positive()) {
+        for &index in order.iter() {
+            if cache
+                .story_worker
+                .as_ref()
+                .is_none_or(|worker| worker.pending.len() >= STORY_PREVIEW_QUEUE_LIMIT)
+            {
+                break;
+            }
+            let CanvasElement::Text(frame) = items(index) else {
+                continue;
+            };
+            if split_at.is_some_and(|(id, _)| id == frame.id)
+                || cache
+                    .stories
+                    .get(&frame.id)
+                    .is_some_and(|story| story.size == frame_size(frame))
+            {
+                continue;
+            }
+            let offset = page_offset_mm(spread, session.state.settings.width_mm, &frame.page_id);
+            let bounds = text_frame_rect(frame, &|x, y| mm_to_pos(x + offset, y));
+            if viewport.intersects(bounds) {
+                cache.queue_story_preview(frame, &session.state, &session.fonts);
+            }
+        }
+    }
+
     #[cfg(test)]
     let measure = cache.measure_canvas_stages;
     let mut painter = painter;
+    let mut complete = true;
+    let mut contains_all_artwork = true;
+    let mut coverage = painter.clip_rect();
     for &index in order.iter() {
         let el = items(index);
         if let Some((_, foreground)) = split_at.filter(|(id, _)| *id == el.id()) {
@@ -2246,6 +2623,23 @@ fn paint_spread_content(
         }
         let page_x = page_offset_mm(spread, session.state.settings.width_mm, el.page_id());
         let to_page_pos = |x, y| mm_to_pos(page_x + x, y);
+        if let (CanvasElement::Text(frame), Some(viewport)) = (el, cache.text_viewport) {
+            if cache.story_worker.is_some()
+                && cache
+                    .stories
+                    .get(&frame.id)
+                    .is_none_or(|story| story.size != frame_size(frame))
+            {
+                let bounds = text_frame_rect(frame, &to_page_pos).expand(16.0);
+                if bounds.intersects(painter.clip_rect()) && !bounds.intersects(viewport) {
+                    coverage = exclude_offscreen_text(coverage, viewport, bounds);
+                    contains_all_artwork = false;
+                    continue;
+                }
+            }
+        }
+        contains_all_artwork = contains_all_artwork
+            && artwork_inside_clip(el, &to_page_pos, px_per_mm, painter.clip_rect());
         // Only store completed artwork and text. Placeholders must be revisited
         // when a preview job frees a slot or supplies the actual content.
         let reusable = cache
@@ -2286,6 +2680,7 @@ fn paint_spread_content(
         #[cfg(test)]
         let paint_started = measure.then(std::time::Instant::now);
         let drawn = paint_element(ctx, painter, session, cache, el, &to_page_pos, px_per_mm);
+        complete &= drawn;
         #[cfg(test)]
         if let Some(started) = paint_started {
             let elapsed = started.elapsed();
@@ -2309,6 +2704,85 @@ fn paint_spread_content(
             }
         }
     }
+    (complete, contains_all_artwork, coverage)
+}
+
+fn exclude_offscreen_text(coverage: Rect, viewport: Rect, bounds: Rect) -> Rect {
+    // Keep the largest rectangle that still covers the viewport and excludes
+    // this frame. A frame located diagonally offers two possible crops.
+    let mut best = viewport;
+    for axis in 0..2 {
+        let mut candidate = coverage;
+        if bounds.max[axis] <= viewport.min[axis] {
+            candidate.min[axis] = candidate.min[axis].max(bounds.max[axis]);
+        } else if bounds.min[axis] >= viewport.max[axis] {
+            candidate.max[axis] = candidate.max[axis].min(bounds.min[axis]);
+        } else {
+            continue;
+        }
+        if candidate.area() > best.area() {
+            best = candidate;
+        }
+    }
+    best
+}
+
+fn artwork_inside_clip(
+    element: &CanvasElement,
+    to_pos: &dyn Fn(f64, f64) -> Pos2,
+    scale: f32,
+    clip: Rect,
+) -> bool {
+    let (minimum_size, padding) = match element {
+        // Text is clipped to its frame. The overset badge can extend past
+        // the edge of a very small frame.
+        CanvasElement::Text(_) => (4.0, 16.0),
+        CanvasElement::Image(image) => (1.0, (image.border_width_mm as f32 * scale).max(1.0)),
+        CanvasElement::Shape(shape) => (0.5, (shape.stroke_width_mm as f32 * scale).max(1.5)),
+        CanvasElement::Table(table) => (
+            4.0,
+            (table.border_width_mm.max(0.25) as f32 * scale).max(0.5),
+        ),
+        CanvasElement::Path(path) => return vector_path_inside_clip(path, to_pos, scale, clip),
+    };
+    let bounds = Rect::from_min_max(
+        to_pos(element.x(), element.y()),
+        to_pos(
+            element.x() + element.width().max(minimum_size),
+            element.y() + element.height().max(minimum_size),
+        ),
+    );
+    clip.contains_rect(bounds.expand(padding + 2.0))
+}
+
+fn vector_path_inside_clip(
+    path: &VectorPathElement,
+    to_pos: &dyn Fn(f64, f64) -> Pos2,
+    scale: f32,
+    clip: Rect,
+) -> bool {
+    if path.nodes.len() < 2 {
+        return true;
+    }
+    let padding = (path.stroke_width_mm as f32 * scale).max(1.0) * 2.0 + 2.0;
+    let clip = clip.shrink(padding);
+    // A cubic segment stays inside the hull of its anchors and control
+    // handles. Ignore unused handles on the ends of an open path.
+    let last = path.nodes.len() - 1;
+    path.nodes.iter().enumerate().all(|(index, node)| {
+        let inside = |x, y| clip.contains(to_pos(path.x + x, path.y + y));
+        inside(node.x, node.y)
+            && (index == 0 && !path.closed
+                || node
+                    .handle_in
+                    .as_ref()
+                    .is_none_or(|point| inside(point.x, point.y)))
+            && (index == last && !path.closed
+                || node
+                    .handle_out
+                    .as_ref()
+                    .is_none_or(|point| inside(point.x, point.y)))
+    })
 }
 
 fn paint_element(
@@ -2564,6 +3038,12 @@ fn paint_table(
     let first_col = ((visible.left() - bounds.left()) / col_px).floor() as usize;
     let last_col = ((visible.right() - bounds.left()) / col_px).ceil() as usize;
 
+    let header_fill = parse_color32(&tbl.header_fill_color, tbl.opacity);
+    let header_text = parse_color32(&tbl.header_text_color, tbl.opacity).unwrap_or(Color32::WHITE);
+    let fonts = [false, true].map(|header| {
+        egui_font_id_for_style(&tbl.font_family, header, false, font_px, &session.font_defs)
+    });
+    let mut geometry = Vec::new();
     for r in first_row..last_row.min(rows) {
         let is_hdr = r < tbl.header_row_count as usize;
         for c in first_col..last_col.min(cols) {
@@ -2572,44 +3052,51 @@ fn paint_table(
             let cell_rect =
                 Rect::from_min_max(mm_to_pos(x0, y0), mm_to_pos(x0 + col_w, y0 + row_h));
             let cell = tbl.cells.get(r).and_then(|row| row.get(c));
-            let fill_hex = cell.and_then(|cl| cl.fill_color.as_deref()).or(if is_hdr {
-                Some(tbl.header_fill_color.as_str())
-            } else {
-                None
-            });
-            if let Some(hex) = fill_hex {
-                if let Some(col) = parse_color32(hex, tbl.opacity) {
-                    painter.rect_filled(cell_rect, CornerRadius::ZERO, col);
-                }
+            let fill = match cell.and_then(|cl| cl.fill_color.as_deref()) {
+                Some(hex) => parse_color32(hex, tbl.opacity),
+                None if is_hdr => header_fill,
+                None => None,
+            };
+            if let Some(color) = fill {
+                geometry.push(egui::Shape::rect_filled(
+                    cell_rect,
+                    CornerRadius::ZERO,
+                    color,
+                ));
             }
-            painter.rect_stroke(cell_rect, CornerRadius::ZERO, bstroke, StrokeKind::Middle);
+            geometry.push(egui::Shape::rect_stroke(
+                cell_rect,
+                CornerRadius::ZERO,
+                bstroke,
+                StrokeKind::Middle,
+            ));
 
             if let Some(cl) = cell {
-                if !cl.text.trim().is_empty() && font_px >= 4.0 {
+                if cell_rect.width() > pad
+                    && cell_rect.intersects(painter.clip_rect())
+                    && !cl.text.trim().is_empty()
+                {
                     let fg = if is_hdr {
-                        parse_color32(&tbl.header_text_color, tbl.opacity).unwrap_or(Color32::WHITE)
+                        header_text
                     } else {
                         Color32::from_rgb(24, 24, 27)
                     };
-                    let fid = egui_font_id_for_style(
-                        &tbl.font_family,
-                        is_hdr,
-                        false,
-                        font_px,
-                        &session.font_defs,
-                    );
+                    // Preserve the original cell paint order while batching
+                    // borders and fills for cells without visible text.
+                    painter.extend(geometry.drain(..));
                     let clipped = painter.with_clip_rect(cell_rect);
                     clipped.text(
                         Pos2::new(cell_rect.min.x + pad, cell_rect.center().y),
                         Align2::LEFT_CENTER,
                         &cl.text,
-                        fid,
+                        fonts[usize::from(is_hdr)].clone(),
                         fg,
                     );
                 }
             }
         }
     }
+    painter.extend(geometry);
 }
 
 fn paint_text(
@@ -2666,6 +3153,78 @@ fn paint_text_frame(painter: &Painter, t: &TextElement, frame_rect: Rect, px_per
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn prepare_line_glyphs(
+    painter: &Painter,
+    session: &StudioSession,
+    shared_glyphs: &mut SharedGlyphs,
+    prepared: &mut PreparedLine,
+    line: &StoryLine,
+    baseline: f32,
+    px_per_mm: f32,
+    deadline: Option<std::time::Instant>,
+) {
+    if prepared.next_segment < line.segments.len()
+        && deadline.is_none_or(|deadline| std::time::Instant::now() < deadline)
+    {
+        // Keep the atlas locked for a line instead of acquiring it for each word.
+        painter.fonts_mut(|fonts| {
+            let mut last_style = None;
+            while let Some(segment) = line.segments.get(prepared.next_segment) {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    break;
+                }
+                prepared.next_segment += 1;
+                if segment.text.trim().is_empty() && !segment.style.underline {
+                    continue;
+                }
+                let style = &segment.style;
+                let key = (
+                    style.font_family.as_str(),
+                    style.font_size_pt.to_bits(),
+                    style.bold,
+                    style.italic,
+                    style.color.as_str(),
+                );
+                if last_style
+                    .as_ref()
+                    .is_none_or(|(previous, _, _)| *previous != key)
+                {
+                    let font_px =
+                        (style.font_size_pt as f32 * PT_TO_MM as f32 * px_per_mm).max(2.5);
+                    let font = egui_font_id_for_style(
+                        &style.font_family,
+                        style.bold,
+                        style.italic,
+                        font_px,
+                        &session.font_defs,
+                    );
+                    let color = parse_color32(&style.color, 1.0)
+                        .unwrap_or_else(|| Color32::from_rgb(24, 24, 27));
+                    last_style = Some((key, font, color));
+                }
+                let (_, font, color) = last_style.as_ref().expect("resolved segment style");
+                let font_px = font.size;
+                let baseline = baseline + segment.baseline_offset_mm as f32 * px_per_mm;
+                let galley = shared_glyphs.layout(fonts, &segment.text, font);
+                let underline = segment.style.underline.then(|| {
+                    (
+                        baseline + font_px * 0.12,
+                        (segment.width as f32 * px_per_mm).max(2.0),
+                        (font_px * 0.06).max(0.8),
+                    )
+                });
+                prepared.segments.push(PreparedText {
+                    pos: Vec2::new(segment.x as f32 * px_per_mm, baseline - font_px * 0.88),
+                    galley,
+                    color: *color,
+                    underline,
+                });
+            }
+        });
+    }
+}
+
 fn paint_text_content(
     painter: &Painter,
     t: &TextElement,
@@ -2680,24 +3239,27 @@ fn paint_text_content(
     if !visible.is_positive() {
         return true;
     }
-    let deadline =
-        if cache.story_worker.is_some() && cache.stories.contains_key(&t.id) {
-            Some(*cache.text_prep_deadline.get_or_insert_with(|| {
-                std::time::Instant::now() + std::time::Duration::from_millis(5)
-            }))
+    let deadline = if cache.story_worker.is_some() && cache.stories.contains_key(&t.id) {
+        let budget = if cache.idle_text_prep {
+            IDLE_GLYPH_BUDGET_MS
         } else {
-            None
+            INTERACTIVE_GLYPH_BUDGET_MS
         };
+        Some(*cache.text_prep_deadline.get_or_insert_with(|| {
+            std::time::Instant::now() + std::time::Duration::from_millis(budget)
+        }))
+    } else {
+        None
+    };
     // Keep the last composition clipped to the live bounds until the size settles.
     // Pointer samples can arrive faster than a paragraph can be recomposed.
-    let story = if use_previous_layout {
-        cache.stories.get_mut(&t.id)
-    } else {
-        cache.get_or_layout_story(t, &session.state, &session.fonts)
-    };
-    let Some(story) = story else {
+    if !use_previous_layout {
+        cache.get_or_layout_story(t, &session.state, &session.fonts);
+    }
+    let Some(story) = cache.stories.get_mut(&t.id) else {
         return false;
     };
+    let shared_glyphs = &mut cache.shared_glyphs;
     let paint_scale = (
         px_per_mm.to_bits(),
         painter.ctx().pixels_per_point().to_bits(),
@@ -2758,7 +3320,7 @@ fn paint_text_content(
             run.start + above..run.start + through
         })
         .chain(story.comp.lines.len()..story.comp.lines.len() + story.notes.len());
-    for index in visible_indices.filter(|_| opacity > 0.0) {
+    let line_info = |index: usize| {
         let (line, size) = if index < story.comp.lines.len() {
             (&story.comp.lines[index], story.line_font_sizes[index])
         } else {
@@ -2767,46 +3329,56 @@ fn paint_text_content(
         };
         let baseline = line_baseline(line) as f32 * px_per_mm;
         let padding = text_line_padding(size, px_per_mm);
-        if tl.y + baseline + padding < visible.top() || tl.y + baseline - padding > visible.bottom()
-        {
+        (line, baseline, padding)
+    };
+    let intersects = |clip: Rect, baseline: f32, padding: f32| {
+        tl.y + baseline + padding >= clip.top() && tl.y + baseline - padding <= clip.bottom()
+    };
+
+    // Composed lines outside the viewport are kept for nearby panning. Give
+    // the actual viewport the first share of the glyph budget.
+    if let Some(viewport) = cache
+        .text_viewport
+        .filter(|viewport| deadline.is_some() && opacity > 0.0 && !viewport.contains_rect(visible))
+    {
+        let viewport = viewport.intersect(visible);
+        if viewport.is_positive() {
+            for index in visible_indices.clone() {
+                if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                    break;
+                }
+                let (line, baseline, padding) = line_info(index);
+                if intersects(viewport, baseline, padding) {
+                    prepare_line_glyphs(
+                        painter,
+                        session,
+                        shared_glyphs,
+                        story.text.entry(index).or_default(),
+                        line,
+                        baseline,
+                        px_per_mm,
+                        deadline,
+                    );
+                }
+            }
+        }
+    }
+    for index in visible_indices.filter(|_| opacity > 0.0) {
+        let (line, baseline, padding) = line_info(index);
+        if !intersects(visible, baseline, padding) {
             continue;
         }
         let prepared = story.text.entry(index).or_default();
-        while let Some(segment) = line.segments.get(prepared.next_segment) {
-            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
-                break;
-            }
-            prepared.next_segment += 1;
-            if segment.text.trim().is_empty() && !segment.style.underline {
-                continue;
-            }
-            let font_px =
-                (segment.style.font_size_pt as f32 * PT_TO_MM as f32 * px_per_mm).max(2.5);
-            let baseline = baseline + segment.baseline_offset_mm as f32 * px_per_mm;
-            let font = egui_font_id_for_style(
-                &segment.style.font_family,
-                segment.style.bold,
-                segment.style.italic,
-                font_px,
-                &session.font_defs,
-            );
-            let color = parse_color32(&segment.style.color, 1.0)
-                .unwrap_or_else(|| Color32::from_rgb(24, 24, 27));
-            let galley = painter.layout_no_wrap(segment.text.clone(), font, Color32::PLACEHOLDER);
-            let underline = segment.style.underline.then(|| {
-                (
-                    baseline + font_px * 0.12,
-                    (segment.width as f32 * px_per_mm).max(2.0),
-                    (font_px * 0.06).max(0.8),
-                )
-            });
-            prepared.segments.push(PreparedText {
-                pos: Vec2::new(segment.x as f32 * px_per_mm, baseline - font_px * 0.88),
-                galley,
-                color,
-                underline,
-            });
-        }
+        prepare_line_glyphs(
+            painter,
+            session,
+            shared_glyphs,
+            prepared,
+            line,
+            baseline,
+            px_per_mm,
+            deadline,
+        );
         pending |= prepared.next_segment != line.segments.len();
         for segment in &prepared.segments {
             let pos = tl + segment.pos;
@@ -2865,12 +3437,14 @@ fn paint_selection_and_guides(
     geom: &SpreadGeometry,
     accent: Color32,
     translation: Option<(f64, f64)>,
-) {
+) -> Option<Rect> {
     let clip = painter.clip_rect();
     if !clip.is_positive() {
-        return;
+        return None;
     }
-    let paint_selected = |el: &CanvasElement| {
+    let mut selection_bounds: Option<Rect> = None;
+    let mut marks = Vec::new();
+    let mut paint_selected = |el: &CanvasElement| {
         if element_is_selectable(el, &session.state.layers) {
             let (dx, dy) = translation
                 .filter(|_| session.first_selected_id() == Some(el.id()))
@@ -2883,12 +3457,13 @@ fn paint_selection_and_guides(
             if !clip.intersects(srect.expand(5.0)) {
                 return;
             }
-            painter.rect_stroke(
+            selection_bounds = Some(selection_bounds.map_or(srect, |bounds| bounds.union(srect)));
+            marks.push(egui::Shape::rect_stroke(
                 srect,
                 CornerRadius::ZERO,
                 Stroke::new(1.5, accent),
                 StrokeKind::Outside,
-            );
+            ));
             if !element_layout_editable(el, &session.state.layers) {
                 return;
             }
@@ -2897,33 +3472,35 @@ fn paint_selection_and_guides(
                 if !clip.intersects(hrect.expand(1.2)) {
                     continue;
                 }
-                painter.rect_filled(hrect, CornerRadius::same(1), Color32::WHITE);
-                painter.rect_stroke(
+                marks.push(egui::Shape::rect_filled(
+                    hrect,
+                    CornerRadius::same(1),
+                    Color32::WHITE,
+                ));
+                marks.push(egui::Shape::rect_stroke(
                     hrect,
                     CornerRadius::same(1),
                     Stroke::new(1.2, accent),
                     StrokeKind::Outside,
-                );
+                ));
             }
         }
     };
     if let [id] = session.selected_ids.as_slice() {
-        if let Some(element) = spread.elements.iter().find(|element| element.id() == id) {
+        if let Some(element) = session.frame_in(spread, id) {
             paint_selected(element);
         }
     } else if !session.selected_ids.is_empty() {
-        let ids: std::collections::HashSet<_> =
-            session.selected_ids.iter().map(String::as_str).collect();
-        for element in spread
-            .elements
-            .iter()
-            .filter(|element| ids.contains(element.id()))
-        {
-            paint_selected(element);
+        for &(index, _) in session.selected_frame_indices(spread).iter() {
+            paint_selected(&spread.elements[index]);
         }
     }
 
+    if !marks.is_empty() {
+        painter.extend(marks);
+    }
     paint_snap_guides(painter, &session.active_guides, mm_to_pos, geom);
+    selection_bounds
 }
 
 fn paint_snap_guides(
@@ -2948,6 +3525,7 @@ fn paint_snap_guides(
 const RULER_WIDTH: f32 = 42.0;
 const RULER_HEIGHT: f32 = 24.0;
 const RULER_OVERSCAN: f32 = 128.0;
+const RULER_LABEL_SIZE: f32 = 11.0;
 
 pub(crate) fn canvas_content_rect(canvas: Rect) -> Rect {
     Rect::from_min_max(
@@ -2985,6 +3563,7 @@ fn paint_cached_rulers(
     origin: Pos2,
     scale: f32,
     font_generation: u64,
+    selection_bounds: Option<Rect>,
 ) {
     let theme = painter.ctx().global_style();
     let colors = &theme.visuals;
@@ -3019,7 +3598,7 @@ fn paint_cached_rulers(
         .ruler_meshes
         .as_mut()
         .expect("ruler cache initialized");
-    let [panel, badge_fill, _, faint, _] = cached.view.colors;
+    let [panel, badge_fill, _, faint, accent] = cached.view.colors;
     let corner = canvas_content_rect(canvas).min;
     let horizontal = Rect::from_min_max(
         Pos2::new(corner.x, canvas.top()),
@@ -3031,6 +3610,15 @@ fn paint_cached_rulers(
     );
     for (axis, bounds) in [(0, horizontal), (1, vertical)] {
         painter.rect_filled(bounds, 0, panel);
+        if let Some(selection) = selection_bounds {
+            let mut band = bounds;
+            band.min[axis] = bounds.min[axis].max(selection.min[axis]);
+            band.max[axis] = bounds.max[axis].min(selection.max[axis]);
+            band.min[1 - axis] = (bounds.max[1 - axis] - 3.0).max(bounds.min[1 - axis]);
+            if band.is_positive() {
+                painter.rect_filled(band, 0, accent.gamma_multiply(0.7));
+            }
+        }
         if bounds.is_positive() && scale.is_finite() && scale > 0.0 && origin[axis].is_finite() {
             let along = if axis == 0 { Vec2::X } else { Vec2::Y };
             if cached.strips[axis]
@@ -3075,12 +3663,28 @@ fn paint_cached_rulers(
         }
     }
     let badge = Rect::from_min_max(canvas.min, corner);
-    painter.rect_filled(badge, 0, badge_fill);
-    painter.text(
-        badge.center(),
-        Align2::CENTER_CENTER,
-        "mm",
-        FontId::monospace(10.0),
+    let badge_painter = painter.with_clip_rect(badge.intersect(painter.clip_rect()));
+    badge_painter.rect_filled(badge, 0, badge_fill);
+    badge_painter.line_segment(
+        [badge.left_bottom(), badge.right_bottom()],
+        cached.view.border,
+    );
+    badge_painter.line_segment(
+        [badge.right_top(), badge.right_bottom()],
+        cached.view.border,
+    );
+    let unit = cache.ruler_unit_galley.clone().unwrap_or_else(|| {
+        painter.layout_no_wrap(
+            "mm".into(),
+            FontId::proportional(RULER_LABEL_SIZE),
+            Color32::PLACEHOLDER,
+        )
+    });
+    badge_painter.galley(
+        Align2::CENTER_CENTER
+            .anchor_size(badge.center(), unit.size())
+            .min,
+        unit,
         faint,
     );
     if cached.atlas_size != ctx.fonts(|fonts| fonts.font_image_size()) {
@@ -3106,6 +3710,8 @@ fn paint_ruler_ticks(
     let step = major / divisions as f64;
     let start = (f64::from(bounds.min[axis]) - origin) / scale;
     let end = (f64::from(bounds.max[axis]) - origin) / scale;
+    let tick_width = view.pixels_per_point.recip();
+    let mut ticks = egui::Mesh::default();
     for index in (start / step).ceil() as i64..=(end / step).floor() as i64 {
         let mm = index as f64 * step;
         let position = mm.mul_add(scale, origin) as f32;
@@ -3120,17 +3726,22 @@ fn paint_ruler_ticks(
         } else {
             4.0
         };
-        let (from, to, label_pos, align) = if axis == 0 {
+        let edge = (position * view.pixels_per_point).round() * tick_width;
+        let (tick_rect, label_pos, align) = if axis == 0 {
             (
-                Pos2::new(position, bounds.bottom() - tick),
-                Pos2::new(position, bounds.bottom()),
+                Rect::from_min_size(
+                    Pos2::new(edge, bounds.bottom() - tick),
+                    Vec2::new(tick_width, tick),
+                ),
                 Pos2::new(position, bounds.top() + 3.0),
                 Align2::CENTER_TOP,
             )
         } else {
             (
-                Pos2::new(bounds.right() - tick, position),
-                Pos2::new(bounds.right(), position),
+                Rect::from_min_size(
+                    Pos2::new(bounds.right() - tick, edge),
+                    Vec2::new(tick, tick_width),
+                ),
                 Pos2::new(bounds.right() - 9.0, position),
                 Align2::RIGHT_CENTER,
             )
@@ -3142,19 +3753,30 @@ fn paint_ruler_ticks(
         } else {
             faint
         };
-        ruler.line_segment([from, to], Stroke::new(1.0, color));
+        ticks.add_colored_rect(tick_rect, color);
         if labeled {
             let value = if mm == 0.0 { 0.0 } else { mm };
-            let caption = format!("{value:.decimals$}");
-            let mut label = labels.layout_no_wrap(caption.clone(), FontId::monospace(10.0), color);
+            let caption = if value < 0.0 {
+                format!("−{:.decimals$}", value.abs())
+            } else {
+                format!("{value:.decimals$}")
+            };
+            // Share the chrome's small font and its warmed digits on first paint.
+            let mut label = labels.layout_no_wrap(
+                caption.clone(),
+                FontId::proportional(RULER_LABEL_SIZE),
+                color,
+            );
             let available = if axis == 0 {
                 (major * scale) as f32 - 6.0
             } else {
                 label_pos.x - bounds.left() - 2.0
             };
             if label.size().x > available {
-                let size = (10.0 * available / label.size().x).floor().max(8.0);
-                label = labels.layout_no_wrap(caption, FontId::monospace(size), color);
+                let size = (RULER_LABEL_SIZE * available / label.size().x)
+                    .floor()
+                    .max(8.0);
+                label = labels.layout_no_wrap(caption, FontId::proportional(size), color);
             }
             let label_rect = align.anchor_size(label_pos, label.size());
             if label.size().x <= available && bounds.contains_rect(label_rect) {
@@ -3165,6 +3787,9 @@ fn paint_ruler_ticks(
                     .galley(label_rect.min, label, color);
             }
         }
+    }
+    if !ticks.is_empty() {
+        ruler.add(egui::Shape::mesh(ticks));
     }
 }
 
@@ -3204,6 +3829,7 @@ mod tests {
             .add_text_frame(20.0, 30.0, 90.0, 45.0, "Second")
             .unwrap();
         let selection = [b.clone(), a.clone()];
+        session.selected_ids = selection.to_vec();
         let hit = |session: &StudioSession| {
             hit_test_resize_handle(
                 session.active_spread().unwrap(),
@@ -3215,9 +3841,19 @@ mod tests {
             )
             .map(|(id, _)| id)
         };
+        let active_hit = |session: &StudioSession, pointer| {
+            hit_test_active_resize_handle(session, pointer, &|x, y| Pos2::new(x as f32, y as f32))
+                .map(|(frame, _)| frame.id().to_owned())
+        };
         assert_eq!(hit(&session), Some(b.clone()));
+        assert_eq!(active_hit(&session, Pos2::new(20.0, 30.0)), Some(b.clone()));
         session.set_frame_lock(&b, crate::canvas::FrameLock::Editorial);
-        assert_eq!(hit(&session), Some(a));
+        assert_eq!(hit(&session), Some(a.clone()));
+        assert_eq!(active_hit(&session, Pos2::new(20.0, 30.0)), Some(a.clone()));
+
+        session.select_single(Some(&a));
+        assert_eq!(active_hit(&session, Pos2::new(20.0, 30.0)), Some(a));
+        assert_eq!(active_hit(&session, Pos2::new(30.0, 40.0)), None);
     }
 
     #[test]
@@ -3554,8 +4190,178 @@ mod tests {
 
     use super::*;
 
+    fn story_preview_priority_fixture(viewport: Rect, offscreen_count: usize) -> StudioSession {
+        let mut session = StudioSession::default();
+        let spread = session.active_spread().unwrap();
+        let (geometry, scale, origin) = spread_transform(
+            viewport,
+            &session.state,
+            spread,
+            session.zoom,
+            session.pan_px,
+        );
+        let first_page_x = origin.x + geometry.pasteboard_margin_mm as f32 * scale;
+        let edge = f64::from((canvas_content_rect(viewport).left() - first_page_x) / scale);
+        let spread = session.active_spread_mut().unwrap();
+        spread.master_spread_id = None;
+        spread.elements = (0..=offscreen_count)
+            .map(|index| {
+                CanvasElement::from(TextElement {
+                    id: format!("priority-{index}"),
+                    page_id: spread.pages[0].id.clone(),
+                    x: if index == offscreen_count {
+                        edge + 20.0
+                    } else {
+                        edge - 70.0
+                    },
+                    y: 90.0,
+                    width: 35.0,
+                    height: 25.0,
+                    opacity: 1.0,
+                    text: "Preview text from a dense editorial spread. ".repeat(24),
+                    ..Default::default()
+                })
+            })
+            .collect();
+        session
+    }
+
     #[test]
-    fn zoom_reuses_canvas_meshes_until_the_view_settles() {
+    fn visible_text_gets_the_first_story_preview_slot() {
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 650.0));
+        let session = story_preview_priority_fixture(viewport, 4);
+        let mut cache = GpuRenderCache::default();
+        let (tasks, jobs) = std::sync::mpsc::sync_channel(STORY_PREVIEW_QUEUE_LIMIT);
+        let (_sender, results) = std::sync::mpsc::sync_channel(1);
+        cache.story_worker = Some(StoryWorker {
+            tasks,
+            results,
+            pending: Default::default(),
+            ticket: Default::default(),
+            latest_draft: Default::default(),
+            draft_revision: Default::default(),
+        });
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            paint_spread_gpu(
+                &ui.painter_at(viewport),
+                viewport,
+                &session,
+                &mut cache,
+                session.active_spread().unwrap(),
+                None,
+                CanvasMotion::Idle,
+            );
+        });
+        output.textures_delta.clear();
+        assert_eq!(jobs.try_recv().unwrap().unwrap().frame.id, "priority-4");
+        assert!(matches!(
+            jobs.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        let content = canvas_content_rect(viewport);
+        let coverage = cache.canvas_meshes.as_ref().unwrap().coverage;
+        assert!(coverage.contains_rect(content.translate(Vec2::new(-4.0, 0.0))));
+        assert!(!coverage.contains_rect(content.translate(Vec2::new(-100.0, 0.0))));
+    }
+
+    #[test]
+    #[ignore = "reports time to the first visible text preview"]
+    fn report_cold_visible_text_times() {
+        use std::time::{Duration, Instant};
+
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 650.0));
+        let mut session = story_preview_priority_fixture(viewport, 127);
+        let spread = session.active_spread().unwrap().clone();
+        session.state.spreads = vec![spread; 256];
+        let mut cold_samples = Vec::new();
+        let mut pan_samples = Vec::new();
+        for _ in 0..12 {
+            let ctx = egui::Context::default();
+            let mut cache = GpuRenderCache::default();
+            cache.start_story_worker(&ctx);
+            session.pan_px = [0.0; 2];
+            let mut wait_for_text = |session: &StudioSession, id| {
+                let start = Instant::now();
+                let mut slowest_frame = Duration::ZERO;
+                loop {
+                    let frame_start = Instant::now();
+                    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        paint_spread_gpu(
+                            &ui.painter_at(viewport),
+                            viewport,
+                            session,
+                            &mut cache,
+                            session.active_spread().unwrap(),
+                            None,
+                            CanvasMotion::Idle,
+                        );
+                    });
+                    output.textures_delta.clear();
+                    let _ = ctx.tessellate(output.shapes, output.pixels_per_point);
+                    slowest_frame = slowest_frame.max(frame_start.elapsed());
+                    if cache.has_prepared_frame_glyphs(id) {
+                        return (start.elapsed(), slowest_frame);
+                    }
+                    assert!(
+                        start.elapsed() < Duration::from_secs(5),
+                        "visible text never prepared"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            cold_samples.push(wait_for_text(&session, "priority-127"));
+            session.pan_px[0] = 180.0;
+            pan_samples.push(wait_for_text(&session, "priority-0"));
+        }
+        let ms = |duration: Duration| duration.as_secs_f64() * 1_000.0;
+        for (label, mut samples) in [
+            ("Cold spread", cold_samples),
+            ("Pan to uncached text", pan_samples),
+        ] {
+            samples.sort_unstable();
+            println!(
+                "{label} (256 spreads, 128 active frames): first visible glyphs median {:.2} ms, max {:.2} ms; slowest CPU frame {:.2} ms",
+                ms(samples[samples.len() / 2].0),
+                ms(samples.last().unwrap().0),
+                ms(samples.iter().map(|sample| sample.1).max().unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn pdf_proof_harvests_the_current_spread_while_an_older_job_is_pending() {
+        let session = StudioSession::default();
+        let key = GpuRenderCache::proof_key(&session);
+        let (_older, older_result) = std::sync::mpsc::sync_channel(1);
+        let (current, current_result) = std::sync::mpsc::sync_channel(1);
+        current
+            .send(Ok(ColorImage::filled([2, 2], Color32::WHITE)))
+            .unwrap();
+        let mut cache = GpuRenderCache::default();
+        cache.pending_proofs.extend([
+            PendingProof {
+                key: (key.0, key.1 + 1, key.2),
+                result: older_result,
+            },
+            PendingProof {
+                key,
+                result: current_result,
+            },
+        ]);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            assert!(cache.prepare_proof(&ctx, &session).is_some());
+        });
+        output.textures_delta.clear();
+        assert_eq!(cache.pending_proofs.len(), 1);
+        assert_eq!(cache.proof_message(&session), None);
+    }
+
+    #[test]
+    fn zoom_keeps_reusing_canvas_meshes_after_input_stops() {
+        use recto_core::model::types::{BezierNode, Point};
+
         let mut session = StudioSession::default();
         let spread = session.active_spread_mut().unwrap();
         spread.elements.clear();
@@ -3569,6 +4375,52 @@ mod tests {
                 &"This copy keeps its line breaks. ".repeat(8),
             )
             .unwrap();
+        let spread = session.active_spread_mut().unwrap();
+        let page_id = spread.pages[0].id.clone();
+        spread.elements.push(CanvasElement::from(ShapeElement {
+            id: "zoom-shape".into(),
+            page_id: page_id.clone(),
+            x: 55.0,
+            y: 110.0,
+            width: 45.0,
+            height: 30.0,
+            shape_kind: "rectangle".into(),
+            fill_color: "#456789".into(),
+            opacity: 1.0,
+            ..Default::default()
+        }));
+        spread.elements.push(CanvasElement::from(ImageElement {
+            id: "zoom-image-frame".into(),
+            page_id: page_id.clone(),
+            x: 110.0,
+            y: 110.0,
+            width: 45.0,
+            height: 30.0,
+            opacity: 1.0,
+            ..Default::default()
+        }));
+        spread.elements.push(CanvasElement::from(VectorPathElement {
+            id: "zoom-curve".into(),
+            page_id,
+            x: 25.0,
+            y: 140.0,
+            nodes: vec![
+                BezierNode {
+                    x: 0.0,
+                    y: 0.0,
+                    handle_in: Some(Point { x: -5000.0, y: 0.0 }),
+                    handle_out: Some(Point { x: 25.0, y: -15.0 }),
+                },
+                BezierNode {
+                    x: 40.0,
+                    y: 0.0,
+                    handle_in: None,
+                    handle_out: None,
+                },
+            ],
+            opacity: 1.0,
+            ..Default::default()
+        }));
         let ctx = egui::Context::default();
         let mut cache = GpuRenderCache::default();
         let paint = |session: &StudioSession, cache: &mut GpuRenderCache| {
@@ -3592,6 +4444,8 @@ mod tests {
         let original = cache.canvas_meshes.as_ref().unwrap();
         let original_zoom = original.view.scale;
         let mesh = Arc::clone(&original.meshes[0].mesh);
+        assert!(original.contains_all_artwork);
+        let recorded_coverage = original.coverage;
         session.zoom = original_zoom * 1.15;
         let shapes = paint(&session, &mut cache);
         assert_eq!(
@@ -3602,7 +4456,30 @@ mod tests {
             matches!(&shape.shape, egui::Shape::Mesh(existing) if Arc::ptr_eq(existing, &mesh))
                 && (shape.transform_after_tessellation.scaling - 1.15).abs() < 0.001
         }));
-        cache.zoom_preview_until = Some((session.zoom, std::time::Instant::now()));
+        // Cross the old refresh delay without changing the view.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(paint(&session, &mut cache).iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(existing) if Arc::ptr_eq(existing, &mesh))
+        }));
+        session.zoom = original_zoom * 0.9;
+        assert!(paint(&session, &mut cache).iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(existing) if Arc::ptr_eq(existing, &mesh))
+                && (shape.transform_after_tessellation.scaling - 0.9).abs() < 0.001
+        }));
+        session.zoom = original_zoom * 0.7;
+        session.pan_px[0] += 160.0;
+        assert!(paint(&session, &mut cache).iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Mesh(existing) if Arc::ptr_eq(existing, &mesh))
+                && (shape.transform_after_tessellation.scaling - 0.7).abs() < 0.001
+                && !recorded_coverage.contains_rect(
+                    shape.transform_after_tessellation.inverse()
+                        * canvas_content_rect(Rect::from_min_size(
+                            Pos2::ZERO,
+                            Vec2::new(1050.0, 780.0),
+                        )),
+                )
+        }));
+        session.zoom = original_zoom * 1.8;
         paint(&session, &mut cache);
         assert_eq!(
             cache.canvas_meshes.as_ref().unwrap().view.scale,
@@ -3696,6 +4573,51 @@ mod tests {
             &paper,
             &cache.paper_meshes.as_ref().unwrap().meshes[0].mesh
         ));
+
+        let moved = Arc::clone(&cache.translated_frame.as_ref().unwrap().meshes[0].mesh);
+        session.zoom *= 1.15;
+        assert_eq!(paint(&session, &mut cache, CanvasMotion::Idle), colors);
+        let cached = cache.canvas_meshes.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&below, &cached.meshes[0].mesh));
+        assert!(Arc::ptr_eq(&above, &cached.foreground[0].mesh));
+        assert!(Arc::ptr_eq(
+            &moved,
+            &cache.translated_frame.as_ref().unwrap().meshes[0].mesh
+        ));
+
+        // Completing a live preview should preserve both stationary meshes.
+        let epoch = cache.story_epoch.unwrap();
+        let (tasks, _jobs) = std::sync::mpsc::sync_channel(1);
+        let (sender, results) = std::sync::mpsc::sync_channel(1);
+        cache.story_worker = Some(StoryWorker {
+            tasks,
+            results,
+            pending: [(epoch, "moving".into())].into(),
+            ticket: Default::default(),
+            latest_draft: Default::default(),
+            draft_revision: Default::default(),
+        });
+        assert!(sender
+            .send(PreparedStory {
+                epoch,
+                ticket: 0,
+                frame_id: "moving".into(),
+                draft: false,
+                story: Some(CachedStory::new(
+                    (0, 0),
+                    StoryCompositionResult {
+                        lines: Vec::new(),
+                        consumed: 0,
+                        overset: false,
+                    },
+                    Vec::new()
+                )),
+            })
+            .is_ok());
+        cache.receive_story();
+        let cached = cache.canvas_meshes.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&below, &cached.meshes[0].mesh));
+        assert!(Arc::ptr_eq(&above, &cached.foreground[0].mesh));
     }
 
     #[test]
@@ -3878,16 +4800,24 @@ mod tests {
         let ctx = egui::Context::default();
         let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0));
         let mut cache = GpuRenderCache::default();
-        let paint = |cache: &mut GpuRenderCache, origin| {
+        let paint = |cache: &mut GpuRenderCache, origin, selection| {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                paint_cached_rulers(&ui.painter_at(canvas), cache, canvas, origin, 4.0, 0);
+                paint_cached_rulers(
+                    &ui.painter_at(canvas),
+                    cache,
+                    canvas,
+                    origin,
+                    4.0,
+                    0,
+                    selection,
+                );
             });
             output.textures_delta.clear();
             output
         };
         let original = Pos2::new(100.0, 110.0);
-        paint(&mut cache, original);
-        let initial = paint(&mut cache, original);
+        paint(&mut cache, original, None);
+        let initial = paint(&mut cache, original, None);
         let corner = canvas_content_rect(canvas).min;
         let label_at = |output: &egui::FullOutput, x| {
             output.shapes.iter().any(|item| {
@@ -3898,7 +4828,7 @@ mod tests {
             })
         };
         assert!(label_at(&initial, original.x));
-        let at_edge = paint(&mut cache, Pos2::new(corner.x, original.y));
+        let at_edge = paint(&mut cache, Pos2::new(corner.x, original.y), None);
         assert!(!label_at(&at_edge, corner.x));
         let key = |cache: &GpuRenderCache, axis: usize| {
             let strip = cache.ruler_meshes.as_ref().unwrap().strips[axis]
@@ -3909,13 +4839,46 @@ mod tests {
         let (old_x, old_horizontal) = key(&cache, 0);
         let (_, old_vertical) = key(&cache, 1);
         assert_eq!(old_x, original.x);
-        paint(&mut cache, original + Vec2::new(40.0, 20.0));
+        let selection = Rect::from_min_max(Pos2::new(118.0, 93.0), Pos2::new(213.0, 176.0));
+        let move_preview = paint(
+            &mut cache,
+            original + Vec2::new(40.0, 20.0),
+            Some(selection),
+        );
+        let tint = ctx
+            .global_style()
+            .visuals
+            .selection
+            .stroke
+            .color
+            .gamma_multiply(0.7);
+        let bands: Vec<_> = move_preview
+            .shapes
+            .iter()
+            .filter_map(|item| match &item.shape {
+                egui::Shape::Rect(shape) if shape.fill == tint => Some(shape.rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bands,
+            [
+                Rect::from_min_max(
+                    Pos2::new(selection.left(), corner.y - 3.0),
+                    Pos2::new(selection.right(), corner.y)
+                ),
+                Rect::from_min_max(
+                    Pos2::new(corner.x - 3.0, selection.top()),
+                    Pos2::new(corner.x, selection.bottom())
+                ),
+            ]
+        );
         assert_eq!(key(&cache, 0).0, old_x);
         assert!(Arc::ptr_eq(&old_horizontal, &key(&cache, 0).1));
         assert!(Arc::ptr_eq(&old_vertical, &key(&cache, 1).1));
 
         let far_x = original.x + RULER_OVERSCAN + 40.0;
-        paint(&mut cache, Pos2::new(far_x, original.y + 20.0));
+        paint(&mut cache, Pos2::new(far_x, original.y + 20.0), None);
         assert_eq!(key(&cache, 0).0, far_x);
         assert!(!Arc::ptr_eq(&old_horizontal, &key(&cache, 0).1));
         assert!(Arc::ptr_eq(&old_vertical, &key(&cache, 1).1));
@@ -4034,16 +4997,25 @@ mod tests {
             );
         });
         output.textures_delta.clear();
-        let rows: Vec<_> = output
+        let mesh = output
             .shapes
             .iter()
-            .filter_map(|item| match &item.shape {
-                egui::Shape::LineSegment { points, .. } if item.clip_rect == clip => {
-                    assert_eq!(points[0].x, clip.left());
-                    assert_eq!(points[1].x, clip.right());
-                    Some(points[0].y)
-                }
+            .find_map(|item| match &item.shape {
+                egui::Shape::Mesh(mesh) if item.clip_rect == clip => Some(mesh),
                 _ => None,
+            })
+            .unwrap();
+        assert_eq!(mesh.indices.len(), 12);
+        let rows: Vec<_> = mesh
+            .vertices
+            .chunks_exact(4)
+            .map(|vertices| {
+                let rect = Rect::from_points(
+                    &vertices.iter().map(|vertex| vertex.pos).collect::<Vec<_>>(),
+                );
+                assert_eq!(rect.left(), clip.left());
+                assert_eq!(rect.right(), clip.right());
+                rect.center().y
             })
             .collect();
         assert_eq!(rows, [13.0, 19.0]);
@@ -4079,6 +5051,12 @@ mod tests {
             opacity: 1.0,
             ..Default::default()
         };
+        assert!(!vector_path_inside_clip(
+            &path,
+            &|x, y| Pos2::new(x as f32, y as f32),
+            1.0,
+            clip,
+        ));
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             paint_vector_path(
                 &ui.painter_at(clip),
@@ -4096,6 +5074,73 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn switching_spreads_keeps_small_embedded_previews_and_releases_linked_previews() {
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        cache.prepare_spread(1, 1, 0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            for source in ["data:image/png;base64,AA==", "artwork.png"] {
+                cache.images.insert(
+                    ImageKey {
+                        source: source.into(),
+                        svg_size: None,
+                    },
+                    ArtworkPreview {
+                        texture: ctx.load_texture(
+                            source,
+                            ColorImage::filled([1, 1], Color32::WHITE),
+                            TextureOptions::LINEAR,
+                        ),
+                        raster_limit: 256,
+                        last_used: 0,
+                    },
+                );
+            }
+        });
+        output.textures_delta.clear();
+        cache.prepare_spread(1, 1, 1);
+        assert_eq!(cache.images.len(), 1);
+        assert!(cache
+            .images
+            .keys()
+            .next()
+            .unwrap()
+            .source
+            .starts_with("data:"));
+    }
+
+    #[test]
+    fn artwork_budget_evicts_only_the_least_recent_preview() {
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let keys = ["data:recent", "data:oldest", "data:older"].map(|source| ImageKey {
+            source: source.into(),
+            svg_size: None,
+        });
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {
+            for (key, last_used) in keys.iter().zip([3, 1, 2]) {
+                cache.images.insert(
+                    key.clone(),
+                    ArtworkPreview {
+                        texture: ctx.load_texture(
+                            key.source.as_ref(),
+                            ColorImage::filled([1, 1], Color32::WHITE),
+                            TextureOptions::LINEAR,
+                        ),
+                        raster_limit: 256,
+                        last_used,
+                    },
+                );
+            }
+        });
+        output.textures_delta.clear();
+        cache.retain_recent_embedded_artwork(8);
+        assert!(cache.images.contains_key(&keys[0]));
+        assert!(!cache.images.contains_key(&keys[1]));
+        assert!(cache.images.contains_key(&keys[2]));
     }
 
     #[test]
@@ -4158,14 +5203,16 @@ mod tests {
                     epoch,
                     ticket: generation,
                     frame_id: key.1.clone(),
-                    size: (0, 0),
                     draft: false,
-                    notes: Vec::new(),
-                    comp: Some(StoryCompositionResult {
-                        lines: Vec::new(),
-                        consumed,
-                        overset: false,
-                    }),
+                    story: Some(CachedStory::new(
+                        (0, 0),
+                        StoryCompositionResult {
+                            lines: Vec::new(),
+                            consumed,
+                            overset: false,
+                        },
+                        Vec::new(),
+                    )),
                 })
                 .unwrap();
             cache.receive_story();
@@ -4217,10 +5264,8 @@ mod tests {
                 epoch: old_epoch,
                 ticket: 0,
                 frame_id: "obsolete".to_owned(),
-                size: (0, 0),
                 draft: false,
-                notes: Vec::new(),
-                comp: None,
+                story: None,
             })
             .is_ok());
         cache.canvas_meshes = Some(meshes);
@@ -4233,7 +5278,8 @@ mod tests {
             source: "obsolete.svg".into(),
             svg_size: None,
         };
-        cache.pending_artwork = Some(PendingArtwork {
+        cache.pending_artwork.clear();
+        cache.pending_artwork.push(PendingArtwork {
             key: obsolete_key.clone(),
             spread: old_spread,
             raster_limit: 256,
@@ -4255,10 +5301,10 @@ mod tests {
             );
         });
         output.textures_delta.clear();
-        assert_eq!(
-            cache.pending_artwork.as_ref().map(|job| job.spread),
-            Some(session.state.active_spread_index)
-        );
+        assert!(cache
+            .pending_artwork
+            .iter()
+            .any(|job| { job.spread == session.state.active_spread_index }));
         assert!(artwork_jobs.try_recv().is_ok());
         assert!(!cache.failed_artwork.contains(&obsolete_key));
     }
@@ -4275,7 +5321,7 @@ mod tests {
         };
         let complete_image = |cache: &mut GpuRenderCache, raster_limit| {
             let (sender, result) = std::sync::mpsc::sync_channel(1);
-            cache.pending_artwork = Some(PendingArtwork {
+            cache.pending_artwork.push(PendingArtwork {
                 key: key.clone(),
                 spread: 0,
                 raster_limit,
@@ -4368,6 +5414,65 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn recent_spreads_reuse_glyphs_until_the_atlas_changes() {
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let refresh = |cache: &mut GpuRenderCache, max_texture_side| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    max_texture_side: Some(max_texture_side),
+                    ..Default::default()
+                },
+                |ui| cache.refresh_font_atlas(ui.painter()),
+            );
+            output.textures_delta.clear();
+        };
+        refresh(&mut cache, 2048);
+        cache.prepare_spread(1, 1, 0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            cache.refresh_font_atlas(ui.painter());
+            ui.painter().fonts_mut(|fonts| {
+                cache
+                    .shared_glyphs
+                    .layout(fonts, "Heading", &FontId::proportional(12.0));
+            });
+        });
+        output.textures_delta.clear();
+        let word = cache.shared_glyphs.by_font.values().next().unwrap()["Heading"].clone();
+        cache.store_story(
+            "frame".into(),
+            (0, 0),
+            StoryCompositionResult {
+                lines: Vec::new(),
+                consumed: 12,
+                overset: false,
+            },
+        );
+        cache
+            .stories
+            .get_mut("frame")
+            .unwrap()
+            .text
+            .insert(0, PreparedLine::default());
+
+        cache.prepare_spread(1, 1, 1);
+        refresh(&mut cache, 2048);
+        cache.prepare_spread(1, 1, 0);
+        assert!(cache.stories["frame"].text.contains_key(&0));
+        assert!(Arc::ptr_eq(
+            &word,
+            &cache.shared_glyphs.by_font.values().next().unwrap()["Heading"],
+        ));
+
+        cache.prepare_spread(1, 1, 1);
+        refresh(&mut cache, 4096);
+        cache.prepare_spread(1, 1, 0);
+        assert!(cache.stories["frame"].text.is_empty());
+        assert!(cache.shared_glyphs.by_font.is_empty());
+        assert_eq!(cache.stories["frame"].comp.consumed, 12);
     }
 
     #[test]

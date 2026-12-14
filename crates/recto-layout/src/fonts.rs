@@ -293,6 +293,17 @@ pub fn encode_base64(input: &[u8]) -> String {
 }
 
 pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    const INVALID: u8 = 255;
+    const VALUES: [u8; 256] = {
+        let mut table = [INVALID; 256];
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut index = 0;
+        while index < alphabet.len() {
+            table[alphabet[index] as usize] = index as u8;
+            index += 1;
+        }
+        table
+    };
     let filtered;
     let clean = if input.bytes().any(|byte| byte.is_ascii_whitespace()) {
         filtered = input
@@ -306,32 +317,17 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     if !clean.len().is_multiple_of(4) {
         return Err("Invalid base64 padding length.".into());
     }
-    let val = |c: u8| -> Option<u8> {
-        match c {
-            b'A'..=b'Z' => Some(c - b'A'),
-            b'a'..=b'z' => Some(c - b'a' + 26),
-            b'0'..=b'9' => Some(c - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    };
     let mut out = Vec::with_capacity(clean.len() / 4 * 3);
-    for chunk in clean.as_chunks::<4>().0 {
-        let b0 = val(chunk[0]).ok_or("Invalid base64 character")?;
-        let b1 = val(chunk[1]).ok_or("Invalid base64 character")?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        let b2 = if pad2 {
-            0
-        } else {
-            val(chunk[2]).ok_or("Invalid base64 character")?
-        };
-        let b3 = if pad3 {
-            0
-        } else {
-            val(chunk[3]).ok_or("Invalid base64 character")?
-        };
+    for &[a, b, c, d] in clean.as_chunks::<4>().0 {
+        let b0 = VALUES[usize::from(a)];
+        let b1 = VALUES[usize::from(b)];
+        let pad2 = c == b'=';
+        let pad3 = d == b'=';
+        let b2 = if pad2 { 0 } else { VALUES[usize::from(c)] };
+        let b3 = if pad3 { 0 } else { VALUES[usize::from(d)] };
+        if (b0 | b1 | b2 | b3) == INVALID {
+            return Err("Invalid base64 character".into());
+        }
         out.push((b0 << 2) | (b1 >> 4));
         if !pad2 {
             out.push((b1 << 4) | (b2 >> 2));

@@ -6,7 +6,7 @@ use recto_core::model::types::{
     TextElement, VectorPathElement,
 };
 use recto_export::pdf_export::{export_document_to_pdf_from_spreads, PdfExportOptions};
-use recto_export::pdf_flatten::visit_pdf_page_previews_at_scale;
+use recto_export::pdf_flatten::visit_pdf_page_previews_owned;
 use recto_layout::color::{encode_rgba_png, render_svg_to_rgba};
 use recto_layout::fonts::{decode_base64, FontManager};
 use recto_layout::story_layout::{layout_story_paragraphs, StoryLayoutOptions};
@@ -1033,6 +1033,8 @@ pub(crate) fn render_spread_pdf_proof_from_spreads(
         &PdfExportOptions {
             spread_range: Some(vec![spread_idx]),
             visual_proof: true,
+            // The intermediate bytes are consumed locally by the rasterizer.
+            compress: false,
             ..Default::default()
         },
         fonts,
@@ -1045,12 +1047,12 @@ pub(crate) fn render_spread_pdf_proof_from_spreads(
         .len();
     let mut pages = Vec::new();
     let mut pixels = 0u64;
-    visit_pdf_page_previews_at_scale(pdf.bytes, page_count, scale, |_, _, width, height, rgba| {
+    visit_pdf_page_previews_owned(pdf.bytes, page_count, scale, |_, _, width, height, rgba| {
         pixels += u64::from(width) * u64::from(height);
         if pixels > 16 * 1024 * 1024 {
             return Err("The spread is too large for a PDF preview.".into());
         }
-        pages.push((width, height, rgba.to_vec()));
+        pages.push((width, height, rgba));
         Ok(())
     })?;
     if pages.len() == 1 {

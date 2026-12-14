@@ -64,6 +64,10 @@ Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
 Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Quick Apply (`Ctrl+K`) and Find/Change (`Ctrl+F`) work across stories and frames.
 
+Use **Share** to edit a publication with another Recto desktop user on a trusted
+private network. Committed changes synchronize directly without a cloud account.
+See the [collaboration guide](COLLABORATION.md) for invitation setup and current limits.
+
 Use **Links → Bulk relink images** to match replacement files by filename and
 review them before applying. Use **Templates → Saved layouts** to reuse
 standalone artwork and text from a spread. Export a `.rectolayout` file to move

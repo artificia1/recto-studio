@@ -539,47 +539,55 @@ pub fn validate_project_value(
     project.linking_from_frame_id = None;
 
     // Validate story linkages
-    let mut text_frames = HashMap::new();
-    for sp in &project.spreads {
-        for el in &sp.elements {
-            if let CanvasElement::Text(t) = el {
-                text_frames.insert(t.id.clone(), t);
-            }
-        }
-    }
-
+    let text_frames = crate::story::index_story_frames(&project.spreads);
+    let mut checked = HashMap::new();
+    let mut ancestors = Vec::new();
     for frame in text_frames.values() {
         if frame.story_content.is_none() && frame.text_content.is_none() {
             continue;
         }
         if let Some(next_id) = &frame.next_frame_id {
-            let next_frame = text_frames.get(next_id);
+            let next_frame = text_frames.get(next_id.as_str());
             if next_frame.and_then(|f| f.prev_frame_id.as_deref()) != Some(&frame.id) {
                 return fail(&format!("Story {}", frame.id), "broken text-frame link");
             }
         }
         if let Some(prev_id) = &frame.prev_frame_id {
-            let prev_frame = text_frames.get(prev_id);
+            let prev_frame = text_frames.get(prev_id.as_str());
             if prev_frame.and_then(|f| f.next_frame_id.as_deref()) != Some(&frame.id) {
                 return fail(&format!("Story {}", frame.id), "broken text-frame link");
             }
         }
-        let mut visited = HashSet::new();
+        // Each validated prefix ends at a head with a manuscript. Reuse
+        // that result when checking the next frame in a long story.
         let mut current = *frame;
-        while let Some(prev_id) = &current.prev_frame_id {
-            if !visited.insert(current.id.clone()) {
-                return fail(&format!("Story {}", frame.id), "circular text-frame link");
+        loop {
+            match checked.entry(current.id.as_str()) {
+                std::collections::hash_map::Entry::Occupied(entry) if *entry.get() => break,
+                std::collections::hash_map::Entry::Occupied(_) => {
+                    return fail(&format!("Story {}", frame.id), "circular text-frame link");
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(false);
+                    ancestors.push(current.id.as_str());
+                }
             }
-            match text_frames.get(prev_id) {
-                Some(prev) => current = *prev,
-                None => return fail(&format!("Story {}", frame.id), "missing text frame"),
-            }
+            let Some(prev_id) = current.prev_frame_id.as_deref() else {
+                if current.story_content.is_none() {
+                    return fail(
+                        &format!("Story {}", frame.id),
+                        "the first frame is missing its manuscript",
+                    );
+                }
+                break;
+            };
+            let Some(prev) = text_frames.get(prev_id) else {
+                return fail(&format!("Story {}", frame.id), "missing text frame");
+            };
+            current = *prev;
         }
-        if current.story_content.is_none() {
-            return fail(
-                &format!("Story {}", frame.id),
-                "the first frame is missing its manuscript",
-            );
+        for id in ancestors.drain(..) {
+            *checked.get_mut(id).expect("ancestor is being checked") = true;
         }
     }
 
