@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use recto_core::layout::hyphenation::{hyphenate_word, HyphenationTrie};
@@ -30,6 +31,72 @@ const FR_PATTERNS: &[&str] = &[
     "2n.", "2p.", "2r.", "2s.", "2t.", "2x.", "2z.", "3tion", "3ment", "3ence", "3ance", "3able",
     "3ible", "3ique", "3iste",
 ];
+
+/// Russian hyphenation patterns and exceptions: `hyph-ru.tex` from the hyph-utf8 package,
+/// Copyright (C) 1999-2003 Alexander I. Lebedev, LaTeX Project Public License 1.2 or later.
+/// The file is included unmodified (see `data/hyphenation/`).
+const RU_TEX: &str = include_str!("../data/hyphenation/hyph-ru.tex");
+
+struct TexHyphenator {
+    trie: HyphenationTrie,
+    /// Words with their own break points, from `\hyphenation{}`; they win over the patterns.
+    exceptions: HashMap<String, Vec<usize>>,
+}
+
+/// Body of a `\name{ ... }` block of a TeX hyphenation file, without its comment lines.
+fn tex_block<'a>(tex: &'a str, name: &str) -> Vec<&'a str> {
+    let Some(start) = tex.find(&format!("\\{name}{{")) else {
+        return Vec::new();
+    };
+    let body = &tex[start + name.len() + 2..];
+    let end = body.find('}').unwrap_or(body.len());
+    body[..end]
+        .lines()
+        .filter(|line| !line.trim_start().starts_with('%'))
+        .flat_map(str::split_whitespace)
+        .collect()
+}
+
+impl TexHyphenator {
+    fn from_tex(tex: &'static str) -> Self {
+        let patterns = tex_block(tex, "patterns");
+        let exceptions = tex_block(tex, "hyphenation")
+            .into_iter()
+            .map(|entry| {
+                let mut word = String::new();
+                let mut breaks = Vec::new();
+                for ch in entry.chars() {
+                    if ch == '-' {
+                        breaks.push(word.chars().count());
+                    } else {
+                        word.push(ch);
+                    }
+                }
+                (word, breaks)
+            })
+            .collect();
+        TexHyphenator {
+            trie: HyphenationTrie::complete(&patterns),
+            exceptions,
+        }
+    }
+
+    fn hyphenate(&self, word: &str) -> Vec<String> {
+        let Some(breaks) = self.exceptions.get(&word.to_lowercase()) else {
+            return self.trie.hyphenate(word);
+        };
+        let chars: Vec<char> = word.chars().collect();
+        let mut parts = Vec::new();
+        let mut start = 0;
+        for &at in breaks.iter().chain(std::iter::once(&chars.len())) {
+            if at > start && at <= chars.len() {
+                parts.push(chars[start..at].iter().collect());
+                start = at;
+            }
+        }
+        parts
+    }
+}
 
 fn is_cjk_char(c: char) -> bool {
     matches!(
@@ -179,6 +246,7 @@ pub fn hyphenate_language(word: &str, language: Option<&str>) -> Vec<String> {
     }
     static GERMAN: OnceLock<HyphenationTrie> = OnceLock::new();
     static FRENCH: OnceLock<HyphenationTrie> = OnceLock::new();
+    static RUSSIAN: OnceLock<TexHyphenator> = OnceLock::new();
     let primary = language.unwrap_or("en").split('-').next().unwrap_or("en");
     let primary = if primary.eq_ignore_ascii_case("en") {
         "en"
@@ -186,6 +254,8 @@ pub fn hyphenate_language(word: &str, language: Option<&str>) -> Vec<String> {
         "de"
     } else if primary.eq_ignore_ascii_case("fr") {
         "fr"
+    } else if primary.eq_ignore_ascii_case("ru") {
+        "ru"
     } else {
         ""
     };
@@ -197,6 +267,9 @@ pub fn hyphenate_language(word: &str, language: Option<&str>) -> Vec<String> {
             .hyphenate(word),
         "fr" => FRENCH
             .get_or_init(|| HyphenationTrie::new(FR_PATTERNS))
+            .hyphenate(word),
+        "ru" => RUSSIAN
+            .get_or_init(|| TexHyphenator::from_tex(RU_TEX))
             .hyphenate(word),
         _ => vec![word.to_string()],
     }
@@ -247,5 +320,42 @@ mod tests {
         let cjk = cjk_groups("日本語「テスト」です。");
         assert!(cjk.iter().any(|g| g.contains("「テ")));
         assert!(cjk.iter().any(|g| g.contains("。")));
+    }
+
+    #[test]
+    fn hyphenates_russian_with_the_hyph_utf8_patterns() {
+        let ru = |word: &str| hyphenate_language(word, Some("ru")).join("-");
+        // Expected values were checked against an independent Liang implementation of the file.
+        assert_eq!(ru("Название"), "На-зва-ние");
+        assert_eq!(ru("Волшебство"), "Вол-шеб-ство");
+        assert_eq!(ru("Сторожила"), "Сто-ро-жи-ла");
+        // Short words stay whole.
+        assert_eq!(ru("Беда"), "Беда");
+        // The tag may carry a region, and any case.
+        assert_eq!(
+            ru("Название"),
+            hyphenate_language("Название", Some("RU-ru")).join("-")
+        );
+    }
+
+    #[test]
+    fn russian_exceptions_win_over_the_patterns() {
+        // `\hyphenation{ас-бест}`: the file's own break points.
+        assert_eq!(
+            hyphenate_language("асбест", Some("ru")).join("-"),
+            "ас-бест"
+        );
+        // A word listed without a hyphen is never broken.
+        assert_eq!(hyphenate_language("бездн", Some("ru")).join("-"), "бездн");
+    }
+
+    #[test]
+    fn patterns_of_a_single_letter_apply() {
+        // "1г" and "1ш" are patterns of one letter: a break may go before "г" and "ш".
+        assert_eq!(hyphenate_language("Когда", Some("ru")).join("-"), "Ко-гда");
+        assert_eq!(
+            hyphenate_language("Дальше", Some("ru")).join("-"),
+            "Даль-ше"
+        );
     }
 }

@@ -162,7 +162,7 @@ pub fn resolve_paragraph_style(
         let low = lang.to_ascii_lowercase();
         let primary = low.split('-').next().unwrap_or("en");
         res.language = match primary {
-            "de" | "fr" | "ja" | "zh" | "ko" => Some(primary.to_string()),
+            "de" | "fr" | "ru" | "ja" | "zh" | "ko" => Some(primary.to_string()),
             _ if low == "en-us" => Some("en-US".into()),
             _ => res.language,
         };

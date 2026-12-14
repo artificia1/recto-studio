@@ -24,10 +24,23 @@ const EN_PATTERNS: &[&str] = &[
 pub struct HyphenationTrie {
     patterns: HashMap<String, Vec<u8>>,
     max_pattern_chars: usize,
+    min_pattern_chars: usize,
 }
 
 impl HyphenationTrie {
+    /// Patterns of at least two letters apply. This is how the built-in English, German and
+    /// French lists have always been read; their one-letter entries are ignored.
     pub fn new(patterns: &[&str]) -> Self {
+        Self::with_min_pattern_chars(patterns, 2)
+    }
+
+    /// Every pattern applies, one-letter ones included (`1г` allows a break before "г"), as in
+    /// a TeX pattern file such as `hyph-ru.tex`.
+    pub fn complete(patterns: &[&str]) -> Self {
+        Self::with_min_pattern_chars(patterns, 1)
+    }
+
+    fn with_min_pattern_chars(patterns: &[&str], min_pattern_chars: usize) -> Self {
         let mut map = HashMap::new();
         for &raw in patterns {
             let mut clean = String::new();
@@ -54,6 +67,7 @@ impl HyphenationTrie {
         HyphenationTrie {
             patterns: map,
             max_pattern_chars,
+            min_pattern_chars,
         }
     }
 
@@ -82,7 +96,7 @@ impl HyphenationTrie {
         let mut levels = vec![0u8; n + 1];
 
         for index in 0..n {
-            for length in 2..=self.max_pattern_chars.min(n - index) {
+            for length in self.min_pattern_chars..=self.max_pattern_chars.min(n - index) {
                 let pattern = &padded[boundaries[index]..boundaries[index + length]];
                 if let Some(points) = self.patterns.get(pattern) {
                     for (level, &point) in levels[index..].iter_mut().zip(points) {
