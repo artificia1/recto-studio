@@ -5008,7 +5008,9 @@ mod tests {
         assert_eq!(mesh.indices.len(), 12);
         let rows: Vec<_> = mesh
             .vertices
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|vertices| {
                 let rect = Rect::from_points(
                     &vertices.iter().map(|vertex| vertex.pos).collect::<Vec<_>>(),

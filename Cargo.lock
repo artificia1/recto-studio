@@ -3112,7 +3112,7 @@ dependencies = [
 
 [[package]]
 name = "recto-app"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "arboard",
  "bytemuck",
@@ -3138,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "recto-cli"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "cap-std",
  "hayro",
@@ -3156,7 +3156,7 @@ dependencies = [
 
 [[package]]
 name = "recto-core"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "regex",
  "roxmltree 0.21.2",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "recto-export"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "flate2",
  "hayro",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "recto-importers"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "flate2",
  "psd",
@@ -3204,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "recto-layout"
-version = "1.6.1"
+version = "1.6.2"
 dependencies = [
  "flate2",
  "image",

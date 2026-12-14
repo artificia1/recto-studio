@@ -70,7 +70,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reference insertion rejects split Unicode characters and partial note/reference markers.
 - Navigating to an object centers it in the canvas instead of leaving it off screen.
 
-## [1.6.1] - 2026-12-14
+## [1.6.2] - 2026-12-14
+
+Replaces the unpublished 1.6.1 build attempt and includes the Rust canvas test compatibility fix.
 
 ### Live collaboration
 
