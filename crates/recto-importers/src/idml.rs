@@ -1,6 +1,7 @@
+mod styles;
 use regex::Regex;
 use roxmltree::{Document, Node};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
@@ -8,8 +9,8 @@ use recto_core::model::defaults::{
     default_master_spreads, default_paragraph_styles, initial_editorial_state,
 };
 use recto_core::model::types::{
-    default_layers, BezierNode, CanvasElement, GradientStop, GrepStyleRule, ImageElement, Layer,
-    MasterSpread, Page, ParagraphStyle, Point, ProjectState, ShapeElement, Spread, StoryContent,
+    default_layers, page_preset_dimension, BezierNode, CanvasElement, GradientStop, ImageElement,
+    Layer, MasterSpread, Page, PagePreset, Point, ProjectState, ShapeElement, Spread, StoryContent,
     StoryParagraph, StoryRun, TextElement, VectorPathElement,
 };
 use recto_core::story::story_text;
@@ -20,10 +21,6 @@ const PT_TO_MM: f64 = 25.4 / 72.0;
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -447,6 +444,10 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     let mut out_mm = 18.0;
     let mut col_count = 2u32;
     let mut col_gutter = 5.0;
+    let mut grid_increment = 12.;
+    let mut grid_offset = None;
+    let mut relative_to_margin = false;
+    let mut grid_shown = false;
 
     if let Some(pref_bytes) = files
         .get("Resources/Preferences.xml")
@@ -487,22 +488,37 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             bleed_mm = round1(bl * PT_TO_MM);
                         }
                     }
+                    if node.has_tag_name("GridPreference") {
+                        if let Some(n) =
+                            styles::number(node, "BaselineDivision").filter(|n| *n > 0.)
+                        {
+                            grid_increment = n;
+                        }
+                        grid_offset = styles::number(node, "BaselineStart")
+                            .filter(|n| *n >= 0.)
+                            .map(|v| v * PT_TO_MM);
+                        relative_to_margin = matches!(
+                            child_prop(node, "BaselineGridRelativeOption").as_deref(),
+                            Some("TopOfMargin" | "TopOfPageMargin")
+                        );
+                        grid_shown = child_prop(node, "BaselineShown").as_deref() == Some("true");
+                    }
                     if node.tag_name().name() == "MarginPreference" {
                         if let Some(v) = node.attribute("Top").and_then(|s| s.parse::<f64>().ok()) {
-                            top_mm = (v * PT_TO_MM).round();
+                            top_mm = (v * PT_TO_MM * 1000.).round() / 1000.;
                         }
                         if let Some(v) =
                             node.attribute("Bottom").and_then(|s| s.parse::<f64>().ok())
                         {
-                            bot_mm = (v * PT_TO_MM).round();
+                            bot_mm = (v * PT_TO_MM * 1000.).round() / 1000.;
                         }
                         if let Some(v) = node.attribute("Left").and_then(|s| s.parse::<f64>().ok())
                         {
-                            in_mm = (v * PT_TO_MM).round();
+                            in_mm = (v * PT_TO_MM * 1000.).round() / 1000.;
                         }
                         if let Some(v) = node.attribute("Right").and_then(|s| s.parse::<f64>().ok())
                         {
-                            out_mm = (v * PT_TO_MM).round();
+                            out_mm = (v * PT_TO_MM * 1000.).round() / 1000.;
                         }
                         if let Some(v) = node
                             .attribute("ColumnCount")
@@ -514,7 +530,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             .attribute("ColumnGutter")
                             .and_then(|s| s.parse::<f64>().ok())
                         {
-                            col_gutter = (v * PT_TO_MM).round();
+                            col_gutter = (v * PT_TO_MM * 1000.).round() / 1000.;
                         }
                     }
                 }
@@ -599,81 +615,12 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
     // 3. Paragraph styles
     let mut parsed_styles = default_paragraph_styles();
-    let mut style_refs: HashMap<String, ParagraphStyle> = HashMap::new();
-    if let Some(s_bytes) = files.get("Resources/Styles.xml") {
-        if let Ok(s_xml) = std::str::from_utf8(s_bytes) {
-            if let Ok(s_doc) = Document::parse(s_xml) {
-                let mut used_ids: HashSet<String> =
-                    parsed_styles.iter().map(|s| s.id.clone()).collect();
-                for ps in s_doc
-                    .descendants()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "ParagraphStyle")
-                {
-                    let Some(sid) = ps.attribute("Self") else {
-                        continue;
-                    };
-                    let name = ps.attribute("Name").unwrap_or("").trim();
-                    if name.is_empty() || name.starts_with("$ID") || name == "NormalParagraphStyle"
-                    {
-                        continue;
-                    }
-                    let pt = ps
-                        .attribute("PointSize")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .filter(|&v| v > 0.0)
-                        .unwrap_or(10.0);
-                    let leading = child_prop(ps, "Leading")
-                        .and_then(|s| s.parse::<f64>().ok())
-                        .unwrap_or(13.0);
-                    let just = ps.attribute("Justification").unwrap_or("LeftAlign");
-                    let alignment = if just.contains("Center") {
-                        "center"
-                    } else if just.contains("Right") {
-                        "right"
-                    } else if just.contains("Just") {
-                        "justify"
-                    } else {
-                        "left"
-                    };
-                    let slug: String = name
-                        .to_ascii_lowercase()
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                        .collect();
-                    let base_id = format!("idml-style-{slug}");
-                    let mut final_id = base_id.clone();
-                    let mut n = 2;
-                    while !used_ids.insert(final_id.clone()) {
-                        final_id = format!("{base_id}-{n}");
-                        n += 1;
-                    }
-                    let style = ParagraphStyle {
-                        id: final_id,
-                        name: name.into(),
-                        font_family: child_prop(ps, "AppliedFont")
-                            .unwrap_or_else(|| "serif".into()),
-                        font_size_pt: pt,
-                        line_height: if leading > 0.0 {
-                            round2(leading / pt)
-                        } else {
-                            1.3
-                        },
-                        color: resolve_idml_color(
-                            ps.attribute("FillColor"),
-                            ps.attribute("FillTint").and_then(|s| s.parse().ok()),
-                            &colors,
-                        ),
-                        alignment: alignment.into(),
-                        snap_to_baseline: true,
-                        drop_cap_lines: ps.attribute("DropCapLines").and_then(|s| s.parse().ok()),
-                        ..Default::default()
-                    };
-                    style_refs.insert(sid.into(), style.clone());
-                    parsed_styles.push(style);
-                }
-            }
-        }
-    }
+    let style_refs = files
+        .get("Resources/Styles.xml")
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .and_then(|xml| Document::parse(xml).ok())
+        .map(|doc| styles::parse(&doc, &colors, &mut parsed_styles))
+        .unwrap_or_default();
 
     // 4. Stories
     struct StoryInfo {
@@ -685,8 +632,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         line_height: Option<f64>,
         alignment: Option<String>,
         color: Option<String>,
-        grep_styles: Vec<GrepStyleRule>,
     }
+    let mut inline_grid = false;
     let mut stories_map: HashMap<String, StoryInfo> = HashMap::new();
     for (fname, data) in &files {
         if !(fname.starts_with("Stories/Story_") && fname.ends_with(".xml")) {
@@ -718,7 +665,6 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         let mut line_height = None;
         let mut alignment = None;
         let mut color = None;
-        let mut grep_styles = Vec::new();
 
         for pr in doc
             .descendants()
@@ -726,29 +672,45 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         {
             let applied_p = pr.attribute("AppliedParagraphStyle");
             let matched_ps = applied_p.and_then(|ap| {
-                style_refs.get(ap).or_else(|| {
-                    let clean = ap.trim_start_matches("ParagraphStyle/");
-                    parsed_styles
-                        .iter()
-                        .find(|s| s.name.eq_ignore_ascii_case(clean))
-                })
+                style_refs
+                    .get(styles::key(ap))
+                    .map(|&i| &parsed_styles[i])
+                    .or_else(|| {
+                        parsed_styles
+                            .iter()
+                            .find(|s| s.name.eq_ignore_ascii_case(styles::key(ap)))
+                    })
             });
-            if style_id.is_none() {
-                style_id = matched_ps.map(|s| s.id.clone());
+            let first = paragraphs.is_empty();
+            let before = paragraphs.len();
+            let mut formatting = serde_json::Map::new();
+            let para_size = styles::number(pr, "PointSize").filter(|v| *v > 0.);
+            if let Some(pt) = para_size {
+                formatting.insert("fontSizePt".into(), pt.into());
             }
-            if let Some(just) = pr.attribute("Justification") {
-                alignment = Some(
-                    if just.contains("Center") {
-                        "center"
-                    } else if just.contains("Right") {
-                        "right"
-                    } else if just.contains("Just") {
-                        "justify"
-                    } else {
-                        "left"
-                    }
-                    .to_string(),
-                );
+            if let Some(font) = child_prop(pr, "AppliedFont") {
+                formatting.insert("fontFamily".into(), font.into());
+            }
+            if let Some(tracking) = styles::number(pr, "Tracking") {
+                let pt = para_size
+                    .or_else(|| matched_ps.map(|s| s.font_size_pt))
+                    .unwrap_or(10.);
+                formatting.insert("letterSpacingPt".into(), (tracking * pt / 1000.).into());
+            }
+            if let Some(just) = child_prop(pr, "Justification") {
+                formatting.insert("alignment".into(), styles::alignment(&just).into());
+            }
+            if let Some(grid) = child_prop(pr, "GridAlignment") {
+                inline_grid |= styles::snaps(&grid);
+                formatting.insert("snapToBaseline".into(), styles::snaps(&grid).into());
+            }
+            if first {
+                style_id = matched_ps.map(|s| s.id.clone());
+                alignment = formatting
+                    .get("alignment")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+                    .or_else(|| matched_ps.map(|s| s.alignment.clone()));
             }
 
             let mut runs: Vec<StoryRun> = Vec::new();
@@ -759,40 +721,68 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 let cr_pt = cr
                     .attribute("PointSize")
                     .and_then(|s| s.parse::<f64>().ok())
-                    .filter(|&v| v > 0.0);
-                if font_size.is_none() {
-                    font_size = cr_pt;
-                }
+                    .filter(|&v| v.is_finite() && v > 0.0);
                 let cr_font = child_prop(cr, "AppliedFont");
-                if font_family.is_none() {
-                    font_family = cr_font.clone();
-                }
-                if line_height.is_none() {
-                    if let (Some(ld), Some(fs)) = (
-                        child_prop(cr, "Leading").and_then(|s| s.parse::<f64>().ok()),
-                        font_size,
-                    ) {
-                        line_height = Some(round2(ld / fs));
+                if runs.is_empty() && paragraphs.len() == before {
+                    let size = para_size
+                        .or(cr_pt)
+                        .or_else(|| matched_ps.map(|s| s.font_size_pt))
+                        .unwrap_or(10.);
+                    let leading = child_prop(cr, "Leading")
+                        .or_else(|| child_prop(pr, "Leading"))
+                        .and_then(|ld| {
+                            if ld.eq_ignore_ascii_case("Auto")
+                                || ld.eq_ignore_ascii_case("AutoLeading")
+                            {
+                                Some(
+                                    styles::number(cr, "AutoLeading")
+                                        .or_else(|| styles::number(pr, "AutoLeading"))
+                                        .filter(|v| *v > 0.)
+                                        .unwrap_or(120.)
+                                        / 100.,
+                                )
+                            } else {
+                                ld.parse::<f64>()
+                                    .ok()
+                                    .filter(|v| v.is_finite() && *v > 0.)
+                                    .map(|v| v / size)
+                            }
+                        });
+                    if let Some(ld) = leading {
+                        formatting.insert("lineHeight".into(), ld.into());
+                    }
+                    if first {
+                        font_size = Some(size);
+                        font_family = cr_font
+                            .clone()
+                            .or_else(|| child_prop(pr, "AppliedFont"))
+                            .or_else(|| matched_ps.map(|s| s.font_family.clone()));
+                        line_height = leading.or_else(|| matched_ps.map(|s| s.line_height));
                     }
                 }
                 let cr_color = cr.attribute("FillColor").map(|fc| {
                     let tint = cr.attribute("FillTint").and_then(|s| s.parse::<f64>().ok());
                     resolve_idml_color(Some(fc), tint, &colors)
                 });
-                if color.is_none() {
-                    if let Some(ref c) = cr_color {
-                        if c != "transparent" {
-                            color = Some(c.clone());
-                        }
-                    }
+                if first && runs.is_empty() && paragraphs.len() == before {
+                    color = cr_color
+                        .clone()
+                        .filter(|c| c != "transparent")
+                        .or_else(|| matched_ps.map(|s| s.color.clone()));
                 }
 
                 let mut range_text = String::new();
                 for node in cr.descendants().filter(|n| n.is_element()) {
                     match node.tag_name().name() {
                         "Content" => {
-                            for ch in node.children().filter(|c| c.is_text()) {
-                                range_text.push_str(ch.text().unwrap_or(""));
+                            for ch in node.children() {
+                                if ch.is_text() {
+                                    range_text.push_str(ch.text().unwrap_or(""));
+                                } else if ch.pi().is_some_and(|pi| {
+                                    pi.target == "ACE" && pi.value.map(str::trim) == Some("18")
+                                }) {
+                                    range_text.push_str("{{page}}");
+                                }
                             }
                         }
                         "Br" => range_text.push('\n'),
@@ -807,30 +797,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         _ => {}
                     }
                 }
-                let fs_lower = cr.attribute("FontStyle").unwrap_or("").to_ascii_lowercase();
-                let bold = (!fs_lower.is_empty()).then(|| fs_lower.contains("bold"));
-                let italic = (!fs_lower.is_empty())
-                    .then(|| fs_lower.contains("italic") || fs_lower.contains("oblique"));
+                let (bold, italic) = child_prop(cr, "FontStyle")
+                    .map(|name| {
+                        let (b, i) = styles::face(&name);
+                        (Some(b), Some(i))
+                    })
+                    .unwrap_or_default();
                 let underline = cr.attribute("Underline").map(|u| u == "true");
 
-                let trimmed = range_text.trim();
-                if let Some(ref c) = cr_color {
-                    if c != "transparent"
-                        && !trimmed.is_empty()
-                        && trimmed.len() <= 80
-                        && !trimmed.contains('\n')
-                    {
-                        grep_styles.push(GrepStyleRule {
-                            id: format!("{story_id}-grep-{}", grep_styles.len() + 1),
-                            pattern: regex::escape(trimmed),
-                            color: Some(c.clone()),
-                            bold: Some(bold.unwrap_or(false)),
-                            italic: Some(italic.unwrap_or(false)),
-                            underline: None,
-                        });
-                    }
-                }
-
+                // Color and face overrides belong to the actual run. Turning
+                // them into GREP rules restyles unrelated copies of the word.
                 for (seg_idx, seg) in range_text.split('\n').enumerate() {
                     if seg_idx > 0 {
                         let flushed = if runs.is_empty() {
@@ -840,6 +816,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         };
                         paragraphs.push(StoryParagraph {
                             style_id: matched_ps.map(|s| s.id.clone()),
+                            formatting: (!formatting.is_empty()).then(|| formatting.clone().into()),
                             runs: flushed,
                             ..Default::default()
                         });
@@ -858,6 +835,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     }
                 }
             }
+            // A terminal Br already finished this paragraph. Consecutive
+            // breaks still preserve intentional blank paragraphs.
+            if runs.is_empty() && paragraphs.len() > before {
+                continue;
+            }
             let flushed = if runs.is_empty() {
                 vec![StoryRun::default()]
             } else {
@@ -865,6 +847,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             };
             paragraphs.push(StoryParagraph {
                 style_id: matched_ps.map(|s| s.id.clone()),
+                formatting: (!formatting.is_empty()).then(|| formatting.into()),
                 runs: flushed,
                 ..Default::default()
             });
@@ -891,7 +874,6 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 line_height,
                 alignment,
                 color,
-                grep_styles,
             },
         );
     }
@@ -1051,7 +1033,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     .and_then(|s| s.font_family.clone())
                     .unwrap_or_else(|| "serif".into()),
                 font_size_pt: story.and_then(|s| s.font_size_pt).unwrap_or(10.0),
-                line_height: story.and_then(|s| s.line_height).unwrap_or(1.3),
+                line_height: story.and_then(|s| s.line_height).unwrap_or(1.2),
                 color: text_color,
                 alignment: story
                     .and_then(|s| s.alignment.clone())
@@ -1066,9 +1048,6 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     0.0
                 },
                 paragraph_style_id: story.and_then(|s| s.style_id.clone()),
-                grep_styles: story
-                    .filter(|s| !s.grep_styles.is_empty())
-                    .map(|s| s.grep_styles.clone()),
                 next_frame_id,
                 prev_frame_id,
                 ..Default::default()
@@ -1440,6 +1419,19 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
     let mut project = initial_editorial_state();
     project.settings.title = "Imported InDesign Project".into();
+    project.settings.preset = [
+        PagePreset::A4,
+        PagePreset::UsLetter,
+        PagePreset::BookTrade6x9,
+        PagePreset::Digest55x85,
+        PagePreset::ZineA5,
+    ]
+    .into_iter()
+    .find(|preset| {
+        let d = page_preset_dimension(preset);
+        (page_w_mm - d.width_mm).abs() < 0.15 && (page_h_mm - d.height_mm).abs() < 0.15
+    })
+    .unwrap_or(PagePreset::Custom);
     project.settings.width_mm = page_w_mm;
     project.settings.height_mm = page_h_mm;
     project.settings.facing_pages = facing_pages;
@@ -1450,9 +1442,21 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.settings.margins.outside_mm = out_mm;
     project.settings.column_count = col_count;
     project.settings.column_gutter_mm = col_gutter;
-    project.settings.baseline_grid.enabled = true;
-    project.settings.baseline_grid.increment_pt = 12.0;
-    project.settings.baseline_grid.start_mm = top_mm;
+    // Hidden guides must not disable paragraph snapping.
+    project.show_baseline_grid = grid_shown;
+    project.settings.baseline_grid.enabled = grid_shown
+        || inline_grid
+        || style_refs
+            .values()
+            .any(|&i| parsed_styles[i].snap_to_baseline);
+    project.settings.baseline_grid.increment_pt = grid_increment;
+    project.settings.baseline_grid.start_mm = grid_offset.map_or(top_mm, |offset| {
+        if relative_to_margin {
+            top_mm + offset
+        } else {
+            offset
+        }
+    });
     project.spreads = spreads;
     project.paragraph_styles = parsed_styles;
     project.master_spreads = if master_spreads.is_empty() {

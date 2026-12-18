@@ -287,7 +287,7 @@ struct PaperGuides {
     margins: PageMargins,
     column_count: u32,
     gutter_mm: f64,
-    baseline: BaselineGridSettings,
+    baseline: Option<BaselineGridSettings>,
 }
 
 struct PaperMeshes {
@@ -564,6 +564,32 @@ fn preview_frame(frame: &TextElement, id: &str) -> TextElement {
             .as_deref()
             .unwrap_or(&frame.text)
             .to_owned();
+    }
+    preview
+}
+
+// Resolve page markers only in the preview copy. Text editing, search,
+// saving and IDML export must retain the original token.
+fn page_preview(frame: &TextElement, state: &ProjectState) -> TextElement {
+    let mut preview = preview_frame(frame, &frame.id);
+    let Some(page) = state
+        .spreads
+        .get(state.active_spread_index)
+        .and_then(|spread| spread.pages.iter().find(|p| p.id == frame.page_id))
+    else {
+        return preview;
+    };
+    let replace = |text: &mut String| {
+        if text.contains("{{page}}") {
+            *text = text.replace("{{page}}", &page.page_number.to_string());
+        }
+    };
+    if let Some(content) = &mut preview.text_content {
+        for run in content.paragraphs.iter_mut().flat_map(|p| &mut p.runs) {
+            replace(&mut run.text);
+        }
+    } else {
+        replace(&mut preview.text);
     }
     preview
 }
@@ -1376,7 +1402,15 @@ impl GpuRenderCache {
         if self.story_worker.is_some() {
             self.queue_story_preview(frame, state, fonts);
         } else {
-            let original = self.draft_source(frame).map(|id| preview_frame(frame, id));
+            let original = self
+                .draft_source(frame)
+                .map(|id| preview_frame(frame, id))
+                .or_else(|| {
+                    frame
+                        .text
+                        .contains("{{page}}")
+                        .then(|| page_preview(frame, state))
+                });
             let grid = &state.settings.baseline_grid;
             let (comp, notes) = compose_frame(
                 original.as_ref().unwrap_or(frame),
@@ -1425,7 +1459,11 @@ impl GpuRenderCache {
         if worker.submit(StoryJob {
             epoch,
             ticket: worker.ticket.load(Ordering::Relaxed),
-            frame: preview_frame(frame, original_id.unwrap_or(&frame.id)),
+            frame: match original_id {
+                Some(id) => preview_frame(frame, id),
+                None if frame.text.contains("{{page}}") => page_preview(frame, state),
+                None => preview_frame(frame, &frame.id),
+            },
             fonts: Arc::clone(fonts),
             styles: state.paragraph_styles.clone(),
             characters: characters.to_vec(),
@@ -1932,7 +1970,10 @@ pub fn paint_spread_gpu(
             margins: settings.margins.clone(),
             column_count: settings.column_count,
             gutter_mm: settings.column_gutter_mm,
-            baseline: settings.baseline_grid.clone(),
+            baseline: session
+                .state
+                .show_baseline_grid
+                .then(|| settings.baseline_grid.clone()),
         });
         if cache.paper_meshes.as_ref().is_none_or(|paper| {
             let offset = Vec2::new(
@@ -1959,7 +2000,7 @@ pub fn paint_spread_gpu(
             let recorder = Painter::new(ctx.clone(), layer, Rect::EVERYTHING);
             paint_spread_paper(&recorder, session, spread, &geom, scale, &to_pos);
             let grid = &session.state.settings.baseline_grid;
-            let coverage = if view.guides && grid.enabled {
+            let coverage = if view.guides && grid.enabled && session.state.show_baseline_grid {
                 let coverage = content_rect.expand(CANVAS_OVERSCAN);
                 let page = Rect::from_min_max(
                     to_pos(0.0, 0.0),
@@ -4028,6 +4069,34 @@ mod tests {
             "latest draft",
         );
         assert_eq!(jobs.try_recv().unwrap().unwrap().frame.id, "background");
+    }
+
+    #[test]
+    fn page_marker_preview_uses_the_frame_page_without_editing_the_source() {
+        let mut state = recto_core::model::defaults::initial_editorial_state();
+        state.active_spread_index = 1;
+        let page = &state.spreads[1].pages[1];
+        let text = "Page {{page}}";
+        let mut frame = TextElement {
+            id: "number".into(),
+            page_id: page.id.clone(),
+            text: text.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            page_preview(&frame, &state).text,
+            format!("Page {}", page.page_number)
+        );
+        frame.story_content = Some(recto_core::story::plain_story(text, None));
+        let preview = page_preview(&frame, &state);
+        assert_eq!(
+            recto_core::story::story_text(preview_content(&preview).unwrap()),
+            format!("Page {}", page.page_number)
+        );
+        assert_eq!(
+            recto_core::story::story_text(preview_content(&frame).unwrap()),
+            text
+        );
     }
 
     #[test]

@@ -2,8 +2,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
-use recto_core::model::types::{CanvasElement, ProjectState};
+use recto_core::model::types::{CanvasElement, ProjectState, StoryRun, TextElement};
+use recto_core::story::{plain_story, story_text};
 use recto_layout::color::{explicit_cmyk, rgb_color};
+use recto_layout::story_layout::{resolve_paragraph_style, resolve_run_style};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipWriter};
 
@@ -48,6 +50,159 @@ fn swatch_color_id(color: Option<&str>, swatches: &mut HashMap<String, String>) 
     "Color/Black".into()
 }
 
+fn face(bold: bool, italic: bool) -> &'static str {
+    match (bold, italic) {
+        (true, true) => "Bold Italic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    }
+}
+
+fn justification(align: &str) -> &'static str {
+    match align {
+        "center" => "CenterAlign",
+        "right" => "RightAlign",
+        "justify" => "LeftJustified",
+        _ => "LeftAlign",
+    }
+}
+
+fn grid_alignment(snap: bool) -> &'static str {
+    if snap {
+        "AlignBaseLine"
+    } else {
+        "None"
+    }
+}
+
+fn story_xml(
+    frame: &TextElement,
+    story_id: &str,
+    state: &ProjectState,
+    style_ids: &HashMap<&str, String>,
+    swatches: &mut HashMap<String, String>,
+) -> String {
+    let mut xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<idPkg:Story xmlns:idPkg="{IDML_NS}" DOMVersion="8.0"><Story Self="{story_id}">"#
+    );
+    // A threaded head may contain the whole manuscript. Export only this
+    // frame's composed slice, falling back to its current text after edits.
+    let plain;
+    let content = if let Some(c) = frame
+        .text_content
+        .as_ref()
+        .or(frame.story_content.as_ref())
+        .filter(|c| story_text(c) == frame.text)
+    {
+        c
+    } else {
+        plain = plain_story(&frame.text, frame.paragraph_style_id.as_deref());
+        &plain
+    };
+    let empty = StoryRun::default();
+    for (i, para) in content.paragraphs.iter().enumerate() {
+        let id = para
+            .style_id
+            .as_deref()
+            .or(frame.paragraph_style_id.as_deref());
+        let named = id.and_then(|id| style_ids.get(id));
+        let sid = named.map_or("ParagraphStyle/$ID/NormalParagraphStyle", String::as_str);
+        let style = if para.style_id.is_none() && id.is_some() {
+            let mut inherited = para.without_runs();
+            inherited.style_id = frame.paragraph_style_id.clone();
+            resolve_paragraph_style(&inherited, &state.paragraph_styles)
+        } else {
+            resolve_paragraph_style(para, &state.paragraph_styles)
+        };
+        let direct = |name: &str| {
+            named.is_none()
+                || para
+                    .formatting
+                    .as_ref()
+                    .is_some_and(|v| v.get(name).is_some())
+        };
+        let pt = style.font_size_pt.unwrap_or(frame.font_size_pt);
+        let align = justification(style.alignment.as_deref().unwrap_or(&frame.alignment));
+        let grid = grid_alignment(
+            state.settings.baseline_grid.enabled
+                && style
+                    .snap_to_baseline
+                    .or(frame.snap_to_baseline)
+                    .unwrap_or(false),
+        );
+        let lead = style.line_height.unwrap_or(frame.line_height) * pt;
+        let tracking =
+            style.letter_spacing_pt.unwrap_or(frame.letter_spacing_pt) * 1000. / pt.max(0.01);
+        // Do not bake inherited values into every range. A later change
+        // to the named style should still affect the imported story.
+        let _ = write!(xml, r#"<ParagraphStyleRange AppliedParagraphStyle="{sid}""#);
+        if direct("alignment") {
+            let _ = write!(xml, r#" Justification="{align}""#);
+        }
+        if direct("snapToBaseline") {
+            let _ = write!(xml, r#" GridAlignment="{grid}""#);
+        }
+        if direct("lineHeight") {
+            let _ = write!(xml, r#" Leading="{lead}""#);
+        }
+        if direct("fontSizePt") {
+            let _ = write!(xml, r#" PointSize="{pt}""#);
+        }
+        if direct("letterSpacingPt") {
+            let _ = write!(xml, r#" Tracking="{tracking}""#);
+        }
+        xml.push('>');
+        let runs = if para.runs.is_empty() {
+            std::slice::from_ref(&empty)
+        } else {
+            para.runs.as_slice()
+        };
+        for (j, run) in runs.iter().enumerate() {
+            let rs = resolve_run_style(
+                frame,
+                &style,
+                run,
+                state.character_styles.as_deref().unwrap_or_default(),
+            );
+            let explicit = run.character_style_id.is_some();
+            xml.push_str(r#"<CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]""#);
+            if explicit || run.font_size_pt.is_some() {
+                let _ = write!(xml, r#" PointSize="{}""#, rs.font_size_pt);
+            }
+            if explicit || run.color.is_some() || direct("color") {
+                let color = swatch_color_id(Some(&rs.color), swatches);
+                let _ = write!(xml, r#" FillColor="{color}""#);
+            }
+            if explicit || run.bold.is_some() || run.italic.is_some() {
+                let _ = write!(xml, r#" FontStyle="{}""#, face(rs.bold, rs.italic));
+            }
+            if explicit || run.underline.is_some() {
+                let _ = write!(xml, r#" Underline="{}""#, rs.underline);
+            }
+            xml.push('>');
+            if explicit || run.font_family.is_some() || direct("fontFamily") {
+                let _ = write!(
+                    xml,
+                    r#"<Properties><AppliedFont type="string">{}</AppliedFont></Properties>"#,
+                    escape_xml(&rs.font_family)
+                );
+            }
+            xml.push_str("<Content>");
+            xml.push_str(&escape_xml(&run.text).replace("{{page}}", "<?ACE 18?>"));
+            xml.push_str("</Content>");
+            if j + 1 == runs.len() && i + 1 < content.paragraphs.len() {
+                xml.push_str("<Br/>");
+            }
+            xml.push_str("</CharacterStyleRange>");
+        }
+        xml.push_str("</ParagraphStyleRange>");
+    }
+    xml.push_str("</Story></idPkg:Story>");
+    xml
+}
+
 pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     files.push((
@@ -70,11 +225,13 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     let ph = (state.settings.height_mm * MM_TO_PT * 100.0).round() / 100.0;
     let bleed = (state.settings.bleed_mm * MM_TO_PT * 100.0).round() / 100.0;
 
+    let grid = &state.settings.baseline_grid;
     let prefs = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Preferences xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
   <DocumentPreference PageWidth="{pw}" PageHeight="{ph}" PagesPerSpread="{}" FacingPages="{}" DocumentBleedTopOffset="{bleed}" DocumentBleedBottomOffset="{bleed}" DocumentBleedInsideOrLeftOffset="{bleed}" DocumentBleedOutsideOrRightOffset="{bleed}"/>
   <MarginPreference Top="{:.2}" Bottom="{:.2}" Left="{:.2}" Right="{:.2}" ColumnCount="{}" ColumnGutter="{:.2}"/>
+  <GridPreference BaselineStart="{}" BaselineDivision="{}" BaselineShown="{}" BaselineGridRelativeOption="TopOfPage"/>
 </idPkg:Preferences>"#,
         if state.settings.facing_pages { 2 } else { 1 },
         state.settings.facing_pages,
@@ -84,6 +241,9 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         state.settings.margins.outside_mm * MM_TO_PT,
         state.settings.column_count.max(1),
         state.settings.column_gutter_mm * MM_TO_PT,
+        grid.start_mm * MM_TO_PT,
+        grid.increment_pt,
+        grid.enabled && state.show_baseline_grid,
     );
     files.push(("Resources/Preferences.xml".into(), prefs.into_bytes()));
 
@@ -94,10 +254,14 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         let sid = format!("ParagraphStyle/RectoStyle{}", idx + 1);
         style_ids.insert(st.id.as_str(), sid.clone());
         let fc = swatch_color_id(Some(&st.color), &mut swatches);
-        let lead = (st.font_size_pt * st.line_height * 10.0).round() / 10.0;
+        let lead = st.font_size_pt * st.line_height;
+        let tracking = st.letter_spacing_pt * 1000. / st.font_size_pt.max(0.01);
+        let name = face(st.bold.unwrap_or(false), st.italic.unwrap_or(false));
+        let align = justification(&st.alignment);
+        let snap = grid_alignment(grid.enabled && st.snap_to_baseline);
         let _ = writeln!(
             style_xml,
-            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" Leading="{lead}" FillColor="{fc}"><Properties><AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
+            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" Leading="{lead}" FillColor="{fc}" Tracking="{tracking}" FontStyle="{name}" Justification="{align}" GridAlignment="{snap}"><Properties><AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
             escape_xml(&st.name),
             st.font_size_pt,
             escape_xml(&st.font_family)
@@ -143,21 +307,7 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let story_id = format!("Story_u{story_idx}");
                     let story_path = format!("Stories/{story_id}.xml");
                     let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
-                    let ps = t
-                        .paragraph_style_id
-                        .as_deref()
-                        .and_then(|id| style_ids.get(id))
-                        .map_or("ParagraphStyle/$ID/NormalParagraphStyle", String::as_str);
-                    let text_esc = escape_xml(&t.text);
-                    let fc = swatch_color_id(Some(&t.color), &mut swatches);
-                    let story_xml = format!(
-                        r#"<?xml version="1.0" encoding="UTF-8"?>
-<idPkg:Story xmlns:idPkg="{IDML_NS}" DOMVersion="8.0"><Story Self="{story_id}">
-<ParagraphStyleRange AppliedParagraphStyle="{ps}"><CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]" PointSize="{}" FillColor="{fc}"><Properties><AppliedFont type="string">{}</AppliedFont></Properties><Content>{text_esc}</Content></CharacterStyleRange></ParagraphStyleRange>
-</Story></idPkg:Story>"#,
-                        t.font_size_pt,
-                        escape_xml(&t.font_family)
-                    );
+                    let story_xml = story_xml(t, &story_id, state, &style_ids, &mut swatches);
                     files.push((story_path, story_xml.into_bytes()));
 
                     let x = t.x * MM_TO_PT;

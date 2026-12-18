@@ -2823,6 +2823,46 @@ impl StudioApp {
         changed |= ui
             .checkbox(&mut settings.baseline_grid.enabled, "Baseline grid")
             .changed();
+        if settings.baseline_grid.enabled {
+            changed |= ui
+                .checkbox(
+                    &mut self.session.state.show_baseline_grid,
+                    "Show baseline guides",
+                )
+                .on_hover_text("Hiding guides keeps paragraph snapping active.")
+                .changed();
+            egui::Grid::new("baseline_settings")
+                .num_columns(2)
+                .show(ui, |ui| {
+                    for (label, value, range, unit) in [
+                        (
+                            "Spacing",
+                            &mut settings.baseline_grid.increment_pt,
+                            1.0..=500.0,
+                            " pt",
+                        ),
+                        (
+                            "Start from page top",
+                            &mut settings.baseline_grid.start_mm,
+                            0.0..=settings.height_mm,
+                            " mm",
+                        ),
+                    ] {
+                        ui.label(label);
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(value)
+                                    .speed(0.1)
+                                    .range(range)
+                                    .update_while_editing(false)
+                                    .clamp_existing_to_range(false)
+                                    .suffix(unit),
+                            )
+                            .changed();
+                        ui.end_row();
+                    }
+                });
+        }
         if changed {
             self.record_control_edit(ui, "Updated document setup.");
         }

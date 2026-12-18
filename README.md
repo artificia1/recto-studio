@@ -66,6 +66,10 @@ Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
 Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Use **Ctrl+K** for Quick Apply. In **Find / Change** (**Ctrl+F**), cycle through matching frames or run **Replace All** across editable stories. Searches are literal and stay within paragraphs. A replacement spanning styles inherits the first matched character’s style. Linked stories reflow together and one undo reverses the batch.
 
+In **Setup**, adjust the baseline grid spacing in points and its starting position in millimetres. Turn off **Show baseline guides** to hide the lines while keeping paragraph snapping active.
+
+IDML import reads inherited paragraph typography and grid preferences. IDML export writes paragraph styles, styled text runs and page markers. Review linked stories and page breaks before delivery. The current exporter writes a separate story for each frame.
+
 Use **Display** in the status bar for fast image outlines, the typical editable view or a high-quality PDF proof. The **Plates** selector simulates process inks from the RGB proof and marks spot-tagged frames. **TAC Heatmap** flags frame colors over the configured ink limit. Check image pixels, overlaps and final separations with a print validator.
 
 Use **Collaborate** to edit a publication with another Recto desktop user on a trusted

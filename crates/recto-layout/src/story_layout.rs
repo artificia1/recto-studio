@@ -148,6 +148,12 @@ pub fn resolve_paragraph_style(
         if let Some(v) = fmt.get("lineHeight").and_then(|x| x.as_f64()) {
             res.line_height = Some(v);
         }
+        if let Some(v) = fmt.get("snapToBaseline").and_then(|x| x.as_bool()) {
+            res.snap_to_baseline = Some(v);
+        }
+        if let Some(v) = fmt.get("letterSpacingPt").and_then(|x| x.as_f64()) {
+            res.letter_spacing_pt = Some(v);
+        }
         if let Some(v) = fmt.get("alignment").and_then(|x| x.as_str()) {
             res.alignment = Some(v.to_string());
         }

@@ -123,7 +123,11 @@ impl StudioApp {
         for (i, (label, value)) in [
             (
                 "PAGE SIZE:",
-                format!("{preset} ({:.0} × {:.0} mm)", s.width_mm, s.height_mm),
+                format!(
+                    "{preset} ({} × {} mm)",
+                    (s.width_mm * 10.).round() / 10.,
+                    (s.height_mm * 10.).round() / 10.
+                ),
             ),
             ("SPREADS:", format!("{} ({mode})", state.spreads.len())),
             ("BLEED:", format!("{} mm", s.bleed_mm)),

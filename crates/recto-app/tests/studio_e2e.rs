@@ -421,3 +421,94 @@ fn pan_and_frame_drag_reuse_the_canvas_meshes() {
         "dragging should translate the frame's existing mesh"
     );
 }
+
+#[test]
+fn idml_roundtrip_preserves_run_boundaries_grid_and_page_numbers() {
+    use recto_core::model::types::{CanvasElement, ParagraphStyle, StoryRun};
+    use recto_core::story::plain_story;
+    use recto_layout::story_layout::{resolve_paragraph_style, resolve_run_style};
+    let mut session = StudioSession::default();
+    session.new_publication("Proof", PagePreset::A4, false);
+    let text = "Page {{page}}\n\nred & black <red>";
+    let id = session.add_text_frame(12., 12., 120., 65., text).unwrap();
+    let state = &mut session.state;
+    state.settings.baseline_grid.enabled = true;
+    state.settings.baseline_grid.increment_pt = 13.5;
+    state.settings.baseline_grid.start_mm = 7.;
+    state.show_baseline_grid = false;
+    state.paragraph_styles.push(ParagraphStyle {
+        id: "body-special".into(),
+        name: "Body & Copy".into(),
+        font_family: "Liberation Serif".into(),
+        font_size_pt: 11.,
+        line_height: 1.35,
+        letter_spacing_pt: 0.22,
+        alignment: "justify".into(),
+        snap_to_baseline: true,
+        ..Default::default()
+    });
+    let CanvasElement::Text(frame) = state.spreads[0]
+        .elements
+        .iter_mut()
+        .find(|e| e.id() == id)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let mut content = plain_story(text, Some("body-special"));
+    content.paragraphs[0].formatting =
+        Some(serde_json::json!({"alignment":"right","snapToBaseline":false}));
+    content.paragraphs[2].runs = vec![
+        StoryRun {
+            text: "red".into(),
+            bold: Some(true),
+            color: Some("#ff0000".into()),
+            ..Default::default()
+        },
+        StoryRun {
+            text: " & black <red>".into(),
+            italic: Some(true),
+            underline: Some(true),
+            ..Default::default()
+        },
+    ];
+    frame.text_content = Some(content.clone());
+    frame.story_content = Some(content);
+    let bytes = recto_export::export_document_to_idml_bytes(state).unwrap();
+    let project = recto_importers::parse_idml_package(&bytes).unwrap();
+    let grid = &project.settings.baseline_grid;
+    assert!(grid.enabled && !project.show_baseline_grid);
+    assert!((grid.increment_pt - 13.5).abs() < 1e-6);
+    assert!((grid.start_mm - 7.).abs() < 1e-6);
+    let CanvasElement::Text(frame) = &project.spreads[0].elements[0] else {
+        panic!()
+    };
+    assert_eq!(frame.text, text);
+    assert!(frame.grep_styles.is_none());
+    let paras = &frame.story_content.as_ref().unwrap().paragraphs;
+    assert_eq!(paras.len(), 3);
+    let header = resolve_paragraph_style(&paras[0], &project.paragraph_styles);
+    assert_eq!(header.alignment.as_deref(), Some("right"));
+    assert_eq!(header.snap_to_baseline, Some(false));
+    let body = resolve_paragraph_style(&paras[2], &project.paragraph_styles);
+    assert_eq!(body.alignment.as_deref(), Some("justify"));
+    assert_eq!(body.snap_to_baseline, Some(true));
+    assert_eq!(body.letter_spacing_pt, Some(0.22));
+    assert!((body.line_height.unwrap() - 1.35).abs() < 1e-6);
+    let runs = &paras[2].runs;
+    assert_eq!(runs.len(), 2);
+    assert!(
+        paras[2].formatting.is_none(),
+        "Named paragraph style must remain editable"
+    );
+    assert!(
+        runs[1].color.is_none(),
+        "Inherited color should not be a local override"
+    );
+    let a = resolve_run_style(frame, &body, &runs[0], &[]);
+    let b = resolve_run_style(frame, &body, &runs[1], &[]);
+    assert!(a.bold && !a.italic);
+    assert!(!b.bold && b.italic && b.underline);
+    assert_eq!(a.color.to_ascii_lowercase(), "#ff0000");
+    assert_eq!(b.color, "#000000");
+}

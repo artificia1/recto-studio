@@ -213,9 +213,99 @@ fn idml_style_inheritance_and_cycles_do_not_hang() {
         &initial_editorial_state()
     )
     .is_ok());
-    assert!(project
-        .paragraph_styles
-        .iter()
-        .any(|s| s.name == "Heading/Review"));
+    let get = |name: &str| {
+        project
+            .paragraph_styles
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap()
+    };
+    let heading = get("Heading/Review");
+    assert_eq!(heading.font_family, "Open Sans");
+    assert_eq!(heading.line_height, 1.5);
+    assert_eq!(heading.alignment, "center");
+    assert_eq!(heading.based_on_id.as_ref(), Some(&get("Middle").id));
+    assert_eq!(get("Cycle A").based_on_id, None);
+    assert_eq!(get("Cycle B").based_on_id, None);
+    assert_eq!(get("Cycle B").alignment, "right");
     assert_eq!(project.spreads[0].pages.len(), 2);
+}
+
+#[test]
+fn idml_typography_survives_import_and_project_validation() {
+    let styles = br#"<Styles>
+        <ParagraphStyle Self="ParagraphStyle/Title" Name="Title" BasedOn="$ID/NormalParagraphStyle"
+                        PointSize="20" Leading="Auto" AutoLeading="135" GridAlignment="None"
+                        Tracking="-25" FontStyle="Regular" Justification="CenterAlign"/>
+        <ParagraphStyle Self="ParagraphStyle/$ID/NormalParagraphStyle" Name="$ID/NormalParagraphStyle"
+                        PointSize="12" GridAlignment="AlignBaseLine">
+            <Properties><BasedOn type="object">$ID/[No paragraph style]</BasedOn></Properties>
+        </ParagraphStyle>
+        <ParagraphStyle Self="ParagraphStyle/$ID/[No paragraph style]" Name="$ID/[No paragraph style]"
+                        FontStyle="Bold Italic" Tracking="50">
+            <Properties><AppliedFont type="string">Literata</AppliedFont>
+                <Leading type="enumeration">Auto</Leading></Properties>
+        </ParagraphStyle>
+    </Styles>"#;
+    let prefs = br#"<Preferences>
+        <GridPreference BaselineStart="9" BaselineDivision="14.4" BaselineGridRelativeOption="TopOfMargin" BaselineShown="false"/>
+        <MarginPreference Top="36"/>
+    </Preferences>"#;
+    let story = br#"<Story Self="s">
+        <ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Title">
+            <CharacterStyleRange><Content>Page <?ACE 18?></Content><Br/></CharacterStyleRange>
+        </ParagraphStyleRange>
+        <ParagraphStyleRange AppliedParagraphStyle="$ID/NormalParagraphStyle">
+            <CharacterStyleRange><Content>Body</Content><Br/><Br/><Content>Next</Content></CharacterStyleRange>
+        </ParagraphStyleRange>
+    </Story>"#;
+    let spread = br#"<Spread Self="sp"><Page Self="p" GeometricBounds="0 0 648 432"/><TextFrame Self="t" ParentStory="s" GeometricBounds="0 0 200 400"/></Spread>"#;
+    let package = build_zip(&[
+        ("Resources/Styles.xml", styles),
+        ("Resources/Preferences.xml", prefs),
+        ("Stories/Story_1.xml", story),
+        ("Spreads/Spread_1.xml", spread),
+    ]);
+    let state = parse_idml_package(&package).unwrap();
+    let project = validate_project_value(
+        serde_json::to_value(state).unwrap(),
+        &initial_editorial_state(),
+    )
+    .unwrap();
+    assert_eq!(
+        project.settings.preset,
+        recto_core::model::types::PagePreset::BookTrade6x9
+    );
+    let grid = &project.settings.baseline_grid;
+    assert!((grid.increment_pt - 14.4).abs() < 1e-8);
+    assert!((grid.start_mm - 45. * 25.4 / 72.).abs() < 1e-6);
+    assert!(grid.enabled);
+    assert!(!project.show_baseline_grid);
+    let CanvasElement::Text(frame) = &project.spreads[0].elements[0] else {
+        panic!()
+    };
+    assert_eq!(frame.text, "Page {{page}}\nBody\n\nNext");
+    assert_eq!(frame.font_family, "Literata");
+    assert_eq!(frame.font_size_pt, 20.);
+    assert_eq!(frame.alignment, "center");
+    let paras = &frame.story_content.as_ref().unwrap().paragraphs;
+    let style = |i: usize| {
+        project
+            .paragraph_styles
+            .iter()
+            .find(|s| Some(&s.id) == paras[i].style_id.as_ref())
+            .unwrap()
+    };
+    let title = style(0);
+    assert_eq!(title.line_height, 1.35);
+    assert_eq!(title.letter_spacing_pt, -0.5);
+    assert!(!title.snap_to_baseline);
+    assert_eq!((title.bold, title.italic), (Some(false), Some(false)));
+    let body = style(1);
+    assert_eq!(body.name, "[Basic Paragraph]");
+    assert_eq!(body.font_family, "Literata");
+    assert_eq!(body.line_height, 1.2);
+    assert_eq!(body.letter_spacing_pt, 0.6);
+    assert!(body.snap_to_baseline);
+    assert_eq!((body.bold, body.italic), (Some(true), Some(true)));
 }
