@@ -12,6 +12,14 @@ Use `--release` on **both** revisions for release decisions. The fixture diagnos
 
 For a same-machine comparison, copy the test file into the older checkout's `crates/recto-app/tests/` directory if necessary. Keep hardware, toolchain, fonts, power mode and build profile fixed. Repeat after other builds finish. Use the [Rust development plan](RUST_ROADMAP.md) for follow-up profiling and proposed budgets.
 
+## Text continuity during zoom
+
+Run `cargo test --locked -p recto-app --lib gpu_canvas::tests::zoom_` to exercise rapid scale changes and a frame with no time left to prepare glyphs. The tests check that words keep their document positions, that visible text still produces vertices, and that a large zoom gets a sharper rendering once input stops.
+
+During wheel or pinch zoom, the canvas scales the last complete spread while it still covers the viewport. When zooming reveals more of the page, the renderer can draw new lines while scaling previously prepared ones. After 120 ms without zoom input, the usual resolution limits apply again. Each line keeps at most one earlier rendering until its replacement is ready. A font atlas reset or a change in display pixel density still requires fresh glyphs.
+
+For a visual check, zoom in and out quickly on a text-heavy page, reverse direction halfway through and pan to expose another column. Previously visible words should stay in place on the page. A brief change in sharpness is expected after a large zoom.
+
 ## Linux development measurements · 18 December 2026
 
 The final comparison ran the branch, [1.6.2](https://github.com/artificia1/recto-studio/commit/0621f2d), then the branch again on an Intel Pentium B980 at 2.40 GHz. All three runs used the same files and an unoptimized Rust test build. The two branch medians are shown as a range. Times are in milliseconds. No builds or other test jobs were running during the comparison.

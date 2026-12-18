@@ -32,6 +32,7 @@ use crate::theme_icons::{parse_color32, pasteboard_color, ACCENT_BLEED, ACCENT_M
 const PT_TO_MM: f64 = 25.4 / 72.0;
 const CANVAS_OVERSCAN: f32 = 256.0;
 const MAX_CACHED_ZOOM_SCALE: f32 = 1.5;
+const ZOOM_SETTLE: std::time::Duration = std::time::Duration::from_millis(120);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResizeHandle {
@@ -93,6 +94,55 @@ struct PreparedText {
 struct PreparedLine {
     segments: Vec<PreparedText>,
     next_segment: usize,
+    scale: f32,
+    // Retain at most one earlier rendition while the replacement is built.
+    previous: Option<Box<PreviousLine>>,
+}
+
+struct PreviousLine {
+    scale: f32,
+    segments: Vec<PreparedText>,
+    next_segment: usize,
+}
+
+impl PreparedLine {
+    fn start_scale(&mut self, scale: f32) {
+        if self.scale == scale {
+            return;
+        }
+        if self.previous.as_ref().is_some_and(|old| old.scale == scale) {
+            let old = self.previous.take().expect("matched previous scale");
+            self.scale = old.scale;
+            self.segments = old.segments;
+            self.next_segment = old.next_segment;
+            return;
+        }
+        // A second zoom may interrupt a partially prepared line. Never
+        // replace the last readable copy with a shorter prefix.
+        if !self.segments.is_empty()
+            && self
+                .previous
+                .as_ref()
+                .is_none_or(|old| old.next_segment < self.next_segment)
+        {
+            self.previous = Some(Box::new(PreviousLine {
+                scale: self.scale,
+                segments: std::mem::take(&mut self.segments),
+                next_segment: self.next_segment,
+            }));
+        } else {
+            self.segments.clear();
+        }
+        self.next_segment = 0;
+        self.scale = scale;
+    }
+
+    fn visible(&self) -> (f32, &[PreparedText]) {
+        match &self.previous {
+            Some(old) => (old.scale, &old.segments),
+            None => (self.scale, &self.segments),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -139,7 +189,7 @@ struct CachedStory {
     line_font_sizes: Vec<f64>,
     max_line_font_size: f64,
     line_runs: Vec<std::ops::Range<usize>>,
-    paint_scale: Option<(u32, u32)>,
+    pixels_per_point: Option<f32>,
     text: HashMap<usize, PreparedLine>,
     notes: Vec<StoryLine>,
 }
@@ -162,7 +212,7 @@ impl CachedStory {
             line_runs: vertical_line_runs(&comp.lines),
             comp,
             line_font_sizes,
-            paint_scale: None,
+            pixels_per_point: None,
             text: HashMap::new(),
             notes,
         }
@@ -747,6 +797,9 @@ pub struct GpuRenderCache {
     translated_frame: Option<TranslatedFrame>,
     ruler_meshes: Option<RulerMeshes>,
     text_prep_pending: bool,
+    refining_text: bool,
+    zoom_until: f64,
+    zoom_active: bool,
     text_prep_deadline: Option<std::time::Instant>,
     idle_text_prep: bool,
     text_viewport: Option<Rect>,
@@ -1864,7 +1917,17 @@ pub fn paint_spread_gpu(
     cache.receive_artwork(ctx, epoch.2);
     cache.receive_story();
     cache.text_prep_pending = false;
+    cache.refining_text = false;
     cache.text_prep_deadline = None;
+    let (now, zoom_input) = ctx.input(|i| (i.time, i.zoom_delta() != 1.0));
+    if zoom_input {
+        cache.zoom_until = now + ZOOM_SETTLE.as_secs_f64();
+    }
+    cache.zoom_active = motion == CanvasMotion::Idle && now < cache.zoom_until;
+    if cache.zoom_active {
+        // An intervening paint (e.g. pointer motion) consumes egui's timer.
+        ctx.request_repaint_after_secs((cache.zoom_until - now) as f32);
+    }
     cache.text_viewport = Some(canvas_content_rect(canvas_rect).intersect(painter.clip_rect()));
     cache.idle_text_prep = motion == CanvasMotion::Idle
         && !ctx.input(|input| {
@@ -2033,10 +2096,12 @@ pub fn paint_spread_gpu(
                 return None;
             }
             let transform = view.transform_from(&cached.view);
-            // Scale the existing glyph meshes while their resolution is usable.
-            // Re-record only at a substantial scale change or on newly exposed artwork.
+            // During a pinch or wheel gesture, transform the whole spread
+            // even across resolution thresholds. Never stretch uncovered
+            // regions or reuse an edited, incomplete or split spread.
+            let gesture = cache.zoom_active && cached.complete && live_element.is_none();
             if transform.scaling != 1.0
-                && (motion != CanvasMotion::Idle || !view.reusable_zoom(&cached.view))
+                && (motion != CanvasMotion::Idle || (!gesture && !view.reusable_zoom(&cached.view)))
             {
                 return None;
             }
@@ -2101,7 +2166,7 @@ pub fn paint_spread_gpu(
                 contains_all_artwork,
             });
         }
-        let stationary_text_pending = cache.text_prep_pending;
+        let stationary_text_pending = cache.text_prep_pending || cache.refining_text;
         let transform = cached_transform.unwrap_or(egui::emath::TSTransform::IDENTITY);
         if let Some(cached) = &cache.canvas_meshes {
             paint_transformed_cached_meshes(painter, canvas_rect, &cached.meshes, transform);
@@ -2202,7 +2267,7 @@ pub fn paint_spread_gpu(
     );
     paint_ruler_cursor(painter, canvas_rect, mouse_pos, accent);
     trace("rulers");
-    if cache.text_prep_pending {
+    if cache.text_prep_pending || (cache.refining_text && !cache.zoom_active) {
         ctx.request_repaint();
     }
 }
@@ -3228,7 +3293,19 @@ fn prepare_line_glyphs(
     baseline: f32,
     px_per_mm: f32,
     deadline: Option<std::time::Instant>,
+    zoom_active: bool,
 ) {
+    // Newly exposed lines still need glyphs. Spend the budget on those
+    // before sharpening lines that are already readable during a gesture.
+    if zoom_active
+        && (prepared.previous.is_some()
+            || (prepared.scale != px_per_mm
+                && prepared.next_segment == line.segments.len()
+                && prepared.scale > 0.))
+    {
+        return;
+    }
+    prepared.start_scale(px_per_mm);
     if prepared.next_segment < line.segments.len()
         && deadline.is_none_or(|deadline| std::time::Instant::now() < deadline)
     {
@@ -3288,6 +3365,9 @@ fn prepare_line_glyphs(
             }
         });
     }
+    if prepared.next_segment == line.segments.len() {
+        prepared.previous = None;
+    }
 }
 
 fn paint_text_content(
@@ -3325,13 +3405,10 @@ fn paint_text_content(
         return false;
     };
     let shared_glyphs = &mut cache.shared_glyphs;
-    let paint_scale = (
-        px_per_mm.to_bits(),
-        painter.ctx().pixels_per_point().to_bits(),
-    );
-    if story.paint_scale != Some(paint_scale) {
+    let pixels_per_point = painter.ctx().pixels_per_point();
+    if story.pixels_per_point != Some(pixels_per_point) {
         story.text.clear();
-        story.paint_scale = Some(paint_scale);
+        story.pixels_per_point = Some(pixels_per_point);
     }
     let clipped = painter.with_clip_rect(visible);
     let opacity = t.opacity.clamp(0.0, 1.0) as f32;
@@ -3370,6 +3447,8 @@ fn paint_text_content(
         }
     }
     let mut pending = false;
+    let mut refining = false;
+    let mut scaled_ranges = Vec::new();
     let max_padding = text_line_padding(story.max_line_font_size, px_per_mm);
     let visible_indices = story
         .line_runs
@@ -3423,6 +3502,7 @@ fn paint_text_content(
                         baseline,
                         px_per_mm,
                         deadline,
+                        cache.zoom_active,
                     );
                 }
             }
@@ -3443,13 +3523,22 @@ fn paint_text_content(
             baseline,
             px_per_mm,
             deadline,
+            cache.zoom_active,
         );
-        pending |= prepared.next_segment != line.segments.len();
-        for segment in &prepared.segments {
+        let (source_scale, segments) = prepared.visible();
+        let ratio = px_per_mm / source_scale;
+        let start = shapes.len();
+        let transform = egui::emath::TSTransform::new(tl.to_vec2() * (1. - ratio), ratio);
+        let source_clip = transform.inverse() * visible;
+        if ratio != 1. || prepared.previous.is_some() {
+            refining = true;
+        }
+        pending |= prepared.previous.is_none() && prepared.next_segment != line.segments.len();
+        for segment in segments {
             let pos = tl + segment.pos;
             if !Rect::from_min_size(pos, segment.galley.size())
                 .expand(2.0)
-                .intersects(visible)
+                .intersects(source_clip)
             {
                 continue;
             }
@@ -3472,8 +3561,33 @@ fn paint_text_content(
                 ));
             }
         }
+        if ratio != 1. && start != shapes.len() {
+            scaled_ranges.push((start..shapes.len(), transform));
+        }
     }
-    clipped.extend(shapes);
+    if scaled_ranges.is_empty() {
+        clipped.extend(shapes);
+    } else {
+        // Scale only the older lines, including their underlines, about
+        // the frame origin. Transform after tessellation to reuse glyphs
+        // without copying galleys. Preserve z-order and the frame clip.
+        painter.ctx().graphics_mut(|layers| {
+            let list = layers.entry(painter.layer_id());
+            let mut shapes = shapes.into_iter();
+            let mut cursor = 0;
+            for (range, transform) in scaled_ranges {
+                list.extend(visible, shapes.by_ref().take(range.start - cursor));
+                let start = list.next_idx();
+                list.extend(
+                    transform.inverse() * visible,
+                    shapes.by_ref().take(range.len()),
+                );
+                list.transform_after_rounding_range(start, list.next_idx(), transform);
+                cursor = range.end;
+            }
+            list.extend(visible, shapes);
+        });
+    }
 
     if overset {
         let sz = (3.8 * px_per_mm).clamp(8.0, 14.0);
@@ -3491,7 +3605,8 @@ fn paint_text_content(
         );
     }
     cache.text_prep_pending |= pending;
-    !pending
+    cache.refining_text |= refining;
+    !pending && !refining
 }
 
 fn paint_selection_and_guides(
@@ -4449,6 +4564,143 @@ mod tests {
         output.textures_delta.clear();
         assert_eq!(cache.pending_proofs.len(), 1);
         assert_eq!(cache.proof_message(&session), None);
+    }
+
+    #[test]
+    fn zoom_keeps_visible_text_even_when_no_glyph_budget_remains() {
+        let ctx = egui::Context::default();
+        let mut session = StudioSession::default();
+        let id = session
+            .add_text_frame(0., 0., 110., 60., "Keep this text on screen.")
+            .unwrap();
+        let Some(CanvasElement::Text(frame)) = session.active_frame(&id) else {
+            panic!()
+        };
+        let mut cache = GpuRenderCache::default();
+        let origin = Pos2::new(57., 43.);
+        let paint = |cache: &mut GpuRenderCache, scale: f32, expired: bool| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let bounds = Rect::from_min_size(origin, Vec2::new(110., 60.) * scale);
+                cache.text_prep_deadline = expired.then(std::time::Instant::now);
+                paint_text_content(
+                    &ui.painter_at(bounds),
+                    frame,
+                    bounds,
+                    scale,
+                    &session,
+                    cache,
+                    false,
+                );
+            });
+            out.textures_delta.clear();
+            let mut words = Vec::new();
+            for shape in &out.shapes {
+                if let egui::Shape::Text(t) = &shape.shape {
+                    let pos = shape.transform_after_tessellation * t.pos;
+                    words.push((t.galley.text().to_string(), (pos - origin) / scale));
+                }
+            }
+            let meshes = ctx.tessellate(out.shapes, out.pixels_per_point);
+            let vertices: usize = meshes
+                .iter()
+                .map(|m| match &m.primitive {
+                    egui::epaint::Primitive::Mesh(m) => m.vertices.len(),
+                    _ => 0,
+                })
+                .sum();
+            (words, vertices)
+        };
+        let (original, vertices) = paint(&mut cache, 2., false);
+        assert!(original.len() > 1 && vertices > 0);
+        cache.start_story_worker(&ctx);
+        for scale in [4.5, 1.25, 5., 2., 3.5] {
+            let (words, count) = paint(&mut cache, scale, true);
+            assert_eq!(words.len(), original.len(), "text disappeared at {scale}");
+            assert_eq!(count, vertices);
+            for ((word, pos), (expected, source)) in words.iter().zip(&original) {
+                assert_eq!(word, expected);
+                assert!((*pos - *source).length() < 0.001);
+            }
+        }
+        assert!(cache.refining_text);
+        assert!(!cache.preparing_text());
+        cache.refining_text = false;
+        let (sharp, _) = paint(&mut cache, 3.5, false);
+        assert!(!cache.refining_text);
+        assert!(cache.stories[&id]
+            .text
+            .values()
+            .all(|line| line.previous.is_none() && line.scale == 3.5));
+        assert_eq!(sharp.len(), original.len());
+        assert!(cache.story_worker.as_ref().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn zoom_gesture_reuses_the_spread_then_sharpens_at_rest() {
+        let mut session = StudioSession::default();
+        session.new_publication("Zoom", recto_core::model::types::PagePreset::A4, false);
+        let id = session
+            .add_text_frame(60., 110., 90., 60., "One two three four five.")
+            .unwrap();
+        let ctx = egui::Context::default();
+        let mut cache = GpuRenderCache::default();
+        let canvas = Rect::from_min_size(Pos2::ZERO, Vec2::new(1050., 780.));
+        let paint = |cache: &mut GpuRenderCache, session: &StudioSession, time, delta: f32| {
+            let input = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(canvas),
+                events: if delta == 1. {
+                    vec![]
+                } else {
+                    vec![egui::Event::Zoom(delta)]
+                },
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                paint_spread_gpu(
+                    &ui.painter_at(canvas),
+                    canvas,
+                    session,
+                    cache,
+                    session.active_spread().unwrap(),
+                    None,
+                    CanvasMotion::Idle,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+        };
+        paint(&mut cache, &session, 0., 1.);
+        paint(&mut cache, &session, 0.01, 1.);
+        let original = cache.canvas_meshes.as_ref().unwrap();
+        let mesh = Arc::clone(&original.meshes[0].mesh);
+        let galley = Arc::clone(&cache.stories[&id].text[&0].segments[0].galley);
+        let start = session.zoom;
+        for (time, scale) in [(0.02, 1.8), (0.05, 2.3), (0.08, 0.55), (0.10, 2.)] {
+            let delta = start * scale / session.zoom;
+            session.zoom = start * scale;
+            let shapes = paint(&mut cache, &session, time, delta);
+            assert!(shapes.iter().any(
+                |s| matches!(&s.shape,egui::Shape::Mesh(m) if Arc::ptr_eq(m,&mesh))
+                    && (s.transform_after_tessellation.scaling - scale).abs() < 1e-4
+            ));
+            assert!(Arc::ptr_eq(
+                &galley,
+                &cache.stories[&id].text[&0].segments[0].galley
+            ));
+        }
+        paint(&mut cache, &session, 0.15, 1.);
+        assert!(cache.zoom_active);
+        paint(&mut cache, &session, 0.30, 1.);
+        assert!(!cache.zoom_active);
+        assert_eq!(
+            cache.canvas_meshes.as_ref().unwrap().view.scale,
+            session.zoom
+        );
+        assert!(!Arc::ptr_eq(
+            &galley,
+            &cache.stories[&id].text[&0].segments[0].galley
+        ));
     }
 
     #[test]
