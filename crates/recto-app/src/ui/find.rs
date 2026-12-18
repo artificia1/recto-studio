@@ -1,17 +1,60 @@
 use super::{StudioApp, StudioSession};
-use crate::studio::Replacements;
-use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
+use crate::studio::{Replacements, Resume, SearchResults};
+use std::sync::{
+    mpsc::{sync_channel, Receiver, TryRecvError},
+    Arc,
+};
 
 enum Outcome {
-    Frames(Vec<(usize, String)>),
-    Replace(Replacements),
+    Found(SearchResults, Option<Resume>),
+    Replace(Replacements, Option<Resume>),
 }
 
-pub(super) struct Pending {
+enum Request {
+    Find(Option<Resume>),
+    Change(Option<usize>),
+}
+
+#[derive(Clone)]
+struct SearchKey {
     document: u64,
     revision: (u64, u64),
     fonts: u64,
+    query: String,
+    sensitive: bool,
+}
+
+impl SearchKey {
+    fn new(s: &StudioSession) -> Self {
+        Self {
+            document: s.document_generation,
+            revision: s.document_revision(),
+            fonts: s.fonts.generation(),
+            query: s.find_query.clone(),
+            sensitive: s.find_case_sensitive,
+        }
+    }
+
+    fn valid(&self, s: &StudioSession) -> bool {
+        self.document == s.document_generation
+            && self.revision == s.document_revision()
+            && self.fonts == s.fonts.generation()
+            && self.query == s.find_query
+            && self.sensitive == s.find_case_sensitive
+    }
+}
+
+pub(super) struct Pending {
+    key: SearchKey,
     result: Receiver<Result<Outcome, String>>,
+}
+
+pub(super) struct Preview {
+    key: SearchKey,
+    results: Arc<SearchResults>,
+    current: usize,
+    context: [String; 3],
+    spread: usize,
 }
 
 impl StudioApp {
@@ -25,134 +68,278 @@ impl StudioApp {
     }
 
     pub(super) fn search_controls(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(332.);
-        ui.add_enabled_ui(self.search.is_none(), |ui| {
-            egui::Grid::new("find-fields").show(ui, |ui| {
-                ui.label("Find");
-                ui.text_edit_singleline(&mut self.session.find_query);
-                ui.end_row();
-                ui.label("Change to");
-                ui.text_edit_singleline(&mut self.session.replace_text);
-                ui.end_row();
-            });
-            ui.checkbox(&mut self.session.find_case_sensitive, "Case sensitive");
-            ui.add_space(5.);
-            ui.add_enabled_ui(!self.session.find_query.is_empty(), |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Find next frame").on_hover_text("Cycle through matching text frames. A phrase split across two frames can only be found by Replace All.").clicked() {
-                        self.start_search(ui.ctx(), false);
-                    }
-                    if ui.button("Replace All").on_hover_text("Edit all unlocked stories in one undo step. Replacement uses the first character’s style.").clicked() {
-                        self.start_search(ui.ctx(), true);
+        use egui::Button;
+        ui.set_width(378.);
+        let busy = self.search.is_some();
+        let mut enter = false;
+        let mut changed = false;
+        ui.add_enabled_ui(!busy, |ui| {
+            egui::Grid::new("find-fields")
+                .num_columns(2)
+                .spacing([12., 8.])
+                .show(ui, |ui| {
+                    ui.label("Find");
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut self.session.find_query)
+                            .desired_width(282.)
+                            .hint_text("Search the publication"),
+                    );
+                    changed = field.changed();
+                    enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                    ui.label("Change to");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.session.replace_text)
+                            .desired_width(282.)
+                            .hint_text("Leave blank to delete"),
+                    );
+                    ui.end_row();
+                });
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .checkbox(&mut self.session.find_case_sensitive, "Case sensitive")
+                    .changed();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let can_find = !self.session.find_query.is_empty();
+                    if ui
+                        .add_enabled(can_find, Button::new("Find matches"))
+                        .clicked()
+                        || (can_find && enter)
+                    {
+                        self.start_search(ui.ctx(), Request::Find(None));
                     }
                 });
             });
         });
+        ui.separator();
+        if changed {
+            self.search_preview = None;
+            self.search_notice = None;
+        }
         if self.search.is_some() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Searching publication…");
+                ui.label("Checking publication…");
                 if ui.button("Cancel").clicked() {
                     self.search = None;
-                    self.session.status_message = "Search cancelled. No changes applied.".into();
+                    self.session.status_message = "Cancelled. No pending changes applied.".into();
+                    self.search_notice = Some(self.session.status_message.clone());
                 }
             });
+            return;
+        }
+        if self
+            .search_preview
+            .as_ref()
+            .is_some_and(|p| !p.key.valid(&self.session))
+        {
+            self.search_preview = None;
+        }
+        let Some(p) = self.search_preview.as_ref() else {
+            ui.weak("Find matches to review changes before applying them.");
+            if let Some(message) = &self.search_notice {
+                ui.add(egui::Label::new(message).wrap());
+            }
+            return;
+        };
+        let total = p.results.len();
+        let current = p.current;
+        let mut destination = None;
+        let mut action = None;
+        if total == 0 {
+            ui.label("No editable matches.");
         } else {
-            ui.add(egui::Label::new(&self.session.status_message).wrap());
+            ui.horizontal(|ui| {
+                ui.strong(format!("{} of {total}", current + 1));
+                ui.weak(format!("Spread {}", p.spread + 1));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(total > 1, Button::new("Next")).clicked() {
+                        destination = Some((current + 1) % total);
+                    }
+                    if ui.add_enabled(total > 1, Button::new("Previous")).clicked() {
+                        destination = Some((current + total - 1) % total);
+                    }
+                });
+            });
+            egui::Frame::group(ui.style())
+                .fill(ui.visuals().extreme_bg_color)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    let [before, matched, after] = &p.context;
+                    let mut job = egui::text::LayoutJob::default();
+                    for (text, highlight) in [(before, false), (matched, true), (after, false)] {
+                        let mut format = egui::TextFormat {
+                            font_id: egui::TextStyle::Body.resolve(ui.style()),
+                            color: ui.visuals().text_color(),
+                            ..Default::default()
+                        };
+                        if highlight {
+                            format.background = ui.visuals().selection.bg_fill;
+                            format.color = ui.visuals().selection.stroke.color;
+                        }
+                        job.append(text, 0., format);
+                    }
+                    ui.add(egui::Label::new(job).wrap());
+                });
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                let delete = self.session.replace_text.is_empty();
+                let change = if delete { "Delete match" } else { "Change" };
+                if ui.add_enabled(p.context[1] != self.session.replace_text, Button::new(change))
+                    .on_hover_text("Change this occurrence and advance to the next match.")
+                    .clicked()
+                {
+                    action = Some(Request::Change(Some(current)));
+                }
+                let label = if delete { "Delete all" } else { "Replace All" };
+                if ui.button(format!("{label} ({total})"))
+                    .on_hover_text("Apply all editable matches in one undo step. Changes inherit the first character’s style.")
+                    .clicked()
+                {
+                    action = Some(Request::Change(None));
+                }
+            });
+        }
+        let skipped = &p.results.skipped;
+        if !skipped.is_empty() {
+            ui.collapsing(format!("Skipped entries ({})", skipped.len()), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(108.)
+                    .show(ui, |ui| {
+                        for reason in skipped {
+                            ui.label(reason);
+                        }
+                    });
+            });
+        }
+        if let Some(n) = destination {
+            self.show_match(n);
+        }
+        if let Some(request) = action {
+            self.start_search(ui.ctx(), request);
         }
     }
 
-    fn start_search(&mut self, ctx: &egui::Context, replace: bool) {
+    fn show_match(&mut self, n: usize) {
+        let Some(p) = &mut self.search_preview else {
+            return;
+        };
+        if !p.key.valid(&self.session) || n >= p.results.len() || self.canvas_text_edit.is_some() {
+            return;
+        }
+        let (spread, id, context) = p.results.preview(&self.session.state, n);
+        p.current = n;
+        p.context = context;
+        p.spread = spread;
+        self.reveal_on_canvas(spread, Some(id));
+    }
+
+    fn start_search(&mut self, ctx: &egui::Context, request: Request) {
         self.finish_canvas_text_edit();
+        self.search_notice = None;
         if self.edit_in_progress() || self.search.is_some() {
             self.session.status_message = "Finish the current edit before searching.".into();
+            self.search_notice = Some(self.session.status_message.clone());
             return;
         }
         let session = &mut self.session;
+        let key = SearchKey::new(session);
+        let preview = self
+            .search_preview
+            .as_ref()
+            .filter(|p| p.key.valid(session))
+            .map(|p| Arc::clone(&p.results));
+        if matches!(request, Request::Change(_)) && preview.is_none() {
+            self.search_preview = None;
+            session.status_message = "Publication changed. Find matches again.".into();
+            self.search_notice = Some(session.status_message.clone());
+            return;
+        }
         let state = session.state.clone();
         let fonts = session.fonts.clone();
-        let generation = fonts.generation();
-        let query = session.find_query.clone();
         let replacement = session.replace_text.clone();
-        let sensitive = session.find_case_sensitive;
+        let worker_key = key.clone();
         let (send, result) = sync_channel(1);
         let ctx = ctx.clone();
         match std::thread::Builder::new()
             .name("recto-find".into())
             .spawn(move || {
                 crate::lower_background_thread_priority();
-                let outcome = if replace {
-                    StudioSession::plan_replacements(
-                        &state,
-                        &fonts,
-                        &query,
-                        &replacement,
-                        sensitive,
-                    )
-                    .map(Outcome::Replace)
-                } else {
-                    StudioSession::matching_frames(&state, &query, sensitive).map(Outcome::Frames)
+                let outcome = match request {
+                    Request::Find(cursor) => {
+                        SearchResults::scan(&state, &worker_key.query, worker_key.sensitive)
+                            .map(|results| Outcome::Found(results, cursor))
+                    }
+                    Request::Change(only) => {
+                        let results = preview.expect("validated search");
+                        results
+                            .plan(&state, &fonts, &replacement, only)
+                            .map(|changes| {
+                                Outcome::Replace(
+                                    changes,
+                                    only.map(|n| results.after_change(n, &replacement)),
+                                )
+                            })
+                    }
                 };
                 let _ = send.send(outcome);
                 ctx.request_repaint();
             }) {
             Ok(_) => {
-                self.search = Some(Pending {
-                    document: session.document_generation,
-                    revision: session.document_revision(),
-                    fonts: generation,
-                    result,
-                });
-                session.status_message = "Searching publication…".into();
+                self.search = Some(Pending { key, result });
+                session.status_message = "Checking publication…".into();
             }
-            Err(e) => session.status_message = format!("Could not start search: {e}"),
+            Err(e) => {
+                session.status_message = format!("Could not start search: {e}");
+                self.search_notice = Some(session.status_message.clone());
+            }
         }
     }
 
-    pub(super) fn finish_search(&mut self) {
+    pub(super) fn finish_search(&mut self, ctx: &egui::Context) {
         let Some(pending) = &self.search else { return };
         let outcome = match pending.result.try_recv() {
             Ok(value) => value,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => Err("Search stopped unexpectedly.".into()),
         };
-        let valid = pending.document == self.session.document_generation
-            && pending.revision == self.session.document_revision()
-            && pending.fonts == self.session.fonts.generation()
-            && !self.edit_in_progress();
-        self.search = None;
-        if !valid {
+        let key = self.search.take().unwrap().key;
+        self.search_preview = None;
+        if !key.valid(&self.session) || self.edit_in_progress() {
             self.session.status_message =
                 "Publication changed. Search again to use the latest edits.".into();
+            self.search_notice = Some(self.session.status_message.clone());
             return;
         }
         match outcome {
             Err(e) => self.session.status_message = e,
-            Ok(Outcome::Replace(changes)) => {
-                self.session.commit_replacements(changes);
+            Ok(Outcome::Replace(changes, cursor)) => {
+                if self.session.commit_replacements(changes) > 0 && cursor.is_some() {
+                    self.start_search(ctx, Request::Find(cursor));
+                }
             }
-            Ok(Outcome::Frames(frames)) if frames.is_empty() => {
-                self.session.status_message = "No matching frames.".into();
+            Ok(Outcome::Found(results, cursor)) => {
+                let current = cursor.map_or_else(
+                    || results.first_on_or_after(self.session.state.active_spread_index),
+                    |position| results.resume(position),
+                );
+                self.session.status_message = format!("Editable matches found: {}.", results.len());
+                self.search_preview = Some(Preview {
+                    key,
+                    results: Arc::new(results),
+                    current,
+                    context: Default::default(),
+                    spread: 0,
+                });
+                self.show_match(current);
             }
-            Ok(Outcome::Frames(frames)) => {
-                let active = self.session.state.active_spread_index;
-                let next = frames
-                    .iter()
-                    .position(|(si, id)| {
-                        *si == active && Some(id.as_str()) == self.session.first_selected_id()
-                    })
-                    .map(|i| (i + 1) % frames.len())
-                    .or_else(|| frames.iter().position(|(si, _)| *si >= active))
-                    .unwrap_or(0);
-                let (spread, id) = &frames[next];
-                self.reveal_on_canvas(*spread, Some(id.clone()));
-                self.session.status_message =
-                    format!("Matching frame {} of {}.", next + 1, frames.len());
-            }
+        }
+        if self.search.is_none() && self.search_preview.is_none() {
+            self.search_notice = Some(self.session.status_message.clone());
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,10 +348,69 @@ mod tests {
     fn wait(app: &mut StudioApp) {
         let start = std::time::Instant::now();
         while app.search.is_some() {
-            app.finish_search();
+            app.finish_search(&egui::Context::default());
             assert!(start.elapsed().as_secs() < 10);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn change_one_advances_past_the_inserted_word_and_undo_restores_the_original() {
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        app.session.new_publication("Test", PagePreset::A4, false);
+        let id = app
+            .session
+            .add_text_frame(10., 20., 120., 80., "İ echo ECHO echo")
+            .unwrap();
+        let before = app.session.state.clone();
+        app.session.find_query = "echo".into();
+        app.session.find_case_sensitive = false;
+        app.session.replace_text = "echoes".into();
+        app.start_search(&ctx, Request::Find(None));
+        wait(&mut app);
+        app.show_match(1);
+        let preview = app.search_preview.as_ref().unwrap();
+        assert_eq!(preview.context, ["İ echo ", "ECHO", " echo"]);
+        assert_eq!(preview.results.len(), 3);
+        app.start_search(&ctx, Request::Change(Some(1)));
+        wait(&mut app);
+        let Some(recto_core::model::types::CanvasElement::Text(t)) = app.session.active_frame(&id)
+        else {
+            panic!()
+        };
+        assert_eq!(t.text, "İ echo echoes echo");
+        let preview = app.search_preview.as_ref().unwrap();
+        assert_eq!(preview.current, 2);
+        assert_eq!(preview.context[0], "İ echo echoes ");
+        assert!(app.session.undo());
+        assert_eq!(app.session.state.spreads, before.spreads);
+        app.start_search(&ctx, Request::Change(Some(2)));
+        assert!(app.search.is_none());
+        assert!(app.search_preview.is_none());
+        assert_eq!(app.session.state.spreads, before.spreads);
+    }
+
+    #[test]
+    fn changing_query_or_case_prevents_editing_the_old_results() {
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        app.session.new_publication("Test", PagePreset::A4, false);
+        app.session
+            .add_text_frame(10., 20., 90., 40., "One one")
+            .unwrap();
+        let before = app.session.state.clone();
+        app.session.find_query = "one".into();
+        app.start_search(&ctx, Request::Find(None));
+        wait(&mut app);
+        app.session.find_case_sensitive = !app.session.find_case_sensitive;
+        app.start_search(&ctx, Request::Change(None));
+        assert!(app.search.is_none());
+        app.start_search(&ctx, Request::Find(None));
+        app.session.find_query = "two".into();
+        wait(&mut app);
+        assert!(app.search_preview.is_none());
+        assert_eq!(app.session.state.spreads, before.spreads);
     }
 
     #[test]
@@ -185,18 +431,20 @@ mod tests {
         app.session.find_case_sensitive = false;
         app.session.replace_text = "Heading".into();
         app.session.select_single(Some(&second));
-        for id in [first, second] {
-            app.start_search(&ctx, false);
-            wait(&mut app);
-            assert_eq!(app.session.first_selected_id(), Some(id.as_str()));
-        }
-        app.start_search(&ctx, true);
+        app.start_search(&ctx, Request::Find(None));
+        wait(&mut app);
+        assert_eq!(app.session.first_selected_id(), Some(second.as_str()));
+        app.show_match(0);
+        assert_eq!(app.session.first_selected_id(), Some(first.as_str()));
+        app.start_search(&ctx, Request::Change(None));
         app.session.add_page();
         let newer = app.session.state.clone();
         wait(&mut app);
         assert_eq!(app.session.state.spreads, newer.spreads);
         assert!(app.session.status_message.contains("changed"));
-        app.start_search(&ctx, true);
+        app.start_search(&ctx, Request::Find(None));
+        wait(&mut app);
+        app.start_search(&ctx, Request::Change(None));
         wait(&mut app);
         assert_eq!(app.session.status_message, "Replaced 2 matches.");
     }

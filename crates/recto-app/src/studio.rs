@@ -1,5 +1,5 @@
 mod find;
-pub(crate) use find::Replacements;
+pub(crate) use find::{Replacements, Resume, SearchResults};
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};

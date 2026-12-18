@@ -12,44 +12,337 @@ fn literal(query: &str, sensitive: bool) -> Result<Regex, String> {
         .map_err(|e| format!("Unable to search: {e}"))
 }
 
-// Apply all matches in one pass over each paragraph. Byte boundaries come
-// from the original UTF-8 string, even when case folding changes its length.
-// Keep the run that begins a match as its style donor and never replace a
-// note number, generated cross-reference or index anchor.
+type Frame = (usize, usize);
+type FrameIndex<'a> = HashMap<&'a str, (usize, usize, &'a TextElement)>;
+
+fn frame_index(state: &ProjectState) -> Result<FrameIndex<'_>, String> {
+    let mut index = HashMap::new();
+    for (si, spread) in state.spreads.iter().enumerate() {
+        for (ei, el) in spread.elements.iter().enumerate() {
+            if let CanvasElement::Text(t) = el {
+                if index.insert(t.id.as_str(), (si, ei, t.as_ref())).is_some() {
+                    return Err("Duplicate text frame IDs. No replacements were applied.".into());
+                }
+            }
+        }
+    }
+    Ok(index)
+}
+
+fn source(frame: &TextElement) -> std::borrow::Cow<'_, StoryContent> {
+    match frame.story_content.as_ref().or(frame.text_content.as_ref()) {
+        Some(story) => std::borrow::Cow::Borrowed(story),
+        None => std::borrow::Cow::Owned(recto_core::references::content_of(frame)),
+    }
+}
+
+fn text_frame(state: &ProjectState, (si, ei): Frame) -> &TextElement {
+    let CanvasElement::Text(frame) = &state.spreads[si].elements[ei] else {
+        unreachable!("search is bound to one document revision")
+    };
+    frame
+}
+
+fn paragraph_text(p: &StoryParagraph) -> String {
+    p.runs.iter().map(|r| r.text.as_str()).collect()
+}
+
+// Frame ranges use character offsets. Regex matches and edits use byte offsets
+// in the original paragraph, even when Unicode case folding changes length.
+struct Hit {
+    head: Frame,
+    paragraph: usize,
+    bytes: std::ops::Range<usize>,
+    frame: Frame,
+}
+
+#[derive(Default)]
+pub(crate) struct SearchResults {
+    hits: Vec<Hit>,
+    pub(crate) skipped: Vec<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Replacements {
+    single: Vec<(usize, usize, StoryContent)>,
+    linked: Vec<LinkedFrameUpdate>,
+    count: usize,
+    skipped: usize,
+}
+
+fn thread(
+    state: &ProjectState,
+    index: &FrameIndex<'_>,
+    head: &TextElement,
+    story: &StoryContent,
+) -> Result<Vec<(usize, Frame)>, String> {
+    let mut current = head;
+    let mut expected = 0;
+    let mut frames = Vec::new();
+    let linked = head.next_frame_id.is_some();
+    loop {
+        let (si, ei, _) = index[current.id.as_str()];
+        if !element_is_selectable(&state.spreads[si].elements[ei], &state.layers) {
+            return Err(format!("{} is locked or hidden", current.id));
+        }
+        if !linked {
+            return Ok(vec![(usize::MAX, (si, ei))]);
+        }
+        let Some(end) = current.story_end else {
+            return Err("incomplete story ranges".into());
+        };
+        if current.story_start != Some(expected) || end < expected {
+            return Err("inconsistent story ranges".into());
+        }
+        frames.push((end, (si, ei)));
+        let Some(next) = current.next_frame_id.as_deref() else {
+            if head.story_content.is_none()
+                || end != recto_layout::story_layout::StoryParagraphIndex::new(story).len()
+            {
+                return Err("incomplete story".into());
+            }
+            return Ok(frames);
+        };
+        let Some(&(_, _, frame)) = index.get(next) else {
+            return Err("missing linked frame".into());
+        };
+        if frame.prev_frame_id.as_deref() != Some(current.id.as_str()) {
+            return Err("inconsistent frame links".into());
+        }
+        expected = end;
+        current = frame;
+    }
+}
+
+pub(crate) type Resume = (Frame, usize, usize);
+
+impl SearchResults {
+    pub(crate) fn after_change(&self, n: usize, replacement: &str) -> Resume {
+        let hit = &self.hits[n];
+        (hit.head, hit.paragraph, hit.bytes.start + replacement.len())
+    }
+
+    pub(crate) fn resume(&self, cursor: Resume) -> usize {
+        self.hits
+            .partition_point(|h| (h.head, h.paragraph, h.bytes.start) < cursor)
+            % self.len().max(1)
+    }
+
+    pub(crate) fn scan(state: &ProjectState, query: &str, sensitive: bool) -> Result<Self, String> {
+        if query.contains(['\n', '\r']) {
+            return Err("Search within one paragraph at a time.".into());
+        }
+        let re = literal(query, sensitive)?;
+        let index = frame_index(state)?;
+        let mut results = Self::default();
+        // Always follow document order, never the randomized frame index order.
+        for (si, spread) in state.spreads.iter().enumerate() {
+            for (ei, el) in spread.elements.iter().enumerate() {
+                let CanvasElement::Text(head) = el else {
+                    continue;
+                };
+                if let Some(prev) = head.prev_frame_id.as_deref() {
+                    if index.get(prev).is_none_or(|(_, _, frame)| {
+                        frame.next_frame_id.as_deref() != Some(head.id.as_str())
+                    }) && re.is_match(&head.text)
+                    {
+                        results.skipped.push(format!(
+                            "Spread {} · {} · missing or inconsistent previous frame",
+                            si + 1,
+                            head.id
+                        ));
+                    }
+                    continue;
+                }
+                let story = source(head);
+                let frames = match thread(state, &index, head, &story) {
+                    Ok(frames) => frames,
+                    Err(reason) => {
+                        if story
+                            .paragraphs
+                            .iter()
+                            .any(|p| re.is_match(&paragraph_text(p)))
+                        {
+                            results.skipped.push(format!(
+                                "Spread {} · {} · {reason}",
+                                si + 1,
+                                head.id
+                            ));
+                        }
+                        continue;
+                    }
+                };
+                let mut protected_count = 0;
+                let mut offset = 0;
+                for (paragraph, p) in story.paragraphs.iter().enumerate() {
+                    let text = paragraph_text(p);
+                    let mut byte = 0;
+                    let mut anchors = p
+                        .runs
+                        .iter()
+                        .filter_map(|run| {
+                            let start = byte;
+                            byte += run.text.len();
+                            (run.note_id.is_some()
+                                || run.reference.is_some()
+                                || run.index_id.is_some())
+                            .then_some(start..byte)
+                        })
+                        .peekable();
+                    let mut last = 0;
+                    for m in re.find_iter(&text) {
+                        while anchors.next_if(|r| r.end <= m.start()).is_some() {}
+                        if anchors.peek().is_some_and(|r| r.start < m.end()) {
+                            protected_count += 1;
+                            continue;
+                        }
+                        offset += text[last..m.start()].chars().count();
+                        last = m.start();
+                        let slot = frames.partition_point(|(end, _)| *end <= offset);
+                        results.hits.push(Hit {
+                            head: (si, ei),
+                            paragraph,
+                            bytes: m.range(),
+                            frame: frames[slot].1,
+                        });
+                    }
+                    offset += text[last..].chars().count() + 1;
+                }
+                if protected_count > 0 {
+                    results.skipped.push(format!("Spread {} · {} · {protected_count} protected by notes, references or index entries",si+1,head.id));
+                }
+            }
+        }
+        Ok(results)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.hits.len()
+    }
+
+    pub(crate) fn first_on_or_after(&self, spread: usize) -> usize {
+        self.hits
+            .iter()
+            .position(|h| h.frame.0 >= spread)
+            .unwrap_or(0)
+    }
+
+    // Only allocate context for the selected occurrence. A book can contain
+    // tens of thousands of hits for a common word.
+    pub(crate) fn preview(&self, state: &ProjectState, n: usize) -> (usize, String, [String; 3]) {
+        let hit = &self.hits[n];
+        let frame = text_frame(state, hit.frame);
+        let story = source(text_frame(state, hit.head));
+        let text = paragraph_text(&story.paragraphs[hit.paragraph]);
+        let before = &text[..hit.bytes.start];
+        let after = &text[hit.bytes.end..];
+        let begin = before.char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+        let end = after.char_indices().nth(40).map_or(after.len(), |(i, _)| i);
+        (
+            hit.frame.0,
+            frame.id.clone(),
+            [
+                format!("{}{}", if begin > 0 { "…" } else { "" }, &before[begin..]),
+                text[hit.bytes.clone()].to_owned(),
+                format!(
+                    "{}{}",
+                    &after[..end],
+                    if end < after.len() { "…" } else { "" }
+                ),
+            ],
+        )
+    }
+
+    pub(crate) fn plan(
+        &self,
+        state: &ProjectState,
+        fonts: &FontManager,
+        replacement: &str,
+        only: Option<usize>,
+    ) -> Result<Replacements, String> {
+        if replacement.contains(['\n', '\r']) {
+            return Err("Change within one paragraph at a time.".into());
+        }
+        let hits = match only {
+            Some(n) => std::slice::from_ref(self.hits.get(n).ok_or("Select a match first.")?),
+            None => &self.hits[..],
+        };
+        let mut changes = Replacements {
+            skipped: if only.is_some() {
+                0
+            } else {
+                self.skipped.len()
+            },
+            ..Default::default()
+        };
+        let index = hits
+            .iter()
+            .any(|hit| text_frame(state, hit.head).next_frame_id.is_some())
+            .then(|| frame_index(state))
+            .transpose()?;
+        for group in hits.chunk_by(|a, b| a.head == b.head) {
+            let (si, ei) = group[0].head;
+            let head = text_frame(state, (si, ei));
+            let mut story = source(head);
+            let mut count = 0;
+            for matches in group.chunk_by(|a, b| a.paragraph == b.paragraph) {
+                let i = matches[0].paragraph;
+                if let Some((paragraph, n)) =
+                    replace_paragraph(&story.paragraphs[i], matches, replacement)
+                {
+                    story.to_mut().paragraphs[i] = paragraph;
+                    count += n;
+                }
+            }
+            if count == 0 {
+                continue;
+            }
+            if head.next_frame_id.is_some() {
+                let edit = StudioSession::reflow_changed_story(
+                    state,
+                    fonts,
+                    index.as_ref().expect("linked story index"),
+                    head,
+                    story.into_owned(),
+                    0,
+                    &head.id,
+                )?;
+                changes.linked.extend(edit.frames);
+            } else {
+                changes.single.push((si, ei, story.into_owned()));
+            }
+            changes.count += count;
+        }
+        Ok(changes)
+    }
+}
+
+// Walk the original runs once. A replacement inherits the style of its
+// first character, even when the selected phrase spans several runs.
 fn replace_paragraph(
     p: &StoryParagraph,
-    re: &Regex,
+    matches: &[Hit],
     replacement: &str,
 ) -> Option<(StoryParagraph, usize)> {
-    let text: String = p.runs.iter().map(|r| r.text.as_str()).collect();
-    let mut found = re.find_iter(&text).peekable();
+    let text = paragraph_text(p);
+    let mut found = matches
+        .iter()
+        .map(|h| &h.bytes)
+        .filter(|r| &text[(*r).clone()] != replacement)
+        .peekable();
     found.peek()?;
     let mut result = p.without_runs();
     let mut offset = 0;
     let mut count = 0;
     let mut skip_until = 0;
-    let mut protected = Vec::new();
-    for run in &p.runs {
-        let end = offset + run.text.len();
-        if run.note_id.is_some() || run.reference.is_some() || run.index_id.is_some() {
-            protected.push(offset..end);
-        }
-        offset = end;
-    }
-    offset = 0;
-    let mut protected = protected.into_iter().peekable();
     for run in &p.runs {
         let end = offset + run.text.len();
         let mut cursor = skip_until.max(offset).min(end);
         let mut new_text = String::new();
-        while let Some(m) = found.next_if(|m| m.start() < end) {
-            while protected.next_if(|r| r.end <= m.start()).is_some() {}
-            if protected.peek().is_some_and(|r| r.start < m.end()) || m.as_str() == replacement {
-                continue;
-            }
-            new_text.push_str(&text[cursor..m.start()]);
+        while let Some(m) = found.next_if(|m| m.start < end) {
+            new_text.push_str(&text[cursor..m.start]);
             new_text.push_str(replacement);
-            skip_until = m.end();
+            skip_until = m.end;
             cursor = skip_until.min(end);
             count += 1;
         }
@@ -62,133 +355,10 @@ fn replace_paragraph(
     if result.runs.is_empty() {
         result.runs.push(Default::default());
     }
-    (count > 0).then_some((result, count))
-}
-
-#[derive(Default)]
-pub(crate) struct Replacements {
-    single: Vec<(usize, usize, StoryContent)>,
-    linked: Vec<LinkedFrameUpdate>,
-    count: usize,
-    skipped: usize,
+    Some((result, count))
 }
 
 impl StudioSession {
-    pub(crate) fn matching_frames(
-        state: &ProjectState,
-        query: &str,
-        sensitive: bool,
-    ) -> Result<Vec<(usize, String)>, String> {
-        let re = literal(query, sensitive)?;
-        let mut matches = Vec::new();
-        for (si, spread) in state.spreads.iter().enumerate() {
-            for element in &spread.elements {
-                if let CanvasElement::Text(frame) = element {
-                    if element_is_selectable(element, &state.layers) && re.is_match(&frame.text) {
-                        matches.push((si, frame.id.clone()));
-                    }
-                }
-            }
-        }
-        Ok(matches)
-    }
-
-    pub(crate) fn plan_replacements(
-        state: &ProjectState,
-        fonts: &FontManager,
-        query: &str,
-        replacement: &str,
-        sensitive: bool,
-    ) -> Result<Replacements, String> {
-        if replacement.contains(['\n', '\r']) || query.contains(['\n', '\r']) {
-            return Err("Search within one paragraph at a time.".into());
-        }
-        let re = literal(query, sensitive)?;
-        let mut changes = Replacements::default();
-        let mut index = HashMap::new();
-        for (si, spread) in state.spreads.iter().enumerate() {
-            for (ei, el) in spread.elements.iter().enumerate() {
-                if let CanvasElement::Text(t) = el {
-                    if index.insert(t.id.as_str(), (si, ei, t.as_ref())).is_some() {
-                        return Err(
-                            "Duplicate text frame IDs. No replacements were applied.".into()
-                        );
-                    }
-                }
-            }
-        }
-        for &(si, ei, head) in index.values().filter(|(_, _, f)| f.prev_frame_id.is_none()) {
-            let plain;
-            let source = if let Some(s) = head.story_content.as_ref().or(head.text_content.as_ref())
-            {
-                s
-            } else {
-                if !re.is_match(head.raw_story_text.as_deref().unwrap_or(&head.text)) {
-                    continue;
-                }
-                plain = recto_core::references::content_of(head);
-                &plain
-            };
-            let mut changed = None;
-            let mut hits = 0;
-            for (i, p) in source.paragraphs.iter().enumerate() {
-                if let Some((paragraph, n)) = replace_paragraph(p, &re, replacement) {
-                    let story = changed.get_or_insert_with(|| source.clone());
-                    story.paragraphs[i] = paragraph;
-                    hits += n;
-                }
-            }
-            let Some(story) = changed else { continue };
-            if !element_is_selectable(&state.spreads[si].elements[ei], &state.layers) {
-                changes.skipped += 1;
-                continue;
-            }
-            if head.next_frame_id.is_some() {
-                // An imported thread may only have per-frame slices. Reflow
-                // only when the head actually owns the complete story.
-                let mut expected = 0;
-                let mut current = head;
-                let complete = loop {
-                    let Some(end) = current.story_end else {
-                        break false;
-                    };
-                    if current.story_start != Some(expected) || end < expected {
-                        break false;
-                    }
-                    let Some(next) = current.next_frame_id.as_deref() else {
-                        break head.story_content.is_some()
-                            && end
-                                == recto_layout::story_layout::StoryParagraphIndex::new(source)
-                                    .len();
-                    };
-                    let Some(&(_, _, frame)) = index.get(next) else {
-                        break false;
-                    };
-                    if frame.prev_frame_id.as_deref() != Some(current.id.as_str()) {
-                        break false;
-                    }
-                    expected = end;
-                    current = frame;
-                };
-                if !complete {
-                    changes.skipped += 1;
-                    continue;
-                }
-                let Ok(edit) =
-                    Self::reflow_changed_story(state, fonts, &index, head, story, 0, &head.id)
-                else {
-                    changes.skipped += 1;
-                    continue;
-                };
-                changes.linked.extend(edit.frames);
-            } else {
-                changes.single.push((si, ei, story));
-            }
-            changes.count += hits;
-        }
-        Ok(changes)
-    }
-
     pub(crate) fn commit_replacements(&mut self, changes: Replacements) -> usize {
         let mut message = match changes.count {
             0 => "No editable matches changed.".to_owned(),
@@ -197,7 +367,7 @@ impl StudioSession {
         };
         if changes.skipped > 0 {
             message.push_str(&format!(
-                " Skipped {} locked or incomplete stories.",
+                " Skipped {} locked, incomplete or protected entries.",
                 changes.skipped
             ));
         }
@@ -229,7 +399,8 @@ impl StudioSession {
         replacement: &str,
         case_sensitive: bool,
     ) -> usize {
-        match Self::plan_replacements(&self.state, &self.fonts, query, replacement, case_sensitive)
+        match SearchResults::scan(&self.state, query, case_sensitive)
+            .and_then(|hits| hits.plan(&self.state, &self.fonts, replacement, None))
         {
             Ok(changes) => self.commit_replacements(changes),
             Err(e) => {
@@ -269,7 +440,16 @@ mod tests {
             ],
             ..Default::default()
         };
-        let (p, n) = replace_paragraph(&paragraph, &literal("abcd", false).unwrap(), "$1").unwrap();
+        let mut session = StudioSession::default();
+        session.new_publication("Test", PagePreset::A4, false);
+        session.add_text_frame(10., 10., 80., 60., "").unwrap();
+        let CanvasElement::Text(t) = &mut session.state.spreads[0].elements[0] else {
+            panic!()
+        };
+        t.story_content.as_mut().unwrap().paragraphs[0] = paragraph.clone();
+        let hits = SearchResults::scan(&session.state, "abcd", false).unwrap();
+        assert_eq!(hits.skipped.len(), 1);
+        let (p, n) = replace_paragraph(&paragraph, &hits.hits, "$1").unwrap();
         assert_eq!(n, 2);
         assert_eq!(p.id, paragraph.id);
         assert_eq!(p.style_id, paragraph.style_id);
@@ -281,6 +461,54 @@ mod tests {
     }
 
     #[test]
+    fn a_match_across_a_frame_break_survives_reflow_and_reopening() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = StudioSession::new(Some(tmp.path().join("recovery")));
+        s.new_publication("Thread", PagePreset::A4, false);
+        let text = format!(
+            "İ intro. {}",
+            (0..55).map(|n| format!("word{n:02} ")).collect::<String>()
+        );
+        let head = s.add_text_frame(20., 30., 65., 18., &text).unwrap();
+        let tail = s.add_text_frame(100., 30., 85., 190., "").unwrap();
+        s.link_empty_text_frame(&head, &tail).unwrap();
+        let edge = text_frame(&s.state, (0, 0)).story_end.unwrap();
+        assert!(edge > 6 && edge + 6 < text.chars().count());
+        let phrase = text.chars().skip(edge - 6).take(12).collect::<String>();
+        let matches = SearchResults::scan(&s.state, &phrase, true).unwrap();
+        assert_eq!(matches.len(), 1);
+        let (_, id, preview) = matches.preview(&s.state, 0);
+        assert_eq!(id, head);
+        assert_eq!(preview[1], phrase);
+        let rest = text.chars().skip(edge).take(8).collect::<String>();
+        let later = SearchResults::scan(&s.state, &rest, true).unwrap();
+        assert_eq!(later.preview(&s.state, 0).1, tail);
+        let plan = matches
+            .plan(&s.state, &s.fonts, "revised", Some(0))
+            .unwrap();
+        assert_eq!(s.commit_replacements(plan), 1);
+        let path = tmp.path().join("thread.recto");
+        s.save_project_path(&path).unwrap();
+        s.open_project_path(&path).unwrap();
+        let first = text_frame(&s.state, (0, 0));
+        let last = text_frame(&s.state, (0, 1));
+        assert_eq!(
+            first.raw_story_text.as_ref().unwrap(),
+            &text.replacen(&phrase, "revised", 1)
+        );
+        assert_eq!(first.story_end, last.story_start);
+        assert_eq!(last.prev_frame_id.as_deref(), Some(head.as_str()));
+        assert_eq!(
+            SearchResults::scan(&s.state, "revised", true)
+                .unwrap()
+                .len(),
+            1
+        );
+        s.export_pdf_path(&tmp.path().join("thread.pdf"), "press")
+            .unwrap();
+    }
+
+    #[test]
     fn a_linked_story_is_reflowed_once_and_protected_as_a_unit() {
         let mut s = StudioSession::default();
         s.new_publication("Test", PagePreset::A4, false);
@@ -289,6 +517,10 @@ mod tests {
         let tail = s.add_text_frame(110., 40., 75., 21., "").unwrap();
         s.link_empty_text_frame(&head, &tail).unwrap();
         s.set_frame_lock(&tail, crate::canvas::FrameLock::Full);
+        let blocked = SearchResults::scan(&s.state, "original", false).unwrap();
+        assert_eq!(blocked.len(), 0);
+        assert_eq!(blocked.skipped.len(), 1);
+        assert!(blocked.skipped[0].contains(&tail));
         assert_eq!(s.find_and_replace("original", "edited", false), 0);
         assert!(s.status_message.contains("Skipped 1"));
         s.set_frame_lock(&tail, crate::canvas::FrameLock::Unlocked);

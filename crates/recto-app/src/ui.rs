@@ -513,6 +513,8 @@ pub struct StudioApp {
     font_import: Option<PendingFontImport>,
     footnote_draft: Option<(u64, String, String)>,
     search: Option<find::Pending>,
+    search_preview: Option<find::Preview>,
+    search_notice: Option<String>,
     linked_edit: Option<PendingLinkedEdit>,
     ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
@@ -591,6 +593,8 @@ impl StudioApp {
             font_import: None,
             footnote_draft: None,
             search: None,
+            search_preview: None,
+            search_notice: None,
             linked_edit: None,
             ui_context: None,
             project_save: None,
@@ -4982,6 +4986,14 @@ impl StudioApp {
                     .open(&mut open)
                     .resizable(false)
                     .show(ctx, |ui| self.search_controls(ui));
+                if !open {
+                    self.search_preview = None;
+                    self.search_notice = None;
+                    if self.search.take().is_some() {
+                        self.session.status_message =
+                            "Cancelled. No pending changes applied.".into();
+                    }
+                }
             }
             ModalDialog::QuickApply => {
                 egui::Window::new("Quick Apply")
@@ -5660,7 +5672,7 @@ impl StudioApp {
         }
         self.finish_project_save(&ctx);
         self.finish_linked_edit();
-        self.finish_search();
+        self.finish_search(&ctx);
         self.finish_project_load();
         self.finish_text_fit();
         self.finish_font_import();

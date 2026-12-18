@@ -64,7 +64,11 @@ Press **Ctrl+G** to search the **Document outline** by heading, page number or p
 
 Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
-Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Use **Ctrl+K** for Quick Apply. In **Find / Change** (**Ctrl+F**), cycle through matching frames or run **Replace All** across editable stories. Searches are literal and stay within paragraphs. A replacement spanning styles inherits the first matched character’s style. Linked stories reflow together and one undo reverses the batch.
+Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Use **Ctrl+K** for Quick Apply.
+
+Press **Ctrl+F** for **Find / Change**. Enter a phrase and press **Enter** or click **Find matches**. Use **Previous** and **Next** to review each occurrence in context, including phrases that cross a linked frame boundary. Expand **Skipped entries** to see why some text is protected.
+
+**Change** edits the highlighted occurrence and advances to the next one. **Replace All** applies the editable matches in one undo step. A blank replacement switches the actions to **Delete match** and **Delete all**. Searches are literal and stay within a paragraph. A replacement inherits the first matched character’s style. Linked stories reflow together. If the publication changes during a search, run the search again.
 
 In **Setup**, adjust the baseline grid spacing in points and its starting position in millimetres. Turn off **Show baseline guides** to hide the lines while keeping paragraph snapping active.
 

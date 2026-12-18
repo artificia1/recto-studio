@@ -9,7 +9,7 @@
 | Workflow | Change | How to check |
 | --- | --- | --- |
 | Familiar workspace | Restore the web toolbar, contextual strip, narrow tool rail, seven inspector tabs, Templates, overview, floating spread switcher and footer in native Rust | Compare the editor with [the last web implementation](https://github.com/artificia1/recto-studio/tree/7d26555) at 1280 × 720 and 960 × 600. Check the second action row at narrow widths. |
-| Edit text safely | Find next frame, literal Unicode search, style-aware Replace All, background reflow, revisions checked before applying the batch | Match across different character styles, include a locked continuation, undo and redo, then edit during a search. |
+| Edit text safely | Literal Unicode search, per-occurrence previews, single and batch changes, linked-story reflow and revision checks | Match across different character styles, include a locked continuation, undo and redo, then edit during a search. |
 | Keep chapters independent | Remap duplicate frame, page, spread and story IDs across chapters. Update text and table links, anchors, captions and chapter references. | Assemble two copies of the same linked template. Each continuation must point into its own chapter. |
 | IDML typography | Resolve paragraph inheritance, point and automatic leading, tracking, font styles, grid preferences, page markers and paragraph breaks. Export styled runs and paragraph assignments. | Run the IDML import and round-trip tests. Check that hiding baseline guides in Setup leaves snapping active. |
 | Render artwork and text | Resolve common Linux system fonts, respect generic bold and italic fallbacks, reuse available fonts for SVG text | Inspect the sample article, the pull quote and the SVG label. Test machines with no usable system faces too. |
@@ -23,8 +23,8 @@
 
 ### 1. Protect styled text and saved work
 
-- **Finish Find/Change.** The [story editor](crates/recto-app/src/studio/find.rs) now preserves paragraph IDs, character runs and protected anchors. Find next frame uses local text. Replace All handles a phrase across frames in one complete story. Next add a highlighted per-match preview, a single Change action, a count before applying, and a list of skipped frames.
-- **Prove round-trip integrity.** Combine a threaded chapter, bold and italic runs, a note, repeated words and a case-changing character such as İ. Check a match across a frame break through save/reopen and PDF output. Keep the current locked-story, undo, redo, stale-worker and zero-match tests.
+- **Find/Change review is implemented.** The [story editor](crates/recto-app/src/studio/find.rs) locates matches in each complete story. The [dialog](crates/recto-app/src/ui/find.rs) highlights the selected occurrence in context, selects its starting frame, lists skipped entries and supports Change and Replace All. Next, highlight the exact words on the canvas, including both halves of a match spanning two frames.
+- **Extend the round-trip checks.** A cross-frame replacement now runs through save, reopen, text and link assertions, and PDF export. Check the actual exported text and line positions with an independent PDF reader. Combine styled runs, notes and case-changing characters in one fixture.
 - **Protect replacement and recovery.** Extend discard/save checks to Open, import, recovery and close. Exercise a failed save, an interrupted write and edits during a background task. Keep the previous file recoverable and never report a newer edit as saved.
 
 ### 2. Make performance measurable on the two target machines
