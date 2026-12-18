@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | Familiar workspace | Restore the web toolbar, contextual strip, narrow tool rail, seven inspector tabs, Templates, overview, floating spread switcher and footer in native Rust | Compare the editor with [the last web implementation](https://github.com/artificia1/recto-studio/tree/7d26555) at 1280 × 720 and 960 × 600. Check the second action row at narrow widths. |
 | Edit text safely | Literal Unicode search, per-occurrence previews, single and batch changes, linked-story reflow and revision checks | Match across different character styles, include a locked continuation, undo and redo, then edit during a search. |
+| Reflow linked text | Reuse verified frames before an edit and stop at the first frame whose remaining styled text matches. Shift stored ranges after insertions or deletions. | Compare against full composition for early and late edits, notes, paragraph deletion, overset, undo and Find/Change. Run the [reflow diagnostic](PERFORMANCE.md#incremental-reflow). |
 | Keep chapters independent | Remap duplicate frame, page, spread and story IDs across chapters. Update text and table links, anchors, captions and chapter references. | Assemble two copies of the same linked template. Each continuation must point into its own chapter. |
 | IDML typography | Resolve paragraph inheritance, point and automatic leading, tracking, font styles, grid preferences, page markers and paragraph breaks. Export styled runs and paragraph assignments. | Run the IDML import and round-trip tests. Check that hiding baseline guides in Setup leaves snapping active. |
 | Render artwork and text | Resolve common Linux system fonts, respect generic bold and italic fallbacks, reuse available fonts for SVG text | Inspect the sample article, the pull quote and the SVG label. Test machines with no usable system faces too. |
@@ -30,7 +31,7 @@
 ### 2. Make performance measurable on the two target machines
 
 - Record release builds on Linux and Windows with fixed fonts and the same input files. Separate file read, validation, font activation, preflight, first usable frame, first fully composed spread and PDF export. Include peak resident memory and cold versus warm runs.
-- Run the existing drag, overview, resize and open diagnostics. Profile the slowest stage before changing cache sizes or adding workers. In particular, test repeated image decoding in PDF export and how far a late chapter edit propagates. Compare page counts, text and raster placements after every change.
+- Run the existing drag, overview, resize and open diagnostics. Profile the slowest stage before changing cache sizes or adding workers. Next isolate the cost of history snapshots and applying shifted ranges on the UI thread. Test repeated image decoding in PDF export separately. Compare page counts, text and raster placements after every change.
 - **Proposed targets** are a warm p95 CPU frame below 16.7 ms during navigation at 1366 × 768 and no more than 10% regression in median open time or peak memory on a fixed runner. Establish a repeatable baseline before enforcing either threshold. A CPU frame benchmark alone cannot establish 60 FPS.
 
 ### 3. Match imported typography on the page and in output

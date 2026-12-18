@@ -1016,6 +1016,12 @@ struct LinkedFrameUpdate {
     spread: usize,
     element: usize,
     range: std::ops::Range<usize>,
+    // A shifted continuation needs only new character offsets.
+    content: Option<LinkedFrameContent>,
+}
+
+#[cfg_attr(test, derive(PartialEq))]
+struct LinkedFrameContent {
     text: String,
     slice: recto_core::model::types::StoryContent,
     source: Option<(String, recto_core::model::types::StoryContent)>,
@@ -3671,21 +3677,19 @@ impl StudioSession {
         if last_char > original_index.len() {
             return Err("Invalid story range.".into());
         }
-        let reuse_before = if validated_head == Some(head.id.as_str()) {
-            original_index.reflow_lookbehind_start(first_char)
-        } else {
-            0
-        };
         edit.start = first_char;
         edit.end = last_char;
         let story = apply_story_edit(&original, edit);
+        let previous = (validated_head == Some(head.id.as_str())
+            && story.version == original.version)
+            .then_some(&original_index);
         Self::reflow_changed_story(
             state,
             fonts,
             &frame_index,
             head,
             story,
-            reuse_before,
+            previous,
             element_id,
         )
     }
@@ -3696,7 +3700,7 @@ impl StudioSession {
         frame_index: &HashMap<&str, (usize, usize, &TextElement)>,
         head: &TextElement,
         story: recto_core::model::types::StoryContent,
-        reuse_before: usize,
+        previous: Option<&recto_layout::story_layout::StoryParagraphIndex<'_>>,
         element_id: &str,
     ) -> Result<LinkedTextEdit, String> {
         let mut thread = Vec::new();
@@ -3719,70 +3723,57 @@ impl StudioSession {
             next = frame.next_frame_id.as_deref();
         }
         let paragraphs = recto_layout::story_layout::StoryParagraphIndex::new(&story);
-        let mut prefix_end = 0;
-        let mut prefix = Vec::new();
-        for frame in &thread {
-            let Some((start, end)) = frame.story_start.zip(frame.story_end) else {
-                break;
-            };
-            if start != prefix_end || end <= start || end >= reuse_before {
-                break;
-            }
-            prefix.push(start..end);
-            prefix_end = end;
-        }
-        let reused = prefix.len();
-        let layout = paragraphs.reflow_ranges_from(
-            prefix_end,
-            &thread[reused..],
+        let plan = paragraphs.reflow_edit(
+            previous,
+            &thread,
             &state.paragraph_styles,
             state.character_styles.as_deref().unwrap_or(&[]),
             fonts,
         );
-        let last_frame = thread.len().saturating_sub(1);
-        let story_end = paragraphs.len();
-        let mut frames: Vec<_> = prefix
-            .into_iter()
-            .chain(layout)
-            .zip(locations.iter().copied())
-            .enumerate()
-            .filter_map(|(index, (layout, (si, ei)))| {
-                if index != 0 && index < reused {
-                    return None;
-                }
-                // Keep the tail's unplaced text so overset stays editable and visible to preflight.
-                let end = if index == last_frame {
-                    story_end
-                } else {
-                    layout.end
-                };
+        let mut frames = Vec::new();
+        for (index, range) in plan.ranges.into_iter().enumerate() {
+            let frame = thread[index];
+            let (spread, element) = locations[index];
+            let content = if index == 0 || plan.recomposed.contains(&index) {
                 let slice = recto_core::model::types::StoryContent {
                     version: story.version,
-                    paragraphs: paragraphs.slice(layout.start, end),
+                    paragraphs: paragraphs.slice(range.start, range.end),
                 };
-                let frame = thread[index];
                 let text = story_text(&slice);
                 if index != 0
-                    && frame.story_start == Some(layout.start)
-                    && frame.story_end == Some(end)
                     && frame.text == text
                     && frame.text_content.as_ref() == Some(&slice)
                     && frame.story_content.as_ref() == Some(&slice)
                     && frame.raw_story_text.is_none()
                 {
-                    return None;
+                    None
+                } else {
+                    Some(LinkedFrameContent {
+                        text,
+                        slice,
+                        source: None,
+                    })
                 }
-                Some(LinkedFrameUpdate {
-                    spread: si,
-                    element: ei,
-                    range: layout.start..end,
-                    text,
-                    slice,
-                    source: None,
-                })
-            })
-            .collect();
-        if let Some(head) = frames.first_mut() {
+            } else {
+                None
+            };
+            if content.is_none()
+                && frame.story_start == Some(range.start)
+                && frame.story_end == Some(range.end)
+            {
+                continue;
+            }
+            frames.push(LinkedFrameUpdate {
+                spread,
+                element,
+                range,
+                content,
+            });
+        }
+        if let Some(head) = frames
+            .first_mut()
+            .and_then(|update| update.content.as_mut())
+        {
             head.source = Some((story_text(&story), story));
         }
         Ok(LinkedTextEdit {
@@ -3796,15 +3787,22 @@ impl StudioSession {
     fn install_linked_frames(&mut self, frames: Vec<LinkedFrameUpdate>) -> Vec<usize> {
         let mut changed = Vec::with_capacity(frames.len());
         for updated in frames {
-            changed.push(updated.spread);
             let CanvasElement::Text(frame) =
                 &mut self.state.spreads[updated.spread].elements[updated.element]
             else {
                 unreachable!("prepared linked text frame")
             };
-            frame.text = updated.text;
+            // Offsets still enter history, but only a changed slice (or a
+            // newly threaded frame) can change local rendering and preflight.
+            if updated.content.is_some() || frame.story_start.is_none() {
+                changed.push(updated.spread);
+            }
             frame.story_start = Some(updated.range.start);
             frame.story_end = Some(updated.range.end);
+            let Some(updated) = updated.content else {
+                continue;
+            };
+            frame.text = updated.text;
             frame.text_content = Some(updated.slice.clone());
             let (raw, content) = match updated.source {
                 Some((raw, story)) => (Some(raw), story),
@@ -4925,6 +4923,123 @@ mod history_tests {
         assert!(studio.validated_linked_head().is_none());
     }
 
+    fn linked_manuscript(lines: usize) -> StudioSession {
+        let mut studio = StudioSession::default();
+        let mut state = studio.state.clone();
+        state.spreads.clear();
+        let manuscript = plain_story(
+            &"A small paragraph in the manuscript.\n".repeat(lines),
+            None,
+        );
+        recto_layout::story_layout::paginate_manuscript(
+            &mut state,
+            &manuscript,
+            "Georgia",
+            &studio.fonts,
+            500,
+        )
+        .unwrap();
+        studio.replace_state(state, None, "Opened manuscript.");
+        studio
+    }
+
+    #[test]
+    fn incremental_reflow_shifts_ranges_and_keeps_undo_and_find_in_sync() {
+        let mut studio = linked_manuscript(320);
+        let before = studio.state.clone();
+        let last = before.spreads.len() - 1;
+        assert!(last > 3);
+        let CanvasElement::Text(head) = &before.spreads[0].elements[0] else {
+            panic!()
+        };
+        let CanvasElement::Text(old_tail) = &before.spreads[last].elements[0] else {
+            panic!()
+        };
+        let next = head.text.replacen("small", "smaller", 1);
+        let prepare = |validated| {
+            StudioSession::prepare_linked_text_edit(
+                &studio.state,
+                &studio.fonts,
+                &head.id,
+                &next,
+                validated,
+            )
+            .unwrap()
+        };
+        let full = prepare(None);
+        let update = prepare(Some(&head.id));
+        assert!(full == update);
+        assert_eq!(update.frames.len(), before.spreads.len());
+        assert!(update
+            .frames
+            .iter()
+            .skip(1)
+            .all(|frame| frame.content.is_none()));
+        studio.state.active_spread_index = last;
+        studio.apply_linked_text_edit(update);
+        let CanvasElement::Text(tail) = &studio.state.spreads[last].elements[0] else {
+            panic!()
+        };
+        assert_eq!(tail.text_content, old_tail.text_content);
+        assert_eq!(tail.story_start, old_tail.story_start.map(|n| n + 2));
+        assert_eq!(tail.story_end, old_tail.story_end.map(|n| n + 2));
+        assert_eq!(
+            studio.preserved_spread_layout,
+            Some((studio.layout_revision, last))
+        );
+        let after = studio.state.clone();
+        assert_eq!(studio.find_and_replace("smaller", "small", true), 1);
+        assert_eq!(studio.validated_linked_head(), Some(head.id.as_str()));
+        let CanvasElement::Text(restored) = &studio.state.spreads[last].elements[0] else {
+            panic!()
+        };
+        assert_eq!(restored, old_tail);
+        assert!(studio.undo());
+        assert_eq!(studio.state.spreads, after.spreads);
+        assert!(studio.undo());
+        assert_eq!(studio.state.spreads, before.spreads);
+        assert!(studio.redo());
+        assert_eq!(studio.state.spreads, after.spreads);
+    }
+
+    #[test]
+    #[ignore = "same-machine diagnostic for repeated edits at the start of a book"]
+    fn report_incremental_reflow() {
+        let studio = linked_manuscript(4000);
+        let CanvasElement::Text(head) = &studio.state.spreads[0].elements[0] else {
+            panic!()
+        };
+        let next = head.text.replacen("small", "smaller", 1);
+        let prepare = |validated| {
+            StudioSession::prepare_linked_text_edit(
+                &studio.state,
+                &studio.fonts,
+                &head.id,
+                &next,
+                validated,
+            )
+            .unwrap()
+        };
+        let mut samples = [Vec::new(), Vec::new()];
+        for round in 0..6 {
+            let mut results = [None, None];
+            for mode in [round % 2, 1 - round % 2] {
+                let start = std::time::Instant::now();
+                let edit = prepare((mode == 1).then_some(head.id.as_str()));
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                if round > 0 {
+                    samples[mode].push(elapsed);
+                }
+                results[mode] = Some(edit);
+            }
+            assert!(results[0] == results[1]);
+        }
+        for set in &mut samples {
+            set.sort_by(f64::total_cmp);
+        }
+        println!("{} frames, first-paragraph edit preparation median over five runs: full {:.2} ms, incremental {:.2} ms",studio.state.spreads.len(), samples[0][2],samples[1][2]);
+    }
+
     #[test]
     fn repeat_linked_edit_matches_full_reflow_and_invalidates_after_undo() {
         let mut studio = StudioSession::default();
@@ -4988,17 +5103,10 @@ mod history_tests {
             Some(trusted),
         )
         .unwrap();
-        let expected: Vec<_> = full
-            .frames
-            .iter()
-            .map(|frame| (&frame.range, &frame.text, &frame.slice))
-            .collect();
-        let actual: Vec<_> = incremental
-            .frames
-            .iter()
-            .map(|frame| (&frame.range, &frame.text, &frame.slice))
-            .collect();
-        assert_eq!(actual, expected);
+        assert!(
+            incremental == full,
+            "Repeated edit changed the reflow result."
+        );
         studio.apply_linked_text_edit(incremental);
         assert!(studio.undo());
         assert!(studio.validated_linked_head().is_none());

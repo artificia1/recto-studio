@@ -66,6 +66,7 @@ pub(crate) struct SearchResults {
 pub(crate) struct Replacements {
     single: Vec<(usize, usize, StoryContent)>,
     linked: Vec<LinkedFrameUpdate>,
+    composed_head: Option<String>,
     count: usize,
     skipped: usize,
 }
@@ -259,6 +260,7 @@ impl SearchResults {
         fonts: &FontManager,
         replacement: &str,
         only: Option<usize>,
+        validated_head: Option<&str>,
     ) -> Result<Replacements, String> {
         if replacement.contains(['\n', '\r']) {
             return Err("Change within one paragraph at a time.".into());
@@ -298,15 +300,21 @@ impl SearchResults {
                 continue;
             }
             if head.next_frame_id.is_some() {
+                let previous = head
+                    .story_content
+                    .as_ref()
+                    .filter(|_| validated_head == Some(head.id.as_str()))
+                    .map(recto_layout::story_layout::StoryParagraphIndex::new);
                 let edit = StudioSession::reflow_changed_story(
                     state,
                     fonts,
                     index.as_ref().expect("linked story index"),
                     head,
                     story.into_owned(),
-                    0,
+                    previous.as_ref(),
                     &head.id,
                 )?;
+                changes.composed_head = Some(edit.head_id);
                 changes.linked.extend(edit.frames);
             } else {
                 changes.single.push((si, ei, story.into_owned()));
@@ -389,6 +397,9 @@ impl StudioSession {
         touched.sort_unstable();
         touched.dedup();
         self.record_document_change(message);
+        if let Some(head) = changes.composed_head {
+            self.linked_reflow_stamp = Some((self.canvas_revision, self.fonts.generation(), head));
+        }
         self.refresh_changed_spreads_preflight(&touched);
         changes.count
     }
@@ -399,9 +410,15 @@ impl StudioSession {
         replacement: &str,
         case_sensitive: bool,
     ) -> usize {
-        match SearchResults::scan(&self.state, query, case_sensitive)
-            .and_then(|hits| hits.plan(&self.state, &self.fonts, replacement, None))
-        {
+        match SearchResults::scan(&self.state, query, case_sensitive).and_then(|hits| {
+            hits.plan(
+                &self.state,
+                &self.fonts,
+                replacement,
+                None,
+                self.validated_linked_head(),
+            )
+        }) {
             Ok(changes) => self.commit_replacements(changes),
             Err(e) => {
                 self.status_message = e;
@@ -484,7 +501,7 @@ mod tests {
         let later = SearchResults::scan(&s.state, &rest, true).unwrap();
         assert_eq!(later.preview(&s.state, 0).1, tail);
         let plan = matches
-            .plan(&s.state, &s.fonts, "revised", Some(0))
+            .plan(&s.state, &s.fonts, "revised", Some(0), None)
             .unwrap();
         assert_eq!(s.commit_replacements(plan), 1);
         let path = tmp.path().join("thread.recto");
@@ -526,6 +543,7 @@ mod tests {
         s.set_frame_lock(&tail, crate::canvas::FrameLock::Unlocked);
         let before = s.state.clone();
         assert_eq!(s.find_and_replace("original", "edited", false), 45);
+        assert_eq!(s.validated_linked_head(), Some(head.as_str()));
         let expected = text.replace("original", "edited");
         let Some(CanvasElement::Text(first)) = s.active_frame(&head) else {
             panic!()

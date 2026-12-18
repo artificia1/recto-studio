@@ -1578,6 +1578,12 @@ fn clip_paragraph(
     clipped
 }
 
+/// Stored frame ranges and the span that needs freshly sliced text.
+pub struct ThreadReflow {
+    pub ranges: Vec<std::ops::Range<usize>>,
+    pub recomposed: std::ops::Range<usize>,
+}
+
 /// Character offsets for repeated composition and slicing of the same story.
 pub struct StoryParagraphIndex<'a> {
     paragraphs: &'a [StoryParagraph],
@@ -1668,6 +1674,147 @@ impl<'a> StoryParagraphIndex<'a> {
                 start..cursor
             })
             .collect()
+    }
+
+    // Count the identical styled text at the end, in Unicode scalar values.
+    // A frame beginning inside a paragraph is laid out from a clipped copy.
+    // Stay strictly inside both copies at a partial match, so neither copy
+    // can acquire a drop cap or an empty anchor at the cut.
+    fn shared_tail(&self, old: &Self) -> usize {
+        let common = self
+            .paragraphs
+            .iter()
+            .rev()
+            .zip(old.paragraphs.iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let first = self.paragraphs.len() - common;
+        let old_first = old.paragraphs.len() - common;
+        let whole = self
+            .ranges
+            .get(first)
+            .map_or(0, |&(start, _)| self.length - start);
+        if first == 0 || old_first == 0 {
+            return whole;
+        }
+        let new_p = &self.paragraphs[first - 1];
+        let old_p = &old.paragraphs[old_first - 1];
+        if new_p.without_runs() != old_p.without_runs() {
+            return whole;
+        }
+        let mut chars = 0;
+        for (a, b) in new_p.runs.iter().rev().zip(old_p.runs.iter().rev()) {
+            if a == b {
+                chars += a.text.chars().count();
+                continue;
+            }
+            if a.with_text(String::new()) == b.with_text(String::new()) {
+                chars += a
+                    .text
+                    .chars()
+                    .rev()
+                    .zip(b.text.chars().rev())
+                    .take_while(|(x, y)| x == y)
+                    .count();
+            }
+            break;
+        }
+        whole + (chars + usize::from(common > 0)).saturating_sub(1)
+    }
+
+    /// Ranges for editable frames, including all overset text in the last
+    /// frame. Supply a previous index only for the same verified thread,
+    /// geometry, fonts and styles. Missing or broken ranges force full layout.
+    pub fn reflow_edit(
+        &self,
+        previous: Option<&Self>,
+        thread: &[&TextElement],
+        styles: &[ParagraphStyle],
+        characters: &[CharacterStyle],
+        fonts: &FontManager,
+    ) -> ThreadReflow {
+        let previous = previous.filter(|old| {
+            let mut end = 0;
+            for frame in thread {
+                let Some(next) = frame.story_end else {
+                    return false;
+                };
+                if frame.story_start != Some(end) || next < end {
+                    return false;
+                }
+                end = next;
+            }
+            end == old.len()
+        });
+        let mut ranges = Vec::with_capacity(thread.len());
+        let mut cursor = 0;
+        let mut tail = 0;
+        if let Some(old) = previous {
+            let common = old
+                .paragraphs
+                .iter()
+                .zip(self.paragraphs)
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Keep-with-next can make the preceding paragraph move too.
+            let first_change = old
+                .ranges
+                .get(common)
+                .map_or(old.length, |&(start, _)| start);
+            let before = old.reflow_lookbehind_start(first_change);
+            for frame in thread {
+                let end = frame.story_end.expect("validated range");
+                if end <= cursor || end >= before {
+                    break;
+                }
+                ranges.push(cursor..end);
+                cursor = end;
+            }
+            tail = self.shared_tail(old);
+        }
+        let first = ranges.len();
+        let env = ComposeEnv {
+            styles,
+            characters,
+            fonts,
+            options: &StoryLayoutOptions {
+                position_text: false,
+                ..Default::default()
+            },
+        };
+        for (index, frame) in thread.iter().enumerate().skip(first) {
+            let remaining = self.length - cursor;
+            if let Some(old) = previous.filter(|old| {
+                tail > 0
+                    && remaining <= tail
+                    && old.length - frame.story_start.expect("validated range") == remaining
+            }) {
+                // Identical remaining content starts in the identical frame.
+                // Transfer boundaries from the end, allowing insertions and
+                // deletions without signed offsets or byte/character mixing.
+                for frame in &thread[index..] {
+                    let end =
+                        self.length - (old.length - frame.story_end.expect("validated range"));
+                    ranges.push(cursor..end);
+                    cursor = end;
+                }
+                return ThreadReflow {
+                    ranges,
+                    recomposed: first..index,
+                };
+            }
+            let start = cursor;
+            cursor = if index + 1 == thread.len() {
+                self.length
+            } else {
+                self.compose_frame_end(start, frame, &env).0
+            };
+            ranges.push(start..cursor);
+        }
+        ThreadReflow {
+            ranges,
+            recomposed: first..thread.len(),
+        }
     }
 
     /// Exclude the edited paragraph and its predecessor when reusing frame ranges.
@@ -2424,6 +2571,139 @@ pub fn layout_content_tables(
 
 #[cfg(test)]
 mod tests {
+    fn stored_frames(
+        story: &StoryContent,
+        styles: &[ParagraphStyle],
+        fonts: &FontManager,
+    ) -> Vec<TextElement> {
+        let mut frames = vec![
+            TextElement {
+                width: 95.,
+                height: 32.,
+                font_size_pt: 11.,
+                line_height: 1.3,
+                ..Default::default()
+            };
+            24
+        ];
+        let source = StoryParagraphIndex::new(story);
+        let ranges = source.reflow_ranges(&frames, styles, &[], fonts);
+        for (frame, range) in frames.iter_mut().zip(ranges) {
+            frame.story_start = Some(range.start);
+            frame.story_end = Some(range.end);
+        }
+        frames.last_mut().unwrap().story_end = Some(source.len());
+        frames
+    }
+
+    fn check_reflow(
+        old: &StoryContent,
+        new: &StoryContent,
+        frames: &[TextElement],
+        styles: &[ParagraphStyle],
+        fonts: &FontManager,
+    ) -> std::ops::Range<usize> {
+        let old = StoryParagraphIndex::new(old);
+        let new = StoryParagraphIndex::new(new);
+        let mut expected = new.reflow_ranges(frames, styles, &[], fonts);
+        expected.last_mut().unwrap().end = new.len();
+        let thread = frames.iter().collect::<Vec<_>>();
+        let plan = new.reflow_edit(Some(&old), &thread, styles, &[], fonts);
+        assert_eq!(plan.ranges, expected);
+        for (i, (frame, range)) in frames.iter().zip(&plan.ranges).enumerate() {
+            if !plan.recomposed.contains(&i) {
+                assert_eq!(
+                    old.slice(frame.story_start.unwrap(), frame.story_end.unwrap()),
+                    new.slice(range.start, range.end),
+                    "stale styled text on frame {i}"
+                );
+            }
+        }
+        plan.recomposed
+    }
+
+    #[test]
+    fn incremental_reflow_converges_after_unicode_inserts_and_deletions() {
+        let fonts = FontManager::new();
+        let original = recto_core::story::plain_story(&"A short line of text.\n".repeat(220), None);
+        let mut frames = stored_frames(&original, &[], &fonts);
+        assert!(frames[22].story_end.unwrap() < frames[23].story_end.unwrap());
+        for text in [
+            "A short line.",
+            "A short line of text. É中🙂",
+            "X short line of text.",
+        ] {
+            let mut revised = original.clone();
+            revised.paragraphs[40].runs[0].text = text.to_owned();
+            let touched = check_reflow(&original, &revised, &frames, &[], &fonts);
+            assert!(
+                touched.start > 0 && touched.len() <= 3 && touched.end < frames.len(),
+                "{touched:?}"
+            );
+        }
+        frames[19].story_start = None;
+        let mut revised = original.clone();
+        revised.paragraphs[40].runs[0].text.push('!');
+        assert_eq!(
+            check_reflow(&original, &revised, &frames, &[], &fonts),
+            0..frames.len()
+        );
+    }
+
+    #[test]
+    fn incremental_reflow_checks_styles_keeps_and_paragraph_boundaries() {
+        let fonts = FontManager::new();
+        let styles = [ParagraphStyle {
+            id: "heading".into(),
+            keep_with_next: Some(true),
+            orphan_lines: Some(2),
+            widow_lines: Some(2),
+            ..Default::default()
+        }];
+        let mut original = recto_core::story::plain_story(
+            &"Section\nA longer line of body text. More words and a second sentence.\n".repeat(100),
+            None,
+        );
+        for (i, p) in original.paragraphs.iter_mut().enumerate() {
+            p.id = Some(format!("p-{i}"));
+            if i % 2 == 0 {
+                p.style_id = Some("heading".into());
+            }
+        }
+        let frames = stored_frames(&original, &styles, &fonts);
+        for i in [0, 6, 17, 42, 100, 199] {
+            let mut revised = original.clone();
+            revised.paragraphs[i].runs[0].font_size_pt = Some(16.);
+            revised.paragraphs[i].runs[0].bold = Some(true);
+            check_reflow(&original, &revised, &frames, &styles, &fonts);
+            revised.paragraphs.remove(i);
+            check_reflow(&original, &revised, &frames, &styles, &fonts);
+        }
+        let mut revised = original.clone();
+        revised.paragraphs[0].runs[0].text.push('!');
+        revised.paragraphs[35].runs[0].note_id = Some("note".into());
+        let touched = check_reflow(&original, &revised, &frames, &styles, &fonts);
+        assert!(touched.end > 1);
+    }
+
+    #[test]
+    fn incremental_reflow_can_stop_inside_a_long_styled_paragraph() {
+        let fonts = FontManager::new();
+        let mut original = recto_core::story::plain_story(
+            &"The river flows west across the valley. ".repeat(150),
+            None,
+        );
+        original.paragraphs[0].runs[0].italic = Some(true);
+        let frames = stored_frames(&original, &[], &fonts);
+        let mut revised = original.clone();
+        revised.paragraphs[0].runs[0].text.replace_range(..3, "the");
+        let span = check_reflow(&original, &revised, &frames, &[], &fonts);
+        assert_eq!(span, 0..1);
+        revised.paragraphs[0].runs[0].italic = Some(false);
+        let span = check_reflow(&original, &revised, &frames, &[], &fonts);
+        assert_eq!(span, 0..frames.len());
+    }
+
     #[test]
     fn vertical_alignment_preserves_line_breaks_and_reserved_note_space() {
         let story = recto_core::story::plain_story("First line\nSecond line", None);

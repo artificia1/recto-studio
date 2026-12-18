@@ -260,6 +260,7 @@ impl StudioApp {
         let fonts = session.fonts.clone();
         let replacement = session.replace_text.clone();
         let worker_key = key.clone();
+        let validated_head = session.validated_linked_head().map(str::to_owned);
         let (send, result) = sync_channel(1);
         let ctx = ctx.clone();
         match std::thread::Builder::new()
@@ -274,7 +275,13 @@ impl StudioApp {
                     Request::Change(only) => {
                         let results = preview.expect("validated search");
                         results
-                            .plan(&state, &fonts, &replacement, only)
+                            .plan(
+                                &state,
+                                &fonts,
+                                &replacement,
+                                only,
+                                validated_head.as_deref(),
+                            )
                             .map(|changes| {
                                 Outcome::Replace(
                                     changes,

@@ -12,6 +12,23 @@ Use `--release` on **both** revisions for release decisions. The fixture diagnos
 
 For a same-machine comparison, copy the test file into the older checkout's `crates/recto-app/tests/` directory if necessary. Keep hardware, toolchain, fonts, power mode and build profile fixed. Repeat after other builds finish. Use the [Rust development plan](RUST_ROADMAP.md) for follow-up profiling and proposed budgets.
 
+## Incremental reflow
+
+When editing a linked story, Recto checks the stored frame ranges against the last verified layout. It reconsiders the paragraph before the edit because a heading can be set to stay with the following paragraph. Layout stops once the remaining styled text begins in the same frame as before. Insertions and deletions can shift later character offsets without changing the words on those pages. Both direct editing and Find / Change use this check.
+
+The first edit after reopening a saved project can still need a full pass. Changed fonts, unverified geometry, a different thread, undo and inconsistent ranges also invalidate reuse. Text that no longer fits stays in the last frame for editing and preflight.
+
+Run the regression tests and the separate timing diagnostic from the workspace root.
+
+```sh
+cargo test --workspace --locked --lib -- incremental_reflow
+cargo test --workspace --locked --lib -- report_incremental_reflow --ignored --nocapture
+```
+
+The diagnostic adds two characters to the first paragraph of a generated 4,000-paragraph manuscript. It alternates full and incremental preparation on the same document, discards a warm-up pair, and checks equality of all frame updates on each run. It excludes installing the edits, history snapshots, preflight and rendering. Changes that move later text onto different pages may require reflow through the final frame.
+
+On 18 December 2026 the Linux debug build generated 86 linked frames. The median first-paragraph edit took **222.83 ms** with full preparation and **11.36 ms** with incremental preparation across five measured pairs. This measures an edit that keeps the following pages intact. It does not establish end-to-end input latency or release performance.
+
 ## Text continuity during zoom
 
 Run `cargo test --locked -p recto-app --lib gpu_canvas::tests::zoom_` to exercise rapid scale changes and a frame with no time left to prepare glyphs. The tests check that words keep their document positions, that visible text still produces vertices, and that a large zoom gets a sharper rendering once input stops.
