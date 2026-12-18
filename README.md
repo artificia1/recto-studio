@@ -41,37 +41,42 @@ and export engines to prepare proofs, translations, and personalized runs.
 | **Deliver a book interior.** Inspect chapter start pages and blanks, then compile a portable book archive. | A single interior PDF assembled from the saved chapter snapshots. |
 
 The server is an opt-in CLI command with read-only access by default. It opens
-the workspace folder you choose. The desktop and web editors launch as usual.
+the workspace folder you choose. The desktop editor runs independently.
 
 [**Set up Recto MCP and try the example prompts →**](PUBLISHING_AUTOMATION.md)
 
 ## Start a publication
 
-1. **Choose the format.** Start from a blank document or a layout starter.
+1. **Choose the format.** Use **File → New Publication** to preview a blank document with up to 500 pages, or insert a starter spread from **Templates**.
    Set trim, margins, bleed, guides, and facing pages.
 2. **Place copy and artwork.** Import a Word, Markdown, or plain-text manuscript.
    Use linked text frames, parent pages, reusable artwork, and document fonts.
 3. **Review and deliver.** Check overset and preflight issues, compare PDF
    proofs, and export a print PDF, EPUB, HTML flipbook, or publication package.
 
-Keep a `.recto` project as your editable source. Use **Export → Save Editable
-Project Archive** to back up all editions, including nonprinting material,
+Keep a `.recto` project as your editable source. Use the **Export PDF** menu’s **Editable
+Archive** option to back up all editions, including nonprinting material,
 in one file. [Project archive and print package guide](PUBLISHING.md#project-archives-and-print-packages)
 
 The native GPU desktop application (`recto-app`) runs completely locally with zero Chromium, WebView2, or Node.js runtime dependencies. The standalone CLI and stdio MCP server (`recto`) share the exact same pure-Rust typography, imposition, preflight, and export engines. See the [architecture overview](ARCHITECTURE.md) and [desktop guide](DESKTOP.md) for build and packaging details.
 
+Press **Ctrl+G** to search the **Document outline** by heading, page number or printed section label. Press Enter to open a matching page or the first matching heading. Use **File → Panels → Book** to open a portable book archive and jump to chapter openings. Save the assembled publication as a separate project.
+
 Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
-Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Quick Apply (`Ctrl+K`) and Find/Change (`Ctrl+F`) work across stories and frames.
+Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Use **Ctrl+K** for Quick Apply. In **Find / Change** (**Ctrl+F**), cycle through matching frames or run **Replace All** across editable stories. Searches are literal and stay within paragraphs. A replacement spanning styles inherits the first matched character’s style. Linked stories reflow together and one undo reverses the batch.
 
-Use **Share** to edit a publication with another Recto desktop user on a trusted
+Use **Display** in the status bar for fast image outlines, the typical editable view or a high-quality PDF proof. The **Plates** selector simulates process inks from the RGB proof and marks spot-tagged frames. **TAC Heatmap** flags frame colors over the configured ink limit. Check image pixels, overlaps and final separations with a print validator.
+
+Use **Collaborate** to edit a publication with another Recto desktop user on a trusted
 private network. Committed changes synchronize directly without a cloud account.
 See the [collaboration guide](COLLABORATION.md) for invitation setup and current limits.
 
-Use **Links → Bulk relink images** to match replacement files by filename and
-review them before applying. Use **Templates → Saved layouts** to reuse
-standalone artwork and text from a spread. Export a `.rectolayout` file to move
-the layout to another device.
+Use **Links** to locate an image on the current spread.
+Select the frame and use **Properties → Place or relink image** to replace it.
+Use the **Pages** panel to export or import a `.rectolayout` file.
+
+See the [Rust development plan](RUST_ROADMAP.md) for current desktop gaps and proposed priorities.
 
 ## What's in the editor
 

@@ -908,7 +908,27 @@ impl FontManager {
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
-            dirs.push(PathBuf::from("/usr/share/fonts"));
+            // The Debian and Fedora packages place the same font files
+            // under different families. Probe known locations once, without
+            // enumerating every installed face during startup.
+            let root = PathBuf::from("/usr/share/fonts");
+            dirs.extend(
+                [
+                    "truetype/liberation2",
+                    "truetype/liberation",
+                    "liberation-serif",
+                    "liberation-sans",
+                    "liberation-mono",
+                    "liberation",
+                    "truetype/dejavu",
+                    "dejavu",
+                    "dejavu-serif-fonts",
+                    "dejavu-sans-fonts",
+                    "dejavu-sans-mono-fonts",
+                ]
+                .map(|sub| root.join(sub)),
+            );
+            dirs.push(root);
         }
         dirs
     }

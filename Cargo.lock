@@ -3126,6 +3126,7 @@ dependencies = [
  "recto-export",
  "recto-importers",
  "recto-layout",
+ "regex",
  "rfd",
  "serde",
  "serde_json",

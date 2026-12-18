@@ -561,12 +561,65 @@ pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     Ok(out.into_inner())
 }
 
+// usvg starts with an empty database, so even an SVG with a generic
+// serif label can silently lose the label. Reuse the editor’s cached faces
+// without rescanning the machine for every image or copying font bytes.
+fn svg_fonts() -> &'static std::sync::Arc<resvg::usvg::fontdb::Database> {
+    use resvg::usvg::fontdb::{Database, Source};
+    use std::sync::{Arc, OnceLock};
+    static DB: OnceLock<Arc<Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let fonts = crate::fonts::FontManager::with_system_fonts();
+        let mut db = Database::new();
+        for family in [
+            "serif",
+            "serif bold",
+            "serif italic",
+            "sans-serif",
+            "sans bold",
+            "monospace",
+            "times",
+            "inter",
+        ] {
+            if !fonts.has_exact_family(family) {
+                continue;
+            }
+            let Some(font) = fonts.get_font(family) else {
+                continue;
+            };
+            let ids = db.load_font_source(Source::Binary(font.sfnt_bytes.clone()));
+            let Some(name) = ids
+                .first()
+                .and_then(|id| db.face(*id))
+                .and_then(|f| f.families.first())
+                .map(|(name, _)| name.clone())
+            else {
+                continue;
+            };
+            match family {
+                "serif" => db.set_serif_family(name),
+                "sans-serif" => db.set_sans_serif_family(name),
+                "monospace" => db.set_monospace_family(name),
+                _ => {}
+            }
+        }
+        Arc::new(db)
+    })
+}
+
 pub fn render_svg_to_rgba(
     svg_xml: &str,
     target_w: Option<u32>,
     target_h: Option<u32>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
-    let opts = resvg::usvg::Options::default();
+    let mut opts = resvg::usvg::Options::default();
+    if svg_xml.contains("<text") || svg_xml.contains(":text") {
+        opts.fontdb = svg_fonts().clone();
+        opts.font_family = opts
+            .fontdb
+            .family_name(&resvg::usvg::fontdb::Family::Serif)
+            .to_owned();
+    }
     let tree =
         resvg::usvg::Tree::from_str(svg_xml, &opts).map_err(|e| format!("SVG parse error: {e}"))?;
     let size = tree.size();
@@ -594,6 +647,16 @@ pub fn render_svg_to_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_generic_serif_text_renders_when_a_face_is_available() {
+        if !crate::fonts::FontManager::with_system_fonts().has_exact_family("serif") {
+            return;
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="24"><text x="2" y="18" font-family="serif">Recto</text></svg>"#;
+        let (_, _, pixels) = render_svg_to_rgba(svg, None, None).unwrap();
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0));
+    }
 
     #[test]
     fn resolves_cmyk_spots_and_renders_svg_to_png() {

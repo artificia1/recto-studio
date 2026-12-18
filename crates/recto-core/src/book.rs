@@ -212,40 +212,164 @@ pub fn assemble_book(
     assembled.settings.title = book.title.clone();
     assembled.spreads.clear();
 
+    let mut frame_ids = HashSet::new();
+    let mut page_ids = HashSet::new();
+    let mut spread_ids = HashSet::new();
+    let mut story_ids = HashSet::new();
     let mut page_num = 1u32;
     for chapter in &mut book.chapters {
-        let mut ch_state = chapters
+        let ch_state = chapters
             .get(&chapter.id)
-            .ok_or_else(|| format!("Missing chapter snapshot {}", chapter.id))?
-            .clone();
+            .ok_or_else(|| format!("Missing chapter snapshot {}", chapter.id))?;
         if chapter.force_recto_opening && page_num.is_multiple_of(2) {
             page_num += 1;
         }
         chapter.start_page_number = page_num;
         let mut ch_pages = 0u32;
-        for mut sp in ch_state.spreads.drain(..) {
+        // Resolve all collisions before copying any frames. A head can link
+        // forward into a later spread, including one copied from a template.
+        let mut ids = ChapterIds::default();
+        let mut local = HashSet::new();
+        let mut stories = HashSet::new();
+        for spread in &ch_state.spreads {
+            for element in &spread.elements {
+                if !local.insert(element.id()) {
+                    return Err(format!(
+                        "Ambiguous frame ID in chapter {}: {}",
+                        chapter.id,
+                        element.id()
+                    ));
+                }
+                if let Some(new) = unique_id(&mut frame_ids, element.id(), &chapter.id) {
+                    ids.frames.insert(element.id().to_owned(), new);
+                }
+                let story = match element {
+                    CanvasElement::Text(t) => t.story_id.as_deref(),
+                    CanvasElement::Table(t) => t.table_story_id.as_deref(),
+                    _ => None,
+                };
+                if let Some(id) = story.filter(|id| stories.insert(*id)) {
+                    if let Some(new) = unique_id(&mut story_ids, id, &chapter.id) {
+                        ids.stories.insert(id.to_owned(), new);
+                    }
+                }
+            }
+        }
+        for reference in book
+            .references
+            .iter_mut()
+            .filter(|r| r.chapter_id == chapter.id)
+        {
+            remap(&mut reference.element_id, &ids.frames);
+        }
+        for mut sp in ch_state.spreads.iter().cloned() {
             sp.spread_index = assembled.spreads.len() as i32;
+            if let Some(new) = unique_id(&mut spread_ids, &sp.id, &chapter.id) {
+                sp.id = new;
+            }
+            let mut pages = HashMap::new();
             for page in &mut sp.pages {
+                if let Some(new) = unique_id(&mut page_ids, &page.id, &chapter.id) {
+                    pages.insert(std::mem::replace(&mut page.id, new.clone()), new);
+                }
                 page.page_number = page_num;
                 page_num += 1;
                 ch_pages += 1;
+            }
+            // Mutable iteration detaches shared artwork and story arrays.
+            if !pages.is_empty() || !ids.frames.is_empty() || !ids.stories.is_empty() {
+                for frame in &mut sp.elements {
+                    if let Some(new) = pages.get(frame.page_id()) {
+                        frame.set_page_id(new.clone());
+                    }
+                    ids.update(frame);
+                }
             }
             assembled.spreads.push(sp);
         }
         chapter.page_count = ch_pages;
     }
 
-    let mut seen_ids = HashSet::new();
-    for sp in &mut assembled.spreads {
-        for el in &mut sp.elements {
-            let mut candidate = el.id().to_string();
-            if !seen_ids.insert(candidate.clone()) {
-                candidate = format!("sp{}-{}", sp.spread_index, candidate);
-                set_id(el, candidate);
+    Ok(assembled)
+}
+
+fn unique_id(seen: &mut HashSet<String>, id: &str, chapter: &str) -> Option<String> {
+    if seen.insert(id.to_owned()) {
+        return None;
+    }
+    let mut new = format!("{chapter}-{id}");
+    while !seen.insert(new.clone()) {
+        new.push('_');
+    }
+    Some(new)
+}
+
+fn remap(id: &mut String, map: &HashMap<String, String>) {
+    if let Some(new) = map.get(id) {
+        id.clone_from(new);
+    }
+}
+
+#[derive(Default)]
+struct ChapterIds {
+    frames: HashMap<String, String>,
+    stories: HashMap<String, String>,
+}
+
+impl ChapterIds {
+    fn update(&self, element: &mut CanvasElement) {
+        if let Some(new) = self.frames.get(element.id()) {
+            set_id(element, new.clone());
+        }
+        let anchor = match element {
+            CanvasElement::Text(t) => {
+                for id in [
+                    &mut t.prev_frame_id,
+                    &mut t.next_frame_id,
+                    &mut t.caption_for_id,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    remap(id, &self.frames);
+                }
+                if let Some(id) = &mut t.story_id {
+                    remap(id, &self.stories);
+                }
+                for content in [&mut t.story_content, &mut t.text_content]
+                    .into_iter()
+                    .flatten()
+                {
+                    for paragraph in &mut content.paragraphs {
+                        for run in &mut paragraph.runs {
+                            if let Some(reference) = &mut run.reference {
+                                remap(&mut reference.target_element_id, &self.frames);
+                            }
+                        }
+                    }
+                }
+                &mut t.anchor
             }
+            CanvasElement::Table(t) => {
+                for id in [&mut t.prev_frame_id, &mut t.next_frame_id]
+                    .into_iter()
+                    .flatten()
+                {
+                    remap(id, &self.frames);
+                }
+                if let Some(id) = &mut t.table_story_id {
+                    remap(id, &self.stories);
+                }
+                &mut t.anchor
+            }
+            CanvasElement::Image(i) => &mut i.anchor,
+            CanvasElement::Shape(s) => &mut s.anchor,
+            CanvasElement::Path(p) => &mut p.anchor,
+        };
+        if let Some(anchor) = anchor {
+            remap(&mut anchor.parent_text_id, &self.frames);
         }
     }
-    Ok(assembled)
 }
 
 fn set_id(el: &mut CanvasElement, id: String) {
@@ -262,23 +386,33 @@ pub fn read_book_archive(
     json_str: &str,
     parse_chapter: &dyn Fn(&str) -> Result<ProjectState, String>,
 ) -> Result<BookArchive, String> {
-    let saved: serde_json::Value =
+    let value =
         serde_json::from_str(json_str).map_err(|_| "Unsupported book archive.".to_string())?;
+    read_book_archive_value(value, |chapter| parse_chapter(&chapter.to_string()))
+}
+
+/// Consume each chapter once. Callers with a parsed JSON validator can avoid
+/// serializing and parsing the entire manuscript a second time.
+pub fn read_book_archive_value(
+    mut saved: serde_json::Value,
+    parse_chapter: impl Fn(serde_json::Value) -> Result<ProjectState, String>,
+) -> Result<BookArchive, String> {
     let version = saved.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
     let title = saved
         .get("title")
         .and_then(|v| v.as_str())
-        .ok_or("Unsupported book archive.")?;
+        .ok_or("Unsupported book archive.")?
+        .to_owned();
     let raw_chapters = saved
-        .get("chapters")
-        .and_then(|v| v.as_array())
+        .get_mut("chapters")
+        .and_then(|v| v.as_array_mut())
         .ok_or("Unsupported book archive.")?;
     if !(version == 1 || version == 2) || raw_chapters.len() > 100 {
         return Err("Unsupported book archive.".into());
     }
     let mut chapters = Vec::with_capacity(raw_chapters.len());
     let mut ids = HashSet::new();
-    for (idx, entry) in raw_chapters.iter().enumerate() {
+    for (idx, entry) in raw_chapters.iter_mut().enumerate() {
         let name = entry
             .get("name")
             .and_then(|v| v.as_str())
@@ -301,19 +435,23 @@ pub fn read_book_archive(
         if !ids.insert(id.clone()) {
             return Err("Book chapter IDs must be unique.".into());
         }
-        let state_val = entry.get("state").ok_or("Invalid chapter entry.")?;
-        let state = parse_chapter(&state_val.to_string())?;
+        let name = name.to_owned();
+        let state_val = entry
+            .get_mut("state")
+            .ok_or("Invalid chapter entry.")?
+            .take();
+        let state = parse_chapter(state_val)?;
         chapters.push(ArchivedChapter {
             id,
-            name: name.to_string(),
+            name,
             state,
             recto,
         });
     }
     let references: Vec<BookReference> = if version == 2 {
         saved
-            .get("references")
-            .cloned()
+            .get_mut("references")
+            .map(serde_json::Value::take)
             .map(serde_json::from_value)
             .transpose()
             .map_err(|_| "Invalid book reference list.".to_string())?
@@ -322,7 +460,7 @@ pub fn read_book_archive(
         Vec::new()
     };
     Ok(BookArchive {
-        title: title.to_string(),
+        title,
         chapters,
         references,
     })
@@ -389,7 +527,82 @@ mod tests {
         map.insert("c2".into(), st);
         let assembled = assemble_book(&mut book, &map).unwrap();
         assert_eq!(count_book_pages(&assembled.spreads), 6);
+        assert!(std::ptr::eq(
+            &assembled.spreads[0].elements[0],
+            &map["c1"].spreads[0].elements[0]
+        ));
+        assert_ne!(
+            assembled.spreads[2].elements[0].id(),
+            map["c2"].spreads[0].elements[0].id()
+        );
+        assert_ne!(assembled.spreads[0].id, assembled.spreads[2].id);
+        assert_ne!(
+            assembled.spreads[0].pages[0].id,
+            assembled.spreads[2].pages[0].id
+        );
         // 3 pages in c1 -> page_num becomes 4 (even) -> c2 forced recto starts at 5!
         assert_eq!(book.chapters[1].start_page_number, 5);
+    }
+
+    #[test]
+    fn repeated_template_preserves_chapter_local_threads_and_references() {
+        let mut state = initial_editorial_state();
+        let mut frames = state.spreads.iter_mut().flat_map(|s| {
+            s.elements
+                .iter_mut()
+                .filter_map(|el| match el {
+                    CanvasElement::Text(t) => Some(t),
+                    _ => None,
+                })
+                .take(1)
+        });
+        let head = frames.next().unwrap();
+        let tail = frames.next().unwrap();
+        head.next_frame_id = Some(tail.id.clone());
+        tail.prev_frame_id = Some(head.id.clone());
+        head.story_id = Some("intro".into());
+        tail.story_id = head.story_id.clone();
+        let mut book = RectoBook {
+            title: "Anthology".into(),
+            style_source_chapter_id: "a".into(),
+            references: vec![BookReference {
+                key: "key".into(),
+                chapter_id: "b".into(),
+                element_id: tail.id.clone(),
+                paragraph_id: None,
+                format: "page".into(),
+            }],
+            chapters: ["a", "b"]
+                .map(|id| BookChapter {
+                    id: id.into(),
+                    title: id.into(),
+                    file_path: String::new(),
+                    force_recto_opening: false,
+                    start_page_number: 0,
+                    page_count: 0,
+                })
+                .to_vec(),
+        };
+        let chapters = HashMap::from([("a".to_owned(), state.clone()), ("b".to_owned(), state)]);
+        let result = assemble_book(&mut book, &chapters).unwrap();
+        let frames: Vec<_> = result
+            .spreads
+            .iter()
+            .flat_map(|s| s.elements.iter())
+            .filter_map(|e| match e {
+                CanvasElement::Text(t) if t.story_id.is_some() => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(frames.len(), 4);
+        assert_ne!(frames[0].story_id, frames[2].story_id);
+        assert_eq!(frames[2].story_id, frames[3].story_id);
+        assert_eq!(frames[2].next_frame_id.as_ref(), Some(&frames[3].id));
+        assert_eq!(frames[3].prev_frame_id.as_ref(), Some(&frames[2].id));
+        assert_eq!(book.references[0].element_id, frames[3].id);
+        assert!(result.spreads[3]
+            .pages
+            .iter()
+            .any(|p| p.id == frames[3].page_id));
     }
 }

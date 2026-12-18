@@ -1,3 +1,5 @@
+mod find;
+pub(crate) use find::Replacements;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -7,8 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arboard::Clipboard;
 use recto_core::appearance::{Appearance, PasteboardTone, Theme};
 use recto_core::book::{
-    assemble_book, calculate_cover_spine_metrics, read_book_archive, BindingType, CoverSpineConfig,
-    PaperStockPreset, RectoBook,
+    assemble_book, calculate_cover_spine_metrics, read_book_archive_value, BindingType,
+    CoverSpineConfig, PaperStockPreset, RectoBook,
 };
 use recto_core::collab::CollaborativeDocument;
 use recto_core::data_merge::{
@@ -22,7 +24,7 @@ use recto_core::model::types::{
     PagePreset, PreflightIssue, ProjectState, ShapeElement, Spread, TableCell, TableElement,
     TextElement, VectorPathElement,
 };
-use recto_core::model::validation::{parse_project, validate_project_value};
+use recto_core::model::validation::validate_project_value;
 use recto_core::persistence::{
     persist_file, persist_file_with, read_project_archive_from_reader, write_project_archive,
     RecoveryJournal,
@@ -133,11 +135,12 @@ pub enum RightTab {
     Accessibility,
     Proof,
     Links,
+    Templates,
     Setup,
 }
 
 impl RightTab {
-    pub const ALL: [RightTab; 16] = [
+    pub const ALL: [RightTab; 17] = [
         Self::Properties,
         Self::Pages,
         Self::Layers,
@@ -153,6 +156,7 @@ impl RightTab {
         Self::Accessibility,
         Self::Proof,
         Self::Links,
+        Self::Templates,
         Self::Setup,
     ];
 
@@ -173,6 +177,7 @@ impl RightTab {
             Self::Accessibility => "PDF/UA",
             Self::Proof => "Proof",
             Self::Links => "Links",
+            Self::Templates => "Templates",
             Self::Setup => "Setup",
         }
     }
@@ -206,6 +211,7 @@ pub(crate) struct PreparedPublication {
     preflight_errors: usize,
     fonts: Option<PreparedFonts>,
     composed_head: Option<String>,
+    book: Option<RectoBook>,
 }
 
 pub(crate) enum InterchangeFormat {
@@ -551,6 +557,7 @@ impl PreparedPublication {
             preflight_errors,
             fonts: None,
             composed_head: None,
+            book: None,
         }
     }
 
@@ -666,6 +673,30 @@ impl PreparedPublication {
         });
         publication
     }
+}
+
+// Slice parsing avoids per-byte reader overhead on embedded artwork. Keep
+// the transient input buffer bounded, even when a file grows during a read.
+fn read_json_file(path: &Path) -> Result<serde_json::Value, String> {
+    use std::io::{BufReader, Read};
+    const BUFFER_LIMIT: u64 = 32 * 1024 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let parse_error = |e| format!("Invalid project JSON: {e}");
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() < BUFFER_LIMIT {
+            let mut bytes = Vec::with_capacity(meta.len() as usize + 1);
+            file.by_ref()
+                .take(BUFFER_LIMIT)
+                .read_to_end(&mut bytes)
+                .map_err(|e| e.to_string())?;
+            if bytes.len() < BUFFER_LIMIT as usize {
+                return serde_json::from_slice(&bytes).map_err(parse_error);
+            }
+            return serde_json::from_reader(bytes.as_slice().chain(BufReader::new(file)))
+                .map_err(parse_error);
+        }
+    }
+    serde_json::from_reader(BufReader::with_capacity(128 * 1024, file)).map_err(parse_error)
 }
 
 fn share_embedded_artwork(state: &mut ProjectState) {
@@ -1020,12 +1051,16 @@ pub struct StudioSession {
     pub active_guides: Vec<SnapGuide>,
     pub show_guides: bool,
     pub pdf_proof_mode: bool,
+    pub(crate) fast_display: bool,
+    pub(crate) preview_plate: crate::gpu_canvas::Plate,
+    pub(crate) tac_overlay: bool,
     pub zoom: f32,
     pub pan_px: [f32; 2],
     preflight_issues: Vec<PreflightIssue>,
     preflight_errors: usize,
     pub status_message: String,
     pub canvas_revision: u64,
+    metadata_revision: u64,
     pub(crate) document_generation: u64,
     pub(crate) collaboration_id_prefix: Option<String>,
     pub(crate) layout_revision: u64,
@@ -1040,6 +1075,7 @@ pub struct StudioSession {
     pub new_title: String,
     pub new_preset: PagePreset,
     pub new_facing: bool,
+    pub(crate) new_pages: u32,
     pub equation_latex: String,
     pub barcode_value: String,
     pub barcode_is_qr: bool,
@@ -1108,12 +1144,16 @@ impl StudioSession {
             snap_targets: None,
             show_guides: true,
             pdf_proof_mode: false,
+            fast_display: false,
+            preview_plate: Default::default(),
+            tac_overlay: false,
             zoom: 1.0,
             pan_px: [0.0, 0.0],
             preflight_errors: count_preflight_errors(&issues),
             preflight_issues: issues,
             status_message: "Pure-Rust GPU Studio ready.".into(),
             canvas_revision: 1,
+            metadata_revision: 0,
             collaboration_id_prefix: None,
             document_generation: 0,
             linked_reflow_stamp: None,
@@ -1126,6 +1166,7 @@ impl StudioSession {
             new_title: "Untitled Publication".into(),
             new_preset: PagePreset::BookTrade6x9,
             new_facing: true,
+            new_pages: 1,
             equation_latex: r"\int_{0}^{\infty} e^{-x^2}\,dx = \frac{\sqrt{\pi}}{2}".into(),
             barcode_value: "9780143127550".into(),
             barcode_is_qr: false,
@@ -1781,7 +1822,14 @@ impl StudioSession {
         self.commit_frame_metadata(msg);
     }
 
+    // Alt text and reading order can change without repainting the canvas.
+    // A pending file operation still needs to detect those edits.
+    pub(crate) fn document_revision(&self) -> (u64, u64) {
+        (self.canvas_revision, self.metadata_revision)
+    }
+
     pub(crate) fn commit_frame_metadata(&mut self, msg: impl Into<String>) {
+        self.metadata_revision += 1;
         self.dirty = true;
         let index = self.state.active_spread_index;
         self.history.push(StudioSnapshot::capture(
@@ -2104,6 +2152,7 @@ impl StudioSession {
     ) {
         self.document_generation += 1;
         self.state = publication.state;
+        self.book_manifest = publication.book;
         self.next_id_seq = self.next_id_seq.max(publication.next_id);
         if let Some(fonts) = publication.fonts {
             self.fonts = fonts.manager;
@@ -2180,17 +2229,69 @@ impl StudioSession {
     }
 
     pub fn new_publication(&mut self, title: &str, preset: PagePreset, facing: bool) {
-        let mut st = initial_editorial_state();
+        self.create_blank_publication(title, preset, facing, 1);
+    }
+
+    pub(crate) fn create_blank_publication(
+        &mut self,
+        title: &str,
+        preset: PagePreset,
+        facing: bool,
+        pages: u32,
+    ) {
+        use recto_core::model::defaults::{
+            default_conditions, default_master_spreads, default_object_styles,
+            default_paragraph_styles,
+        };
         let dim = recto_core::model::types::page_preset_dimension(&preset);
-        st.settings.title = title.trim().to_string();
-        st.settings.preset = preset;
-        st.settings.width_mm = dim.width_mm;
-        st.settings.height_mm = dim.height_mm;
-        st.settings.facing_pages = facing;
-        if !facing && !st.spreads.is_empty() {
-            st.spreads[0].pages.truncate(1);
+        let title = title.trim();
+        let mut spreads = Vec::<Spread>::new();
+        for n in 1..=pages.clamp(1, 500) {
+            let side = if !facing {
+                "single"
+            } else if n % 2 == 0 {
+                "left"
+            } else {
+                "right"
+            };
+            let page = Page {
+                id: format!("page-{n}"),
+                page_number: n,
+                side: side.into(),
+                section: None,
+            };
+            if facing && n > 1 && n % 2 == 1 {
+                spreads.last_mut().unwrap().pages.push(page);
+            } else {
+                spreads.push(Spread {
+                    id: format!("spread-{}", spreads.len() + 1),
+                    spread_index: spreads.len() as i32,
+                    pages: vec![page],
+                    elements: Default::default(),
+                    master_spread_id: None,
+                    detached_master_element_ids: None,
+                });
+            }
         }
-        self.replace_state(st, None, format!("Created new publication “{title}”."));
+        let state = ProjectState {
+            settings: DocumentSettings {
+                title: title.into(),
+                preset,
+                width_mm: dim.width_mm,
+                height_mm: dim.height_mm,
+                facing_pages: facing,
+                ..Default::default()
+            },
+            spreads,
+            paragraph_styles: default_paragraph_styles(),
+            master_spreads: default_master_spreads(),
+            object_styles: Some(default_object_styles()),
+            conditions: Some(default_conditions()),
+            ..Default::default()
+        };
+        self.replace_state(state, None, format!("Created “{title}”."));
+        self.pan_px = [0.0; 2];
+        self.zoom = 1.0;
     }
 
     pub fn insert_template_spread(&mut self, template_id: &str) -> Result<(), String> {
@@ -2222,11 +2323,8 @@ impl StudioSession {
                 .map_err(|error| format!("Failed reading project: {error}"))?;
             return read_project_archive_from_reader(std::io::BufReader::new(file));
         }
-        let file = std::fs::File::open(path)
-            .map_err(|error| format!("Failed reading project: {error}"))?;
-        let reader = std::io::BufReader::with_capacity(128 * 1024, file);
-        let value = serde_json::from_reader(reader)
-            .map_err(|error| format!("Invalid project JSON: {error}"))?;
+        let value =
+            read_json_file(path).map_err(|error| format!("Failed reading project: {error}"))?;
         validate_project_value(value, &initial_editorial_state()).map_err(|error| error.to_string())
     }
 
@@ -3581,10 +3679,30 @@ impl StudioSession {
         edit.start = first_char;
         edit.end = last_char;
         let story = apply_story_edit(&original, edit);
+        Self::reflow_changed_story(
+            state,
+            fonts,
+            &frame_index,
+            head,
+            story,
+            reuse_before,
+            element_id,
+        )
+    }
+
+    fn reflow_changed_story(
+        state: &ProjectState,
+        fonts: &FontManager,
+        frame_index: &HashMap<&str, (usize, usize, &TextElement)>,
+        head: &TextElement,
+        story: recto_core::model::types::StoryContent,
+        reuse_before: usize,
+        element_id: &str,
+    ) -> Result<LinkedTextEdit, String> {
         let mut thread = Vec::new();
         let mut locations = Vec::new();
         let mut next = Some(head.id.as_str());
-        seen.clear();
+        let mut seen = std::collections::HashSet::new();
         while let Some(id) = next {
             if !seen.insert(id) {
                 return Err("The story has a circular frame link.".into());
@@ -3675,9 +3793,9 @@ impl StudioSession {
         })
     }
 
-    pub(crate) fn apply_linked_text_edit(&mut self, edit: LinkedTextEdit) {
-        let mut changed = Vec::with_capacity(edit.frames.len());
-        for updated in edit.frames {
+    fn install_linked_frames(&mut self, frames: Vec<LinkedFrameUpdate>) -> Vec<usize> {
+        let mut changed = Vec::with_capacity(frames.len());
+        for updated in frames {
             changed.push(updated.spread);
             let CanvasElement::Text(frame) =
                 &mut self.state.spreads[updated.spread].elements[updated.element]
@@ -3695,6 +3813,11 @@ impl StudioSession {
             frame.story_content = Some(content);
             frame.raw_story_text = raw;
         }
+        changed
+    }
+
+    pub(crate) fn apply_linked_text_edit(&mut self, edit: LinkedTextEdit) {
+        let mut changed = self.install_linked_frames(edit.frames);
         changed.sort_unstable();
         changed.dedup();
         self.record_document_change(format!("Updated text in {}.", edit.element_id));
@@ -3728,62 +3851,6 @@ impl StudioSession {
             self.commit_mutation(format!("Deleted {removed} frame(s)."));
         }
         removed
-    }
-
-    pub fn find_and_replace(
-        &mut self,
-        query: &str,
-        replacement: &str,
-        case_sensitive: bool,
-    ) -> usize {
-        if query.is_empty() {
-            return 0;
-        }
-        let mut count = 0usize;
-        for sp in &mut self.state.spreads {
-            for el in &mut sp.elements {
-                if !element_is_selectable(el, &self.state.layers) {
-                    continue;
-                }
-                if let CanvasElement::Text(t) = el {
-                    let current = t.text.clone();
-                    let updated = if case_sensitive {
-                        let hits = current.matches(query).count();
-                        if hits == 0 {
-                            continue;
-                        }
-                        count += hits;
-                        current.replace(query, replacement)
-                    } else {
-                        let low_src = current.to_lowercase();
-                        let low_q = query.to_lowercase();
-                        let hits = low_src.matches(&low_q).count();
-                        if hits == 0 {
-                            continue;
-                        }
-                        count += hits;
-                        let mut res = String::with_capacity(current.len());
-                        let mut pos = 0usize;
-                        while let Some(rel) = low_src[pos..].find(&low_q) {
-                            res.push_str(&current[pos..pos + rel]);
-                            res.push_str(replacement);
-                            pos += rel + low_q.len();
-                        }
-                        res.push_str(&current[pos..]);
-                        res
-                    };
-                    let story = plain_story(&updated, t.paragraph_style_id.as_deref());
-                    t.text = updated.clone();
-                    t.raw_story_text = Some(updated);
-                    t.story_content = Some(story.clone());
-                    t.text_content = Some(story);
-                }
-            }
-        }
-        if count > 0 {
-            self.commit_mutation(format!("Replaced {count} occurrence(s) of “{query}”."));
-        }
-        count
     }
 
     pub fn apply_script(&mut self) -> Result<usize, String> {
@@ -3845,41 +3912,48 @@ impl StudioSession {
         Ok(rep.applied_count)
     }
 
-    pub fn open_book_archive_path(&mut self, path: &Path) -> Result<usize, String> {
-        let txt = std::fs::read_to_string(path).map_err(|e| format!("Failed reading book: {e}"))?;
+    pub(crate) fn read_book_path(path: &Path) -> Result<(PreparedPublication, usize), String> {
         let dir = path.parent().unwrap_or_else(|| Path::new("."));
         let defaults = initial_editorial_state();
-        let archive = read_book_archive(&txt, &|raw| {
-            parse_project(raw, &defaults).map_err(|e| e.to_string())
+        let value = read_json_file(path).map_err(|e| format!("Failed reading book: {e}"))?;
+        let archive = read_book_archive_value(value, |chapter| {
+            validate_project_value(chapter, &defaults).map_err(|e| e.to_string())
         })?;
-        let mut map = HashMap::new();
-        let mut metas = Vec::new();
-        for ch in &archive.chapters {
-            map.insert(ch.id.clone(), ch.state.clone());
+        let mut map = HashMap::with_capacity(archive.chapters.len());
+        let mut metas = Vec::with_capacity(archive.chapters.len());
+        for ch in archive.chapters {
             metas.push(recto_core::book::BookChapter {
                 id: ch.id.clone(),
-                file_path: dir.join(&ch.name).to_string_lossy().to_string(),
+                file_path: dir.join(&ch.name).to_string_lossy().into_owned(),
                 title: ch.state.settings.title.clone(),
                 force_recto_opening: ch.recto,
                 start_page_number: 1,
-                page_count: ch.state.spreads.iter().map(|s| s.pages.len() as u32).sum(),
+                page_count: 0, // Filled by assemble_book, including recto offsets.
             });
+            map.insert(ch.id, ch.state);
         }
         let mut book = RectoBook {
-            title: archive.title.clone(),
+            title: archive.title,
             style_source_chapter_id: metas.first().map(|c| c.id.clone()).unwrap_or_default(),
-            references: archive.references.clone(),
+            references: archive.references,
             chapters: metas,
         };
         let assembled = assemble_book(&mut book, &map)?;
-        let ch_count = book.chapters.len();
-        self.book_manifest = Some(book);
-        self.replace_state(
-            assembled,
+        drop(map);
+        let count = book.chapters.len();
+        let mut publication = PreparedPublication::new(assembled);
+        publication.book = Some(book);
+        Ok((publication, count))
+    }
+
+    pub fn open_book_archive_path(&mut self, path: &Path) -> Result<usize, String> {
+        let (publication, count) = Self::read_book_path(path)?;
+        self.replace_prepared_publication(
+            publication,
             None,
-            format!("Assembled book archive ({ch_count} chapters)."),
+            format!("Assembled book archive ({count} chapters)."),
         );
-        Ok(ch_count)
+        Ok(count)
     }
 
     pub fn copy_selected_to_clipboard(&mut self) -> Result<(), String> {
@@ -4292,6 +4366,42 @@ fn encode_b64_bytes(input: &[u8]) -> String {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    #[test]
+    fn blank_publication_pairs_pages_without_sample_artwork() {
+        let mut session = StudioSession::default();
+        session.create_blank_publication("  Reader  ", PagePreset::Digest55x85, true, 6);
+        assert_eq!(session.state.settings.title, "Reader");
+        assert_eq!(session.state.settings.width_mm, 139.7);
+        assert_eq!(session.state.active_spread_index, 0);
+        assert!(session.state.spreads.iter().all(|s| s.elements.is_empty()));
+        let pages: Vec<_> = session
+            .state
+            .spreads
+            .iter()
+            .map(|spread| {
+                spread
+                    .pages
+                    .iter()
+                    .map(|p| p.page_number)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(pages, [vec![1], vec![2, 3], vec![4, 5], vec![6]]);
+        assert_eq!(session.state.spreads[0].pages[0].side, "right");
+        assert_eq!(session.state.spreads[3].pages[0].side, "left");
+        assert!(!session.undo());
+        session.create_blank_publication("Poster", PagePreset::A4, false, 2);
+        assert_eq!(session.state.spreads.len(), 2);
+        assert!(session
+            .state
+            .spreads
+            .iter()
+            .all(|s| s.pages.len() == 1 && s.pages[0].side == "single"));
+        assert!(session.add_text_frame(10., 10., 80., 30., "Test").is_ok());
+        assert!(session.undo());
+        assert!(session.state.spreads[0].elements.is_empty());
+    }
 
     #[test]
     fn prepared_publications_share_reopened_embedded_sources() {

@@ -471,53 +471,61 @@ pub fn publication_headings(state: &ProjectState) -> Vec<PublicationHeading> {
         .iter()
         .map(|s| (s.id.as_str(), s.pdf_tag.as_deref()))
         .collect();
-    let page_by_id: HashMap<&str, &Page> = state
-        .spreads
-        .iter()
-        .flat_map(|s| s.pages.iter())
-        .map(|p| (p.id.as_str(), p))
-        .collect();
+    let level_for =
+        |style: Option<&str>| match style.and_then(|id| styles.get(id).copied().flatten()) {
+            Some("Title" | "H1") => 1,
+            Some("H2") => 2,
+            Some("H3") => 3,
+            Some("H4") => 4,
+            Some("H5") => 5,
+            Some("H6") => 6,
+            _ => 0,
+        };
     let mut headings = Vec::new();
     for entry in reading_entries(state) {
-        if let CanvasElement::Text(t) = entry.element {
-            let content = content_of(t);
+        let CanvasElement::Text(t) = entry.element else {
+            continue;
+        };
+        let frame_style = t.paragraph_style_id.as_deref();
+        let mut push = |level, paragraph_id: Option<&String>, title: &str| {
+            let title = title.trim();
+            if !title.is_empty() {
+                headings.push(PublicationHeading {
+                    element_id: t.id.clone(),
+                    paragraph_id: paragraph_id.cloned(),
+                    title: title.to_owned(),
+                    level,
+                    page_number: entry.page,
+                    page_id: entry.page_id.clone(),
+                });
+            }
+        };
+        // A thread head stores the entire manuscript, including later pages.
+        // Index its composed slice when available so downstream headings
+        // point to their own frame. Borrow paragraphs instead of cloning them.
+        let content = if t.next_frame_id.is_some() {
+            t.text_content.as_ref().or(t.story_content.as_ref())
+        } else {
+            t.story_content.as_ref().or(t.text_content.as_ref())
+        };
+        if let Some(content) = content {
             for para in &content.paragraphs {
-                let sid = para.style_id.as_deref().or(t.paragraph_style_id.as_deref());
-                let level: u8 = sid
-                    .and_then(|id| styles.get(id).copied().flatten())
-                    .map(|tag| match tag {
-                        "Title" | "H1" => 1,
-                        "H2" => 2,
-                        "H3" => 3,
-                        "H4" => 4,
-                        "H5" => 5,
-                        "H6" => 6,
-                        _ => 0,
-                    })
-                    .unwrap_or(0);
+                let level = level_for(para.style_id.as_deref().or(frame_style));
                 if level > 0 {
-                    let title = para
-                        .runs
-                        .iter()
-                        .map(|r| r.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("")
-                        .trim()
-                        .to_string();
-                    if !title.is_empty() {
-                        let page_num = page_by_id
-                            .get(t.page_id.as_str())
-                            .map(|p| p.page_number)
-                            .unwrap_or(entry.page);
-                        headings.push(PublicationHeading {
-                            element_id: t.id.clone(),
-                            paragraph_id: para.id.clone(),
-                            title,
-                            level,
-                            page_number: page_num,
-                            page_id: t.page_id.clone(),
-                        });
-                    }
+                    let title: String = para.runs.iter().map(|r| r.text.as_str()).collect();
+                    push(level, para.id.as_ref(), &title);
+                }
+            }
+        } else {
+            let level = level_for(frame_style);
+            if level > 0 {
+                for line in t
+                    .raw_story_text
+                    .as_deref()
+                    .unwrap_or(&t.text)
+                    .split(['\r', '\n'])
+                {
+                    push(level, None, line);
                 }
             }
         }
@@ -840,6 +848,53 @@ pub fn hierarchical_index(entries: &[IndexEntry], pages: &[Page]) -> Vec<StoryPa
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headings_use_visible_thread_slices_and_their_own_page_numbers() {
+        let mut state = crate::model::defaults::initial_editorial_state();
+        let mut first = plain_story("Opening", Some("style-h1"));
+        first.paragraphs[0].id = Some("start".into());
+        let second = plain_story("Continuation", Some("style-h2"));
+        let mut whole = first.clone();
+        whole.paragraphs.extend(second.paragraphs.clone());
+        state.spreads[0].elements = vec![CanvasElement::from(TextElement {
+            id: "head".into(),
+            page_id: "page-1".into(),
+            next_frame_id: Some("tail".into()),
+            story_content: Some(whole),
+            text_content: Some(first),
+            ..Default::default()
+        })]
+        .into();
+        // Chapters from separate files can reuse page IDs.
+        state.spreads[1].pages[0].id = "page-1".into();
+        state.spreads[1].elements = vec![
+            CanvasElement::from(TextElement {
+                id: "tail".into(),
+                page_id: "page-1".into(),
+                prev_frame_id: Some("head".into()),
+                text_content: Some(second),
+                ..Default::default()
+            }),
+            CanvasElement::from(TextElement {
+                id: "plain".into(),
+                page_id: "page-3".into(),
+                raw_story_text: Some("  First \r\n\rLast ".into()),
+                paragraph_style_id: Some("style-title".into()),
+                ..Default::default()
+            }),
+        ]
+        .into();
+        let headings = publication_headings(&state);
+        assert_eq!(headings.len(), 4);
+        assert_eq!(headings[0].paragraph_id.as_deref(), Some("start"));
+        assert_eq!(headings[0].page_number, 1);
+        assert_eq!(headings[1].page_number, 2);
+        assert_eq!(headings[1].element_id, "tail");
+        assert_eq!(headings[1].level, 2);
+        assert_eq!(headings[2].title, "First");
+        assert_eq!(headings[3].title, "Last");
+    }
 
     #[test]
     fn parses_concordance_and_builds_index() {

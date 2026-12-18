@@ -201,6 +201,7 @@ struct CanvasView {
     scale: f32,
     pan: [f32; 2],
     guides: bool,
+    fast: bool,
     appearance: recto_core::appearance::Appearance,
     font_generation: u64,
     pixels_per_point: f32,
@@ -213,6 +214,7 @@ impl CanvasView {
             && self.spread == other.spread
             && self.rect == other.rect
             && self.guides == other.guides
+            && self.fast == other.fast
             && self.appearance == other.appearance
             && self.font_generation == other.font_generation
             && self.pixels_per_point == other.pixels_per_point
@@ -365,7 +367,9 @@ impl Hash for ImageKey {
         self.svg_size.hash(state);
     }
 }
-type ProofKey = (u64, usize, u64);
+mod separations;
+pub(crate) use separations::Plate;
+type ProofKey = (u64, usize, u64, Plate);
 
 struct PendingProof {
     key: ProofKey,
@@ -1035,6 +1039,7 @@ impl GpuRenderCache {
             session.canvas_revision,
             session.state.active_spread_index,
             session.fonts.generation(),
+            session.preview_plate,
         )
     }
 
@@ -1116,7 +1121,8 @@ impl GpuRenderCache {
                 let preview =
                     snapshot
                         .render_proof(key.1, &fonts, 1.5)
-                        .map(|(width, height, pixels)| {
+                        .map(|(width, height, mut pixels)| {
+                            key.3.tint(&mut pixels);
                             ColorImage::from_rgba_unmultiplied(
                                 [width as usize, height as usize],
                                 &pixels,
@@ -1861,8 +1867,7 @@ pub fn paint_spread_gpu(
         CornerRadius::ZERO,
         pasteboard_color(session.appearance.pasteboard, session.appearance.theme),
     );
-    if let Some(texture) = session
-        .pdf_proof_mode
+    if let Some(texture) = (session.pdf_proof_mode || session.preview_plate.is_process())
         .then(|| cache.prepare_proof(ctx, session))
         .flatten()
     {
@@ -1883,6 +1888,7 @@ pub fn paint_spread_gpu(
             scale: session.zoom,
             pan: session.pan_px,
             guides: session.show_guides,
+            fast: session.fast_display,
             appearance: session.appearance.clone(),
             font_generation: session.fonts.generation(),
             pixels_per_point: ctx.pixels_per_point(),
@@ -2124,6 +2130,14 @@ pub fn paint_spread_gpu(
         if stationary_text_pending {
             cache.canvas_meshes = None;
         }
+    }
+    if session.tac_overlay || session.preview_plate == Plate::Spot {
+        separations::paint_overlay(
+            &painter.with_clip_rect(canvas_content_rect(canvas_rect)),
+            session,
+            spread,
+            &to_pos,
+        );
     }
     let accent = ctx.global_style().visuals.selection.stroke.color;
     let selection_bounds = paint_selection_and_guides(
@@ -2797,6 +2811,16 @@ fn paint_element(
     match element {
         CanvasElement::Shape(item) => paint_shape(painter, item, to_pos, scale),
         CanvasElement::Path(item) => paint_vector_path(painter, item, to_pos, scale),
+        CanvasElement::Image(item) if session.fast_display => {
+            let r = Rect::from_min_max(
+                to_pos(item.x, item.y),
+                to_pos(item.x + item.width, item.y + item.height),
+            );
+            let stroke = Stroke::new(1., Color32::GRAY);
+            painter.rect_stroke(r, 0, stroke, StrokeKind::Inside);
+            painter.line_segment([r.left_top(), r.right_bottom()], stroke);
+            painter.line_segment([r.left_bottom(), r.right_top()], stroke);
+        }
         CanvasElement::Image(item) => return paint_image(ctx, painter, cache, item, to_pos, scale),
         CanvasElement::Table(item) => paint_table(painter, item, to_pos, scale, session),
         CanvasElement::Text(item) => {
@@ -3522,7 +3546,7 @@ fn paint_snap_guides(
     }
 }
 
-const RULER_WIDTH: f32 = 42.0;
+const RULER_WIDTH: f32 = 24.0;
 const RULER_HEIGHT: f32 = 24.0;
 const RULER_OVERSCAN: f32 = 128.0;
 const RULER_LABEL_SIZE: f32 = 11.0;
@@ -4341,7 +4365,7 @@ mod tests {
         let mut cache = GpuRenderCache::default();
         cache.pending_proofs.extend([
             PendingProof {
-                key: (key.0, key.1 + 1, key.2),
+                key: (key.0, key.1 + 1, key.2, key.3),
                 result: older_result,
             },
             PendingProof {
@@ -4755,6 +4779,7 @@ mod tests {
             scale: 1.0,
             pan: [0.0; 2],
             guides: false,
+            fast: false,
             appearance: session.appearance.clone(),
             font_generation: 0,
             pixels_per_point: 1.0,
@@ -5345,6 +5370,7 @@ mod tests {
                     scale: 1.0,
                     pan: [0.0; 2],
                     guides: false,
+                    fast: false,
                     appearance: session.appearance.clone(),
                     font_generation: 0,
                     pixels_per_point: 1.0,

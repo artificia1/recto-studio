@@ -1,0 +1,65 @@
+# Recto Studio · Rust development plan
+
+18 December 2026 · Based on [1.6.2 at 0621f2d](https://github.com/artificia1/recto-studio/commit/0621f2d)
+
+**Proposed next milestone — Edit a book without losing formatting or waiting on the interface.** Start with text integrity, then measure reflow and fix the import differences that move text between pages. Keep the magazine and IDML samples in every regression run.
+
+## Work in this branch
+
+| Workflow | Change | How to check |
+| --- | --- | --- |
+| Familiar workspace | Restore the web toolbar, contextual strip, narrow tool rail, seven inspector tabs, Templates, overview, floating spread switcher and footer in native Rust | Compare the editor with [the last web implementation](https://github.com/artificia1/recto-studio/tree/7d26555) at 1280 × 720 and 960 × 600. Check the second action row at narrow widths. |
+| Edit text safely | Find next frame, literal Unicode search, style-aware Replace All, background reflow, revisions checked before applying the batch | Match across different character styles, include a locked continuation, undo and redo, then edit during a search. |
+| Keep chapters independent | Remap duplicate frame, page, spread and story IDs across chapters. Update text and table links, anchors, captions and chapter references. | Assemble two copies of the same linked template. Each continuation must point into its own chapter. |
+| Render artwork and text | Resolve common Linux system fonts, respect generic bold and italic fallbacks, reuse available fonts for SVG text | Inspect the sample article, the pull quote and the SVG label. Test machines with no usable system faces too. |
+| New Publication | Five trim presets, page count, facing pages, live size and spread preview, and a warning before discarding edits | Create a six-page Digest book. Expect four blank spreads, starting with page 1 on the right. |
+| Open a book | Read chapter JSON directly, share unchanged spread content, and assemble, preflight and prepare fonts on the existing background worker | Open the 10-chapter archive. Edit the original document while opening another copy. The newer edit must survive. |
+| Find a destination | Ctrl+G opens a searchable outline. Enter a physical page, printed section label or heading. Click a Book row for the chapter opening. | Try page 250, a prefixed Roman numeral and a heading on a later linked frame. A new project must clear the previous chapter list. |
+| Keep the editor responsive | Cache the outline by document revision, draw visible rows, and use a bounded fast path for JSON files under 32 MiB | Run the [fixture diagnostic](PERFORMANCE.md). Check that a narrow panel draws only the visible portion of 500 headings. |
+| Understand status | Distinguish unsaved documents, pending operations and saved files. Separate error and warning counts. | Open a new publication, save it, change it and inspect preflight. |
+
+## Priority order
+
+### 1. Protect styled text and saved work
+
+- **Finish Find/Change.** The [story editor](crates/recto-app/src/studio/find.rs) now preserves paragraph IDs, character runs and protected anchors. Find next frame uses local text. Replace All handles a phrase across frames in one complete story. Next add a highlighted per-match preview, a single Change action, a count before applying, and a list of skipped frames.
+- **Prove round-trip integrity.** Combine a threaded chapter, bold and italic runs, a note, repeated words and a case-changing character such as İ. Check a match across a frame break through save/reopen and PDF output. Keep the current locked-story, undo, redo, stale-worker and zero-match tests.
+- **Protect replacement and recovery.** Extend discard/save checks to Open, import, recovery and close. Exercise a failed save, an interrupted write and edits during a background task. Keep the previous file recoverable and never report a newer edit as saved.
+
+### 2. Make performance measurable on the two target machines
+
+- Record release builds on Linux and Windows with fixed fonts and the same input files. Separate file read, validation, font activation, preflight, first usable frame, first fully composed spread and PDF export. Include peak resident memory and cold versus warm runs.
+- Run the existing drag, overview, resize and open diagnostics. Profile the slowest stage before changing cache sizes or adding workers. In particular, test repeated image decoding in PDF export and how far a late chapter edit propagates. Compare page counts, text and raster placements after every change.
+- **Proposed targets** are a warm p95 CPU frame below 16.7 ms during navigation at 1366 × 768 and no more than 10% regression in median open time or peak memory on a fixed runner. Establish a repeatable baseline before enforcing either threshold. A CPU frame benchmark alone cannot establish 60 FPS.
+
+### 3. Match imported typography on the page and in output
+
+- Reproduce [issue #6](https://github.com/artificia1/recto-studio/issues/6) with small, redistributable IDML files. The [Rust importer](crates/recto-importers/src/idml.rs) still enables grid snapping on imported paragraph styles and substitutes fixed leading. Read grid preferences, style inheritance, automatic leading, font style and tracking first. Then cover object stroke/fill, page markers and mixed parents.
+- Add line-end space and nonbreaking-space tests for U+00A0, U+202F and U+2007. Compare styled editing, paragraph indents, cursor movement across frames and PDF line endings. Add Russian language mapping and licensed hyphenation patterns after these tests pass.
+- **Exit check** — record line breaks, page labels, overflow and style IDs for a known manuscript before and after IDML import, save/reopen and PDF generation. Report unsupported features visibly.
+
+### 4. Finish the native publishing panels
+
+Keep [the web editor at 7d26555](https://github.com/artificia1/recto-studio/tree/7d26555) as the visual reference. Capture both implementations at matching zoom and viewport sizes for a blank document, selected text and image frames, an open menu, and a print preview. Review differences in rulers, typography, icon geometry, focus, dialogs and panel contents. Test keyboard-only use, high DPI and long translated labels. The current rail uses direct selection in the old pencil position. History opens recovery checkpoints. Other native panels remain under File → Panels.
+
+The footer shows approximate process plates from the RGB proof, spot frame markers and frame-color ink warnings. Actual ink separations, per-pixel coverage and overprint require independent print-output checks.
+
+| Current Rust behavior | Next addition | Done when |
+| --- | --- | --- |
+| Links lists artwork on the active spread and allows individual replacement | Document-wide links with missing/modified filters, folder matching and preview | A renamed asset, duplicate filename and missing file can be reviewed without silently replacing the wrong image. One undo restores the batch. |
+| Book assembles archived chapters into a project and shows their imported positions | Refresh one chapter, compare changes, merge document-level metadata and save a portable archive | Two chapters created from the same template retain distinct destinations and linked text after round-trip. |
+| The outline uses paragraph tags and jumps to frames | Jump to the precise paragraph, add collapsed sections and distinguish repeated printed labels | A long chapter with two headings in one frame and repeated page labels opens the chosen destination. |
+| Native proof, preflight, ICC and PDF presets exist | Group findings by cause, add next/previous, and show a pre-export checklist with validator results | A user can fix an issue and confirm its removal. Separate generated files, validation results and printer approval. |
+| Two-editor collaboration uses a trusted private connection | Prioritize transport protection, reconnect and conflict recovery before richer presence | Reconnect tests preserve edits and prevent an older snapshot from replacing a newer one. |
+
+### Later, with dedicated fixtures
+
+- Vertical CJK composition, ruby and tate-chu-yoko need licensed fonts and equivalent canvas/PDF samples.
+- Split long footnotes, nested transforms and Boolean paths each need independent layout, undo and output tests.
+- Gate DeviceLink, spectral inks, trapping and packaging work on available press profiles, reference output and printer review. Do not infer standards conformance from preset names or the archived PDFs.
+
+## Scope and evidence
+
+The November notes span the former browser editor and the Rust transition. Several older tasks already have native implementations, including threaded text, manuscript import, parent assignment, individual relinking, preflight, ICC controls, PDF export and collaboration. Some older product descriptions promise more than the current desktop panels expose. Check [the UI](crates/recto-app/src/ui.rs), [book assembly](crates/recto-core/src/book.rs), [story layout](crates/recto-layout/src/story_layout.rs) and [collaboration limits](COLLABORATION.md) before marking a workflow complete.
+
+Keep external manuscripts, old binaries and reference exports outside Git. Use the archived PDFs for comparison and run independent validators on fresh Rust exports. The book and magazine reference PDFs contain 250 and 40 A4 pages respectively.

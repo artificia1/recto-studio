@@ -1,3 +1,35 @@
+# Rust editor performance
+
+Use the native editor's own tests when comparing changes. Keep the external inputs in one directory, separate from this checkout. The ignored diagnostic expects `nonfiction.rectobook`, `magazine.recto` and `editorial-interchange.idml`.
+
+```sh
+RECTO_FIXTURES=/path/to/benchmarks cargo test --locked -p recto-app --test publication_perf -- --ignored --nocapture
+cargo test --locked -p recto-app --lib report_large_project_open_times -- --ignored --nocapture
+cargo test --locked -p recto-app --lib report_warm_editor_frame_times -- --ignored --nocapture
+```
+
+Use `--release` on **both** revisions for release decisions. The fixture diagnostic warms each path, then reports a median of five synchronous session opens and 31 headless egui frames with the outline visible. Open includes session preparation. Frame time includes construction of the entire editor UI and excludes GPU presentation, tessellation and input latency. The diagnostic checks page counts and reports headings and editor preflight findings. It does not write to the inputs.
+
+For a same-machine comparison, copy the test file into the older checkout's `crates/recto-app/tests/` directory if necessary. Keep hardware, toolchain, fonts, power mode and build profile fixed. Repeat after other builds finish. Use the [Rust development plan](RUST_ROADMAP.md) for follow-up profiling and proposed budgets.
+
+## Linux development measurements · 18 December 2026
+
+The final comparison ran the branch, [1.6.2](https://github.com/artificia1/recto-studio/commit/0621f2d), then the branch again on an Intel Pentium B980 at 2.40 GHz. All three runs used the same files and an unoptimized Rust test build. The two branch medians are shown as a range. Times are in milliseconds. No builds or other test jobs were running during the comparison.
+
+| Input | Open 1.6.2 | Open branch | Frame 1.6.2 | Frame branch |
+| --- | ---: | ---: | ---: | ---: |
+| 250-page book | 470 | 151–253 | 16.1 | 7.2–7.4 |
+| 40-page magazine | 3,124 | 668–835 | 14.3 | 13.6–14.7 |
+| 2-page IDML | 11.7 | 8.0–9.1 | 6.4 | 9.8–11.3 |
+
+Both branch runs opened the book and magazine faster. Magazine frame times were close to the baseline. **The IDML frame regressed** by 3.4–4.9 ms. Profile the new toolbar, font resolution and canvas separately before tuning. Linux now resolves fonts that the old loader missed, so text metrics can differ even with identical installed fonts.
+
+All three files retained their page counts and reported zero editor preflight findings. None contained tagged headings. The book result includes avoiding repeated scans of an empty outline. A separate regression test checks scrolling with 500 headings. These timings cover warm session work only. They do not establish release performance, print accuracy, Windows behavior or the time to first fully composed page.
+
+## Historical browser measurements
+
+The remainder of this document describes the retired JavaScript build. Its npm commands, browser timings and memory budgets apply to that edition only. The Rust workspace builds with Cargo.
+
 # Startup performance
 
 This report measures the production build, including scripts referenced directly by

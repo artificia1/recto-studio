@@ -1,3 +1,10 @@
+mod find;
+mod footer;
+mod header;
+mod navigation;
+mod new_publication;
+mod overview;
+
 use egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke,
     StrokeKind, Vec2,
@@ -26,7 +33,7 @@ use crate::studio::{
     PublicationExport, RightTab, StudioSession, TextFit, TextFitResult, ToolMode,
 };
 use crate::theme_icons::{
-    apply_studio_style, paint_tool_icon, parse_color32, ACCENT_BLEED, ACCENT_CYAN, ACCENT_WARM,
+    apply_studio_style, paint_tool_icon, parse_color32, ACCENT_CYAN, ACCENT_WARM,
 };
 
 fn spread_label(index: usize, spread: &Spread) -> String {
@@ -261,7 +268,7 @@ fn typeface_picker(
 }
 
 struct ProjectLoad {
-    revision: u64,
+    revision: (u64, u64),
     font_generation: u64,
     result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
 }
@@ -295,7 +302,7 @@ struct LoadedProject {
 struct ProjectSave {
     path: std::path::PathBuf,
     document: u64,
-    revision: u64,
+    revision: (u64, u64),
     close_after_save: bool,
     export_label: Option<&'static str>,
     result: std::sync::mpsc::Receiver<Result<WriteOutcome, String>>,
@@ -478,6 +485,10 @@ pub struct StudioApp {
     pending_control_edit: Option<&'static str>,
     show_spread_overview: bool,
     show_inspector: bool,
+    logo: Option<egui::TextureHandle>,
+    show_shortcuts: bool,
+    start_actual_size: bool,
+    fit_ratio: f32,
     inspector_style: Option<(std::sync::Arc<egui::Style>, std::sync::Arc<egui::Style>)>,
     properties_findings: Option<(u64, usize, String, usize)>,
     collaboration: Option<crate::collaboration::LiveSession>,
@@ -496,10 +507,12 @@ pub struct StudioApp {
     canvas_text_edit: Option<CanvasTextEdit>,
     process_ink_percent: [u8; 4],
     title_edited: bool,
+    discard_for_new: bool,
     project_load: Option<ProjectLoad>,
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
     footnote_draft: Option<(u64, String, String)>,
+    search: Option<find::Pending>,
     linked_edit: Option<PendingLinkedEdit>,
     ui_context: Option<egui::Context>,
     project_save: Option<ProjectSave>,
@@ -508,6 +521,7 @@ pub struct StudioApp {
     overview_previews: OverviewPreviews,
     properties_target: Option<egui::Id>,
     pages_position: Option<(u64, usize)>,
+    outline: navigation::Outline,
     #[cfg(any(target_os = "windows", test))]
     frame_timings: Vec<(&'static str, std::time::Duration)>,
     #[cfg(test)]
@@ -522,6 +536,7 @@ impl StudioApp {
 
     pub fn new_with_context(ctx: &egui::Context) -> Self {
         let mut app = Self::new_headless();
+        app.start_actual_size = true;
         // Install the editor fonts before egui starts its first pass, so it
         // does not build a default atlas and replace it during the same draw.
         app.sync_theme_and_fonts(ctx);
@@ -548,6 +563,10 @@ impl StudioApp {
             pending_control_edit: None,
             show_spread_overview: false,
             show_inspector: true,
+            logo: None,
+            show_shortcuts: false,
+            start_actual_size: false,
+            fit_ratio: 1.,
             inspector_style: None,
             properties_findings: None,
             collaboration: None,
@@ -566,10 +585,12 @@ impl StudioApp {
             canvas_text_edit: None,
             process_ink_percent: [0, 0, 0, 100],
             title_edited: false,
+            discard_for_new: false,
             project_load: None,
             text_fit: None,
             font_import: None,
             footnote_draft: None,
+            search: None,
             linked_edit: None,
             ui_context: None,
             project_save: None,
@@ -578,6 +599,7 @@ impl StudioApp {
             overview_previews: OverviewPreviews::default(),
             properties_target: None,
             pages_position: None,
+            outline: navigation::Outline::default(),
             #[cfg(any(target_os = "windows", test))]
             frame_timings: Vec::new(),
             #[cfg(test)]
@@ -598,6 +620,11 @@ impl StudioApp {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let wants_kb = ctx.egui_wants_keyboard_input();
+        if self.session.modal.is_none()
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
+        {
+            self.show_outline();
+        }
         let (undo, redo, save, find, quick, del, copy, key_tool, toggle_guides, fit_frame) = ctx
             .input(|i| {
                 use egui::Key;
@@ -668,14 +695,7 @@ impl StudioApp {
             self.session.redo();
         }
         if save {
-            if let Some(path) = self.session.current_file.clone() {
-                self.start_project_save(ctx, path);
-            } else if let Some(p) = FileDialog::new()
-                .add_filter("Recto Publication", &["recto", "rectoarchive"])
-                .save_file()
-            {
-                self.start_project_save(ctx, p);
-            }
+            self.save_current(ctx);
         }
         if find {
             self.session.modal = Some(ModalDialog::FindChange);
@@ -709,584 +729,6 @@ impl StudioApp {
             .map_or((element.x(), element.y()), |drag| drag.position_mm)
     }
 
-    fn render_top_bar(&mut self, ui: &mut egui::Ui) {
-        let frame = Frame::NONE
-            .fill(ui.visuals().panel_fill)
-            .inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 5,
-                bottom: 5,
-            })
-            .stroke(Stroke::new(
-                1.0,
-                ui.visuals().widgets.noninteractive.bg_stroke.color,
-            ));
-        egui::Panel::top("top_control_bar")
-            .frame(frame)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    // Brand Identity + Doc Title + Menus
-                    ui.label(
-                        egui::RichText::new("RECTO")
-                            .strong()
-                            .size(13.0)
-                            .color(ui.visuals().text_color()),
-                    );
-                    ui.label(
-                        egui::RichText::new("STUDIO")
-                            .size(10.0)
-                            .color(ui.visuals().selection.stroke.color)
-                            .strong(),
-                    );
-                    ui.add_space(6.0);
-
-                    let resp = ui.add_sized(
-                        [150.0, 22.0],
-                        egui::TextEdit::singleline(&mut self.session.state.settings.title)
-                            .margin(Vec2::new(6.0, 3.0)),
-                    );
-                    if resp.changed() {
-                        self.session.dirty = true;
-                        self.title_edited = true;
-                    }
-                    if resp.lost_focus() {
-                        self.finish_title_edit();
-                    }
-
-                    ui.separator();
-                    ui.menu_button("File", |ui| {
-                        if ui.button("New Publication…").clicked() {
-                            self.session.modal = Some(ModalDialog::NewProject);
-                            ui.close();
-                        }
-                        if ui.button("Open (.recto / .rectoarchive)…").clicked() {
-                            if let Some(path) = FileDialog::new()
-                                .add_filter("Recto Project", &["recto", "rectoarchive", "json"])
-                                .pick_file()
-                            {
-                                self.start_project_load(ui.ctx(), path);
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Open Book Manifest (.rectobook)…").clicked() {
-                            if let Some(path) = FileDialog::new()
-                                .add_filter("Recto Book", &["rectobook", "json"])
-                                .pick_file()
-                            {
-                                if let Err(e) = self.session.open_book_archive_path(&path) {
-                                    self.session.status_message = e;
-                                }
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Save As (.recto / .rectoarchive)…").clicked() {
-                            if let Some(path) = FileDialog::new()
-                                .add_filter("Recto Project", &["recto", "rectoarchive"])
-                                .save_file()
-                            {
-                                self.start_project_save(ui.ctx(), path);
-                            }
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.menu_button("Import & Place", |ui| {
-                            if ui.button("Any Supported Format…").clicked() {
-                                if let Some(path) = FileDialog::new()
-                                    .add_filter(
-                                        "All Recto Formats",
-                                        &[
-                                            "idml",
-                                            "sla",
-                                            "gz",
-                                            "indd",
-                                            "pdf",
-                                            "xml",
-                                            "docx",
-                                            "md",
-                                            "markdown",
-                                            "txt",
-                                            "csv",
-                                            "tsv",
-                                            "xlf",
-                                            "xliff",
-                                            "rectobook",
-                                            "rectostyles",
-                                            "rectolayout",
-                                            "png",
-                                            "jpg",
-                                            "jpeg",
-                                            "webp",
-                                            "tif",
-                                            "tiff",
-                                            "svg",
-                                            "psd",
-                                        ],
-                                    )
-                                    .pick_file()
-                                {
-                                    self.import_publication_file(ui.ctx(), path);
-                                }
-                                ui.close();
-                            }
-                            ui.separator();
-                            for (label, title, exts) in [
-                                ("InDesign Package (.idml)…", "InDesign IDML", &["idml"][..]),
-                                ("InDesign Recovery (.indd)…", "InDesign INDD", &["indd"][..]),
-                                (
-                                    "Scribus Document (.sla / .gz)…",
-                                    "Scribus",
-                                    &["sla", "gz"][..],
-                                ),
-                                (
-                                    "Word / Markdown / XML / TXT…",
-                                    "Manuscript",
-                                    &["docx", "md", "markdown", "xml", "txt"][..],
-                                ),
-                                ("Place PDF Pages (.pdf)…", "PDF Document", &["pdf"][..]),
-                                (
-                                    "Place Artwork / Photoshop (.png, .svg, .psd)…",
-                                    "Images & PSD",
-                                    &[
-                                        "png", "jpg", "jpeg", "webp", "tif", "tiff", "gif", "bmp",
-                                        "svg", "psd",
-                                    ][..],
-                                ),
-                                (
-                                    "Data Merge Dataset (.csv / .tsv)…",
-                                    "Dataset",
-                                    &["csv", "tsv"][..],
-                                ),
-                                (
-                                    "XLIFF Translation (.xlf / .xliff)…",
-                                    "XLIFF",
-                                    &["xlf", "xliff"][..],
-                                ),
-                                (
-                                    "Style Set (.rectostyles)…",
-                                    "Styles",
-                                    &["rectostyles", "json"][..],
-                                ),
-                                (
-                                    "Spread Layout (.rectolayout)…",
-                                    "Layout",
-                                    &["rectolayout", "json"][..],
-                                ),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    if let Some(path) =
-                                        FileDialog::new().add_filter(title, exts).pick_file()
-                                    {
-                                        let res = match label {
-                                            "Style Set (.rectostyles)…" => {
-                                                self.session.import_styles_path(&path).map(|_| ())
-                                            }
-                                            "Spread Layout (.rectolayout)…" => self
-                                                .session
-                                                .import_spread_layout_path(&path)
-                                                .map(|_| ()),
-                                            _ => {
-                                                self.import_publication_file(ui.ctx(), path);
-                                                Ok(())
-                                            }
-                                        };
-                                        if let Err(e) = res {
-                                            self.session.status_message = e;
-                                        }
-                                    }
-                                    ui.close();
-                                }
-                            }
-                        });
-                        if ui.button("Save Recovery Checkpoint").clicked() {
-                            self.session.status_message =
-                                match self.session.save_recovery_checkpoint() {
-                                    Ok(()) => "Saved crash recovery checkpoint.".into(),
-                                    Err(e) => e,
-                                };
-                            ui.close();
-                        }
-                        if ui.button("Crash Recovery…").clicked() {
-                            self.session.modal = Some(ModalDialog::Recovery);
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("Edit", |ui| {
-                        if ui.button("Undo (Ctrl+Z)").clicked() {
-                            self.session.undo();
-                            ui.close();
-                        }
-                        if ui.button("Redo (Ctrl+Y)").clicked() {
-                            self.session.redo();
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Find / Change (Ctrl+F)…").clicked() {
-                            self.session.modal = Some(ModalDialog::FindChange);
-                            ui.close();
-                        }
-                        if ui.button("Quick Apply (Ctrl+K)…").clicked() {
-                            self.session.modal = Some(ModalDialog::QuickApply);
-                            ui.close();
-                        }
-                        if ui.button("Story Editor…").clicked() {
-                            self.session.modal = Some(ModalDialog::StoryEditor);
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("Layout", |ui| {
-                        if ui.button("Add Page").clicked() {
-                            self.session.add_page();
-                            ui.close();
-                        }
-                        if ui.button("Booklet Imposition…").clicked() {
-                            self.session.modal = Some(ModalDialog::BookletImposition);
-                            ui.close();
-                        }
-                        if ui.button("Cover & Spine Calculator…").clicked() {
-                            self.session.modal = Some(ModalDialog::CoverSpine);
-                            ui.close();
-                        }
-                        if ui.button("Insert Equation (LaTeX)…").clicked() {
-                            self.session.modal = Some(ModalDialog::EquationEditor);
-                            ui.close();
-                        }
-                        if ui.button("Insert Barcode / QR…").clicked() {
-                            self.session.modal = Some(ModalDialog::BarcodeQr);
-                            ui.close();
-                        }
-                    });
-
-                    ui.menu_button("Export", |ui| {
-                        for (label, preset) in [
-                            ("Standard / Proof PDF (Trim)…", "proof"),
-                            ("Screen PDF (Compressed)…", "screen"),
-                            ("Print-ready PDF (CMYK, Bleed & Marks)…", "press"),
-                            ("PDF/X-1a:2003…", "pdfx1a"),
-                            ("PDF/X-4…", "pdfx4"),
-                            ("Accessible PDF/UA-1…", "pdfua1"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                if let Some(p) =
-                                    FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
-                                {
-                                    self.start_pdf_export(ui.ctx(), p, preset);
-                                }
-                                ui.close();
-                            }
-                        }
-                        ui.menu_button("Imposed Booklet PDF", |ui| {
-                            for (label, mode) in [
-                                ("Saddle-Stitch Signatures…", "saddle-stitch"),
-                                ("2-Up Sheets…", "2up"),
-                                ("Mini-Zine Sheet…", "mini-zine"),
-                            ] {
-                                if ui.button(label).clicked() {
-                                    if let Some(p) =
-                                        FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
-                                    {
-                                        self.start_booklet_export(ui.ctx(), p, mode);
-                                    }
-                                    ui.close();
-                                }
-                            }
-                        });
-                        if ui
-                            .button("Full Wrap Cover PDF (Calculated Spine)…")
-                            .clicked()
-                        {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("PDF", &["pdf"]).save_file()
-                            {
-                                if let Err(e) = self.session.export_cover_wrap_pdf_path(&p) {
-                                    self.session.status_message = e;
-                                }
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Active Spread Image (300 DPI PNG)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("PNG", &["png"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::SpreadPng {
-                                        dpi: 300.0,
-                                        pasteboard: self.session.pasteboard_hex(),
-                                        show_guides: self.session.show_guides,
-                                    }),
-                                );
-                            }
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("EPUB 3 (Reflowable)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("EPUB", &["epub"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::Epub {
-                                        fixed_layout: false,
-                                    }),
-                                );
-                            }
-                            ui.close();
-                        }
-                        if ui.button("EPUB 3 (Fixed Layout)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("EPUB", &["epub"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::Epub { fixed_layout: true }),
-                                );
-                            }
-                            ui.close();
-                        }
-                        if ui.button("HTML5 Flipbook (.html)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("HTML", &["html"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::Flipbook),
-                                );
-                            }
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Adobe InDesign Package (.idml)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("IDML", &["idml"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::Idml),
-                                );
-                            }
-                            ui.close();
-                        }
-                        if ui.button("InDesign Validation Kit (.zip)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("ZIP", &["zip"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::IdmlValidationKit),
-                                );
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Print Package (.zip)…").clicked() {
-                            if let Some(p) =
-                                FileDialog::new().add_filter("ZIP", &["zip"]).save_file()
-                            {
-                                self.start_document_write(
-                                    ui.ctx(),
-                                    p,
-                                    Some(PublicationExport::PrintPackage),
-                                );
-                            }
-                            ui.close();
-                        }
-                        ui.separator();
-                        if ui.button("Editable Archive (.rectoarchive)…").clicked() {
-                            if let Some(p) = FileDialog::new()
-                                .add_filter("Recto Archive", &["rectoarchive"])
-                                .save_file()
-                            {
-                                self.start_project_save(ui.ctx(), p);
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Style Set (.rectostyles)…").clicked() {
-                            if let Some(p) = FileDialog::new()
-                                .add_filter("Recto Styles", &["rectostyles"])
-                                .save_file()
-                            {
-                                if let Err(e) = self.session.export_styles_path(&p) {
-                                    self.session.status_message = e;
-                                }
-                            }
-                            ui.close();
-                        }
-                        if ui.button("Spread Layout Snippet (.rectolayout)…").clicked() {
-                            if let Some(p) = FileDialog::new()
-                                .add_filter("Recto Layout", &["rectolayout"])
-                                .save_file()
-                            {
-                                if let Err(e) = self.session.export_spread_layout_path(&p) {
-                                    self.session.status_message = e;
-                                }
-                            }
-                            ui.close();
-                        }
-                    });
-
-                    ui.separator();
-
-                    // Spread switcher + Undo/Redo pills
-                    let sp_count = self.session.state.spreads.len().max(1);
-                    let cur_sp = self.session.state.active_spread_index;
-                    if ui.add_enabled(cur_sp > 0, egui::Button::new("‹")).clicked() {
-                        self.open_spread(cur_sp.saturating_sub(1));
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("Spread {}/{}", cur_sp + 1, sp_count))
-                            .size(11.5)
-                            .color(ui.visuals().weak_text_color()),
-                    );
-                    if ui
-                        .add_enabled(cur_sp + 1 < sp_count, egui::Button::new("›"))
-                        .clicked()
-                    {
-                        self.open_spread((cur_sp + 1).min(sp_count - 1));
-                    }
-                    if ui.button("+ Page").clicked() {
-                        self.session.add_page();
-                    }
-                    ui.separator();
-                    if ui.button("Undo").on_hover_text("Ctrl+Z").clicked() {
-                        self.session.undo();
-                    }
-                    if ui.button("Redo").on_hover_text("Ctrl+Y").clicked() {
-                        self.session.redo();
-                    }
-
-                    ui.separator();
-                    if ui.button("Quick Apply").on_hover_text("Ctrl+K").clicked() {
-                        self.session.modal = Some(ModalDialog::QuickApply);
-                    }
-                    if ui.button("Find").on_hover_text("Ctrl+F").clicked() {
-                        self.session.modal = Some(ModalDialog::FindChange);
-                    }
-                    if ui.button("Appearance").clicked() {
-                        self.session.modal = Some(ModalDialog::Appearance);
-                    }
-                    if ui
-                        .add(crate::theme_icons::inspector_choice(
-                            if self.collaboration.is_some() {
-                                "● Live"
-                            } else {
-                                "Share"
-                            },
-                            self.collaboration.is_some(),
-                        ))
-                        .on_hover_text("Open live collaboration")
-                        .clicked()
-                    {
-                        self.session.right_tab = RightTab::Collab;
-                        self.show_inspector = true;
-                    }
-                    ui.menu_button("View", |ui| {
-                        if ui
-                            .selectable_label(self.show_spread_overview, "All spreads")
-                            .clicked()
-                        {
-                            self.toggle_spread_overview();
-                            ui.close();
-                        }
-                        if ui
-                            .selectable_label(self.show_inspector, "Inspector")
-                            .clicked()
-                        {
-                            self.show_inspector = !self.show_inspector;
-                            if self.show_inspector {
-                                self.properties_target = None;
-                            }
-                            ui.close();
-                        }
-                        if ui
-                            .selectable_label(self.session.pdf_proof_mode, "PDF Proof")
-                            .clicked()
-                        {
-                            self.session.pdf_proof_mode = !self.session.pdf_proof_mode;
-                            ui.close();
-                        }
-                        if ui
-                            .selectable_label(self.session.show_guides, "Guides (W)")
-                            .clicked()
-                        {
-                            self.session.show_guides = !self.session.show_guides;
-                            ui.close();
-                        }
-                    });
-                    let settings = &self.session.state.settings;
-                    let paper = match settings.preset {
-                        PagePreset::A4 => "A4",
-                        PagePreset::UsLetter => "US Letter",
-                        PagePreset::BookTrade6x9 => "Trade 6×9",
-                        PagePreset::Digest55x85 => "Digest",
-                        PagePreset::ZineA5 => "A5",
-                        PagePreset::Custom => "Custom",
-                    };
-                    egui::ComboBox::from_id_salt("paper_size")
-                        .width(65.0)
-                        .selected_text(paper)
-                        .show_ui(ui, |ui| {
-                            for preset in [
-                                PagePreset::A4,
-                                PagePreset::UsLetter,
-                                PagePreset::BookTrade6x9,
-                                PagePreset::Digest55x85,
-                                PagePreset::ZineA5,
-                            ] {
-                                let dimension = page_preset_dimension(&preset);
-                                if ui
-                                    .selectable_label(
-                                        self.session.state.settings.preset == preset,
-                                        dimension.name,
-                                    )
-                                    .clicked()
-                                    && self.session.state.settings.preset != preset
-                                {
-                                    let settings = &mut self.session.state.settings;
-                                    settings.preset = preset;
-                                    settings.width_mm = dimension.width_mm;
-                                    settings.height_mm = dimension.height_mm;
-                                    self.session.commit_mutation("Changed page size.");
-                                }
-                            }
-                        });
-                    let zoom = if self.session.zoom == 1.0 {
-                        "Fit".into()
-                    } else {
-                        format!("{:.0}%", self.session.zoom * 100.0)
-                    };
-                    egui::ComboBox::from_id_salt("view_zoom")
-                        .width(56.0)
-                        .selected_text(zoom)
-                        .show_ui(ui, |ui| {
-                            for (label, factor) in [
-                                ("25%", 0.25),
-                                ("50%", 0.5),
-                                ("Fit", 1.0),
-                                ("150%", 1.5),
-                                ("200%", 2.0),
-                                ("400%", 4.0),
-                            ] {
-                                if ui
-                                    .selectable_label(self.session.zoom == factor, label)
-                                    .clicked()
-                                {
-                                    self.session.zoom = factor;
-                                    self.session.pan_px = [0.0; 2];
-                                }
-                            }
-                        });
-                });
-            });
-    }
-
     fn render_control_strip(&mut self, ui: &mut egui::Ui) {
         let frame = Frame::NONE
             .fill(ui.visuals().faint_bg_color)
@@ -1304,22 +746,9 @@ impl StudioApp {
             .frame(frame)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    ui.set_min_height(22.0);
                     let Some(el) = self.session.selected_frame() else {
-                        let s = &self.session.state.settings;
-                        ui.strong(format!("{} × {} mm", s.width_mm, s.height_mm));
-                        ui.separator();
-                        ui.weak(format!("Bleed {:.1} mm", s.bleed_mm));
-                        ui.separator();
-                        ui.weak(format!("{} columns", s.column_count));
-                        ui.separator();
-                        ui.weak(format!(
-                            "Margins {:.0}/{:.0}/{:.0}/{:.0} mm",
-                            s.margins.top_mm,
-                            s.margins.outside_mm,
-                            s.margins.bottom_mm,
-                            s.margins.inside_mm
-                        ))
-                        .on_hover_text("Top / outside / bottom / inside");
+                        self.document_strip(ui);
                         return;
                     };
 
@@ -1505,17 +934,34 @@ impl StudioApp {
         egui::Panel::left("tool_palette")
             .frame(frame)
             .resizable(false)
-            .exact_size(42.0)
+            .exact_size(44.0)
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.5;
+                    let button_height = ((ui.available_height() - 114.) / 11. - 4.).clamp(19., 32.);
+                    ui.spacing_mut().item_spacing.y = 4.;
                     let accent = ui.visuals().selection.stroke.color;
-                    for tool in ToolMode::ALL {
+                    // The original rail order keeps drawing tools together.
+                    for tool in [
+                        ToolMode::Select,
+                        ToolMode::Text,
+                        ToolMode::Image,
+                        ToolMode::Table,
+                        ToolMode::Pen,
+                        ToolMode::DirectSelect,
+                        ToolMode::Rectangle,
+                        ToolMode::Ellipse,
+                        ToolMode::Line,
+                        ToolMode::Measure,
+                        ToolMode::Hand,
+                    ] {
+                        if tool == ToolMode::Hand {
+                            ui.separator();
+                        }
                         let active = self.session.tool == tool;
                         let (rect, resp) =
-                            ui.allocate_exact_size(Vec2::new(29.0, 25.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(32.0, button_height), Sense::click());
                         let fill = if active {
-                            ui.visuals().selection.bg_fill
+                            ui.visuals().extreme_bg_color
                         } else if resp.hovered() {
                             ui.visuals().widgets.hovered.bg_fill
                         } else {
@@ -1535,16 +981,15 @@ impl StudioApp {
                         } else if resp.hovered() {
                             ui.visuals().text_color()
                         } else {
-                            Color32::from_rgb(0xB4, 0xB4, 0xBA)
+                            ui.visuals().weak_text_color()
                         };
                         paint_tool_icon(ui.painter(), rect.center(), tool, fg);
                         if resp.on_hover_text(tool.label()).clicked() {
                             self.session.tool = tool;
                         }
-                        ui.add_space(2.0);
                     }
 
-                    ui.add_space(8.0);
+                    ui.add_space(5.0);
                     ui.separator();
                     ui.add_space(6.0);
 
@@ -1610,6 +1055,7 @@ impl StudioApp {
                         } else {
                             ui.visuals().extreme_bg_color
                         })
+                        .frame(w_active)
                         .min_size(Vec2::new(30.0, 22.0));
                     if ui
                         .add(w_btn)
@@ -1627,9 +1073,9 @@ impl StudioApp {
         let frame = Frame::NONE
             .fill(ui.visuals().panel_fill)
             .inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 8,
+                left: 13,
+                right: 13,
+                top: 0,
                 bottom: 8,
             })
             .stroke(Stroke::new(
@@ -1638,7 +1084,7 @@ impl StudioApp {
             ));
         egui::Panel::right("inspector_dock")
             .frame(frame)
-            .default_size(300.0_f32.min(dock_width))
+            .default_size(340.0_f32.min(dock_width))
             .min_size(230.0)
             .max_size(dock_width)
             .show(ui, |ui| {
@@ -1651,92 +1097,25 @@ impl StudioApp {
                 if let Some((_, styled)) = &self.inspector_style {
                     ui.set_style(styled.clone());
                 }
-                let primary = if ui.available_width() >= 260.0 {
-                    &[RightTab::Properties, RightTab::Styles, RightTab::Pages, RightTab::Layers][..]
-                } else {
-                    &[RightTab::Properties, RightTab::Styles, RightTab::Pages][..]
-                };
-                ui.horizontal_wrapped(|ui| {
-                    for &tab in primary {
-                        let sel = self.session.right_tab == tab;
-                        let btn = crate::theme_icons::inspector_choice(tab.label(), sel);
-                        let response = ui.add(btn);
-                        if response.clicked() {
-                            self.session.right_tab = tab;
-                        }
-                    }
-                    let active = self.session.right_tab;
-                    let label = egui::RichText::new("Panels").color(if primary.contains(&active) {
-                        ui.visuals().text_color()
-                    } else {
-                        ui.visuals().selection.stroke.color
-                    });
-                    ui.menu_button(label, |ui| {
-                        for (group, tabs) in [
-                            ("Document", &[
-                                (RightTab::Layers, "Layers"),
-                                (RightTab::Links, "Artwork and font links"),
-                                (RightTab::Setup, "Document setup"),
-                                (RightTab::Swatches, "Swatches"),
-                            ][..]),
-                            ("Publishing", &[
-                                (RightTab::Book, "Book"),
-                                (RightTab::DataMerge, "Data merge"),
-                                (RightTab::Translation, "Translation"),
-                                (RightTab::References, "References"),
-                            ][..]),
-                            ("Production", &[
-                                (RightTab::Preflight, "Preflight"),
-                                (RightTab::Proof, "Proof"),
-                                (RightTab::Accessibility, "PDF accessibility"),
-                            ][..]),
-                            ("Workflow", &[
-                                (RightTab::Scripts, "Scripts"),
-                                (RightTab::Collab, "Collaboration"),
-                            ][..]),
-                        ] {
-                            ui.weak(group);
-                            for &(tab, name) in tabs.iter().filter(|(tab, _)| !primary.contains(tab)) {
-                                if ui.selectable_label(active == tab, name).clicked() {
-                                    self.session.right_tab = tab;
-                                    ui.close();
-                                }
-                            }
-                            ui.add_space(3.0);
-                        }
-                    }).response.on_hover_text(if primary.contains(&active) { "More panels" } else { active.label() });
-                });
-                ui.add_space(6.0);
-                ui.separator();
-                ui.add_space(4.0);
+                self.inspector_tabs(ui);
                 match self.session.right_tab {
                     RightTab::Properties => { self.render_properties_inspector(ui); return; }
                     RightTab::Preflight => { self.ui_preflight_tab(ui); return; }
                     RightTab::Pages => { self.ui_pages_tab(ui); return; }
+                    RightTab::References => { self.ui_outline(ui); return; }
                     RightTab::Links => { self.ui_links_tab(ui); return; }
                     _ => {}
                 }
                 egui::ScrollArea::vertical().id_salt(self.session.right_tab.label()).show(ui, |ui| match self.session.right_tab {
+                    RightTab::Templates => self.templates_panel(ui),
                     RightTab::Layers => self.ui_layers_tab(ui),
                     RightTab::Setup => self.ui_setup_tab(ui),
                     RightTab::Styles => self.ui_styles_tab(ui),
                     RightTab::Swatches => self.ui_swatches_tab(ui),
-                    RightTab::Properties | RightTab::Pages | RightTab::Preflight | RightTab::Links => unreachable!("tab owns its scroll area"),
+                    RightTab::References | RightTab::Properties | RightTab::Pages | RightTab::Preflight | RightTab::Links => unreachable!("tab owns its scroll area"),
                     RightTab::Book => self.ui_book_tab(ui),
                     RightTab::DataMerge => self.ui_data_merge_tab(ui),
                     RightTab::Translation => self.ui_translation_tab(ui),
-                    RightTab::References => {
-                        let headings = self.session.headings_summary();
-                        if headings.is_empty() {
-                            ui.label(
-                                egui::RichText::new("No headings indexed yet.").color(ui.visuals().weak_text_color()),
-                            );
-                        } else {
-                            for (title, lvl, pg) in headings {
-                                ui.label(format!("H{lvl}  p.{pg}  —  {title}"));
-                            }
-                        }
-                    }
                     RightTab::Scripts => {
                         ui.label(egui::RichText::new("Pure-Rust Script Console").strong());
                         ui.add(
@@ -1897,55 +1276,7 @@ impl StudioApp {
 
     fn ui_properties_tab(&mut self, ui: &mut egui::Ui) {
         let Some(el) = self.session.selected_frame() else {
-            let settings = &self.session.state.settings;
-            ui.add_space(6.0);
-            ui.heading("Document summary");
-            ui.add_space(4.0);
-            let facts = [
-                (
-                    "Page size",
-                    format!("{:.1} × {:.1} mm", settings.width_mm, settings.height_mm),
-                ),
-                (
-                    "Facing pages",
-                    if settings.facing_pages {
-                        "Enabled"
-                    } else {
-                        "Disabled"
-                    }
-                    .into(),
-                ),
-                ("Bleed", format!("{:.1} mm", settings.bleed_mm)),
-                (
-                    "Column grid",
-                    format!(
-                        "{} cols · {:.1} mm gutter",
-                        settings.column_count, settings.column_gutter_mm
-                    ),
-                ),
-            ];
-            egui::Frame::new()
-                .fill(ui.visuals().faint_bg_color)
-                .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                .corner_radius(6)
-                .inner_margin(10)
-                .show(ui, |ui| {
-                    for (label, value) in facts {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [76.0, 20.0],
-                                egui::Label::new(egui::RichText::new(label).weak()).truncate(),
-                            );
-                            ui.add_sized(
-                                [ui.available_width(), 20.0],
-                                egui::Label::new(egui::RichText::new(&value).strong()).truncate(),
-                            )
-                            .on_hover_text(value);
-                        });
-                    }
-                });
-            ui.add_space(9.0);
-            ui.weak("Select a frame or shape to edit its properties.");
+            self.document_overview(ui);
             return;
         };
         let sel_id = el.id().to_owned();
@@ -3222,6 +2553,13 @@ impl StudioApp {
                 }
             }
         });
+        if ui
+            .button("Go to page or heading…")
+            .on_hover_text("Ctrl+G")
+            .clicked()
+        {
+            self.show_outline();
+        }
         ui.menu_button("Add from template", |ui| {
             for tpl in self.session.templates() {
                 if ui.button(tpl.name).clicked() {
@@ -4106,28 +3444,6 @@ impl StudioApp {
         });
     }
 
-    fn ui_book_tab(&mut self, ui: &mut egui::Ui) {
-        if ui.button("Open Book Archive (.rectobook)…").clicked() {
-            if let Some(p) = FileDialog::new()
-                .add_filter("Recto Book", &["rectobook", "json"])
-                .pick_file()
-            {
-                if let Err(e) = self.session.open_book_archive_path(&p) {
-                    self.session.status_message = e;
-                }
-            }
-        }
-        if let Some(ref b) = self.session.book_manifest {
-            ui.strong(&b.title);
-            for ch in &b.chapters {
-                ui.label(format!(
-                    "• {} (p.{}, {}pp)",
-                    ch.title, ch.start_page_number, ch.page_count
-                ));
-            }
-        }
-    }
-
     fn ui_data_merge_tab(&mut self, ui: &mut egui::Ui) {
         ui.label("CSV / JSON Dataset");
         ui.add(
@@ -5009,50 +4325,23 @@ impl StudioApp {
         egui::CentralPanel::default()
             .frame(panel_frame)
             .show(ui, |ui| {
-                let (bar, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.0), Sense::hover());
-                let button = Rect::from_min_size(
-                    Pos2::new((bar.right() - 110.0).max(bar.left()), bar.top() + 3.0),
-                    Vec2::new(104.0, 22.0),
-                );
-                let mut controls = ui.new_child(
-                    egui::UiBuilder::new()
-                        .id_salt("canvas_controls")
-                        .max_rect(bar),
-                );
-                let preview_message = if self.session.pdf_proof_mode {
-                    self.gpu_cache.proof_message(&self.session)
-                } else {
-                    self.gpu_cache
-                        .preparing_text()
-                        .then_some("Preparing page text…")
-                };
-                if let Some(message) = preview_message.filter(|_| !self.show_spread_overview) {
-                    let status = Rect::from_min_max(
-                        bar.min + Vec2::new(10.0, 0.0),
-                        Pos2::new(button.left() - 6.0, bar.bottom()),
-                    );
-                    ui.painter().with_clip_rect(status).text(
-                        Pos2::new(bar.left() + 10.0, bar.center().y),
-                        Align2::LEFT_CENTER,
-                        message,
-                        FontId::proportional(11.0),
-                        ui.visuals().weak_text_color(),
-                    );
-                }
-                let label = if self.show_spread_overview {
-                    "Back to spread"
-                } else {
-                    "All spreads"
-                };
-                if controls.put(button, egui::Button::new(label)).clicked() {
-                    self.toggle_spread_overview();
-                }
                 if self.show_spread_overview {
+                    if ui.button("Back to spread").clicked() {
+                        self.toggle_spread_overview();
+                    }
                     self.render_spread_overview(ui);
                     return;
                 }
                 let rect = ui.available_rect_before_wrap();
+                if let Some(spread) = self.session.active_spread() {
+                    let (_, fit, _) =
+                        spread_transform(rect, &self.session.state, spread, 1., [0.; 2]);
+                    self.fit_ratio = fit * 25.4 / 96.;
+                    if std::mem::take(&mut self.start_actual_size) {
+                        self.session.zoom = (1. / self.fit_ratio).clamp(0.2, 6.);
+                        ctx.request_repaint();
+                    }
+                }
                 let content_rect = canvas_content_rect(rect);
                 ui.allocate_rect(rect, Sense::hover());
                 let resp = ui.interact(
@@ -5599,6 +4888,46 @@ impl StudioApp {
                         );
                     }
                 }
+                let preview_message =
+                    if self.session.pdf_proof_mode || self.session.preview_plate.is_process() {
+                        self.gpu_cache.proof_message(&self.session)
+                    } else {
+                        None
+                    };
+                let button = Rect::from_min_size(
+                    Pos2::new(rect.right() - 99., rect.top() + 34.),
+                    Vec2::new(85., 30.),
+                );
+                if let Some(message) = preview_message {
+                    let status = Rect::from_min_max(
+                        Pos2::new(rect.left() + 34., button.top()),
+                        button.left_bottom() - Vec2::new(8., 0.),
+                    );
+                    ui.painter().rect_filled(status, 4, ui.visuals().panel_fill);
+                    ui.painter().with_clip_rect(status).text(
+                        status.left_center() + Vec2::new(6., 0.),
+                        Align2::LEFT_CENTER,
+                        message,
+                        FontId::proportional(11.),
+                        ui.visuals().text_color(),
+                    );
+                }
+                let mut controls = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("canvas_controls")
+                        .max_rect(button),
+                );
+                if controls
+                    .put(
+                        button,
+                        egui::Button::new(egui::RichText::new("All spreads").strong().size(11.))
+                            .fill(ui.visuals().extreme_bg_color)
+                            .corner_radius(5),
+                    )
+                    .clicked()
+                {
+                    self.toggle_spread_overview();
+                }
             });
     }
 
@@ -5611,23 +4940,8 @@ impl StudioApp {
             ModalDialog::FindChange => {
                 egui::Window::new("Find / Change")
                     .open(&mut open)
-                    .show(ctx, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Find:");
-                            ui.text_edit_singleline(&mut self.session.find_query);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Change to:");
-                            ui.text_edit_singleline(&mut self.session.replace_text);
-                        });
-                        ui.checkbox(&mut self.session.find_case_sensitive, "Case sensitive");
-                        if ui.button("Replace All").clicked() {
-                            let q = self.session.find_query.clone();
-                            let r = self.session.replace_text.clone();
-                            let c = self.session.find_case_sensitive;
-                            self.session.find_and_replace(&q, &r, c);
-                        }
-                    });
+                    .resizable(false)
+                    .show(ctx, |ui| self.search_controls(ui));
             }
             ModalDialog::QuickApply => {
                 egui::Window::new("Quick Apply")
@@ -5658,34 +4972,12 @@ impl StudioApp {
             }
             ModalDialog::NewProject => {
                 egui::Window::new("New Publication")
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                     .open(&mut open)
-                    .show(ctx, |ui| {
-                        ui.text_edit_singleline(&mut self.session.new_title);
-                        ui.checkbox(&mut self.session.new_facing, "Facing Pages");
-                        ui.horizontal(|ui| {
-                            for (label, p) in [
-                                ("Trade 6×9", PagePreset::BookTrade6x9),
-                                ("A4", PagePreset::A4),
-                                ("US Letter", PagePreset::UsLetter),
-                                ("Zine A5", PagePreset::ZineA5),
-                            ] {
-                                ui.selectable_value(&mut self.session.new_preset, p, label);
-                            }
-                        });
-                        if ui
-                            .add_enabled(
-                                self.linked_edit.is_none(),
-                                egui::Button::new("Create Document"),
-                            )
-                            .clicked()
-                        {
-                            let t = self.session.new_title.clone();
-                            let p = self.session.new_preset.clone();
-                            let f = self.session.new_facing;
-                            self.session.new_publication(&t, p, f);
-                            self.session.modal = None;
-                        }
-                    });
+                    .resizable(false)
+                    .collapsible(false)
+                    .default_width(372.0)
+                    .show(ctx, |ui| self.new_publication_dialog(ui));
             }
             ModalDialog::StoryEditor => {
                 egui::Window::new("Story Editor")
@@ -6071,7 +5363,7 @@ impl StudioApp {
                 self.project_save = Some(ProjectSave {
                     path,
                     document: self.session.document_generation,
-                    revision: self.session.canvas_revision,
+                    revision: self.session.document_revision(),
                     close_after_save: false,
                     export_label,
                     result,
@@ -6114,7 +5406,7 @@ impl StudioApp {
                 self.session.status_message = message;
                 if save.close_after_save
                     && self.session.document_generation == save.document
-                    && self.session.canvas_revision == save.revision
+                    && self.session.document_revision() == save.revision
                     && !self.session.dirty
                     && self.drag_move.is_none()
                 {
@@ -6124,7 +5416,7 @@ impl StudioApp {
             Ok(WriteOutcome::Saved(length))
                 if self.session.document_generation == save.document =>
             {
-                let up_to_date = self.session.canvas_revision == save.revision
+                let up_to_date = self.session.document_revision() == save.revision
                     && !self.title_edited
                     && self.drag_resize.as_ref().is_none_or(|drag| !drag.resized)
                     && self.pending_control_edit.is_none()
@@ -6152,8 +5444,24 @@ impl StudioApp {
         }
     }
 
+    fn start_book_load(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+        self.start_publication_load(ctx, "Assembling book…".into(), move || {
+            let (publication, count) = StudioSession::read_book_path(&path)?;
+            Ok(LoadedProject {
+                publication,
+                save_path: None,
+                message: format!("Assembled book archive ({count} chapters)."),
+            })
+        });
+    }
+
     fn import_publication_file(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
-        if StudioSession::is_manuscript_path(&path) {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rectobook"))
+        {
+            self.start_book_load(ctx, path);
+        } else if StudioSession::is_manuscript_path(&path) {
             let message = format!(
                 "Paginating {}…",
                 path.file_name().unwrap_or_default().to_string_lossy()
@@ -6235,7 +5543,7 @@ impl StudioApp {
             Ok(_) => {
                 self.session.status_message = message;
                 self.project_load = Some(ProjectLoad {
-                    revision: self.session.canvas_revision,
+                    revision: self.session.document_revision(),
                     font_generation,
                     result,
                 });
@@ -6260,14 +5568,9 @@ impl StudioApp {
         let pending = self.project_load.take().expect("checked pending load");
         match result {
             Ok(project)
-                if self.session.canvas_revision == pending.revision
+                if self.session.document_revision() == pending.revision
                     && self.session.fonts.generation() == pending.font_generation
-                    && !self.title_edited
-                    && self.pending_control_edit.is_none()
-                    && self.drag_move.is_none()
-                    && self.drag_resize.is_none()
-                    && self.canvas_text_edit.is_none()
-                    && self.linked_edit.is_none() =>
+                    && !self.edit_in_progress() =>
             {
                 self.session.replace_prepared_publication(
                     project.publication,
@@ -6317,6 +5620,7 @@ impl StudioApp {
         }
         self.finish_project_save(&ctx);
         self.finish_linked_edit();
+        self.finish_search();
         self.finish_project_load();
         self.finish_text_fit();
         self.finish_font_import();
@@ -6354,73 +5658,7 @@ impl StudioApp {
         self.render_control_strip(ui);
         log_section("contextual controls");
 
-        let status_frame = Frame::NONE
-            .fill(ui.visuals().faint_bg_color)
-            .inner_margin(Margin {
-                left: 10,
-                right: 10,
-                top: 3,
-                bottom: 3,
-            })
-            .stroke(Stroke::new(
-                1.0,
-                ui.visuals().widgets.noninteractive.bg_stroke.color,
-            ));
-        egui::Panel::bottom("status_bar")
-            .frame(status_frame)
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let (save_status, save_color) = if self.session.dirty {
-                        ("Modified", ui.visuals().text_color())
-                    } else {
-                        ("Saved locally", Color32::from_rgb(0x10, 0x91, 0x73))
-                    };
-                    ui.label(
-                        egui::RichText::new(save_status)
-                            .size(11.0)
-                            .color(save_color),
-                    );
-                    ui.separator();
-                    let issues = self.session.preflight_issues().len();
-                    let errors = self.session.preflight_error_count() > 0;
-                    let (preflight, color) = match (errors, issues) {
-                        (_, 0) => (
-                            "Preflight: No issues".to_owned(),
-                            Color32::from_rgb(0x10, 0x91, 0x73),
-                        ),
-                        (true, _) => (format!("Preflight: {issues} issues"), ACCENT_BLEED),
-                        (false, _) => (
-                            format!("Preflight: {issues} warnings"),
-                            ui.visuals().text_color(),
-                        ),
-                    };
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(preflight).size(11.0).color(color),
-                            )
-                            .frame(false),
-                        )
-                        .clicked()
-                    {
-                        self.preflight_frame_filter = None;
-                        self.session.right_tab = RightTab::Preflight;
-                        self.show_inspector = true;
-                    }
-                    ui.separator();
-                    ui.label(egui::RichText::new(self.session.tool.label()).size(11.0));
-                    ui.separator();
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&self.session.status_message)
-                                .size(11.0)
-                                .color(ui.visuals().weak_text_color()),
-                        )
-                        .truncate(),
-                    )
-                    .on_hover_text(&self.session.status_message);
-                });
-            });
+        self.render_footer(ui);
 
         self.render_tool_palette(ui);
         log_section("status and tools");
@@ -6500,18 +5738,13 @@ mod tests {
     }
 
     #[test]
-    fn startup_document_summary_lays_out_in_one_pass() {
+    fn startup_document_overview_lays_out_in_one_pass() {
         let ctx = egui::Context::default();
         let mut app = StudioApp::new_with_context(&ctx);
         app.session.select_single(None);
         let output = render_test_frame(&ctx, &mut app);
         assert_eq!(output.platform_output.num_completed_passes, 1);
-        for label in [
-            "Document summary",
-            "Page size",
-            "Facing pages",
-            "Column grid",
-        ] {
+        for label in ["Document overview", "Page setup", "3 · Facing", "Columns"] {
             assert!(
                 output.shapes.iter().any(|item| matches!(
                     &item.shape, egui::Shape::Text(text) if text.galley.text() == label
@@ -7140,6 +6373,48 @@ mod tests {
         app.session.commit_title_edit();
         assert!(app.session.undo());
         assert_eq!(app.session.state.settings.title, "Prepared publication");
+    }
+
+    #[test]
+    fn book_worker_keeps_edits_and_only_adopts_matching_chapters() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("example.rectobook");
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        let book = serde_json::json!({
+            "version": 2, "title": "Collected work",
+            "chapters": [{"id":"one", "name":"one.recto", "recto":true, "state":app.session.state}]
+        });
+        std::fs::write(&path, book.to_string()).unwrap();
+        let finish = |app: &mut StudioApp| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.project_load.is_some() {
+                app.finish_project_load();
+                assert!(std::time::Instant::now() < deadline, "book import stalled");
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        };
+        let original = app.session.state.settings.title.clone();
+        app.import_publication_file(&ctx, path.clone());
+        assert!(app.project_load.is_some());
+        assert_eq!(app.session.state.settings.title, original);
+        app.session
+            .set_frame_reading_order("elem-img-left", Some(17));
+        finish(&mut app);
+        assert_eq!(app.session.state.settings.title, original);
+        assert!(app.session.book_manifest.is_none());
+        assert!(app.session.status_message.contains("canceled"));
+
+        app.start_book_load(&ctx, path);
+        finish(&mut app);
+        assert_eq!(app.session.state.settings.title, "Collected work");
+        assert_eq!(
+            app.session.book_manifest.as_ref().unwrap().chapters[0].page_count,
+            3
+        );
+        assert!(app.session.current_file.is_none());
+        app.session.new_publication("Next", PagePreset::A4, false);
+        assert!(app.session.book_manifest.is_none());
     }
 
     #[test]

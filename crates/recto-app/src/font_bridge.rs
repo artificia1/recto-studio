@@ -200,7 +200,9 @@ pub fn egui_font_id_for_style(
             continue;
         }
         let emb_name = FontFamily::Name(clean.into());
-        if defs.families.contains_key(&emb_name) {
+        // Only a document face overrides the style resolution below.
+        // Generic names like "serif" also exist in defs.families.
+        if defs.font_data.contains_key(&format!("emb_{clean}")) {
             return FontId::new(px_size.max(2.0), emb_name);
         }
     }
@@ -229,4 +231,25 @@ pub fn egui_font_id_for_style(
         FontFamily::Name("serif".into())
     };
     FontId::new(px_size.max(2.0), family)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generic_fallback_does_not_swallow_bold_or_italic() {
+        let defs =
+            build_egui_font_definitions(&SystemFontBlobs::default(), &[], &FontManager::new());
+        for (family, bold, italic, name) in [
+            ("Georgia, serif", true, false, "serif_bold"),
+            ("serif", false, true, "serif_italic"),
+            ("Inter, sans-serif", true, false, "sans_bold"),
+        ] {
+            assert_eq!(
+                egui_font_id_for_style(family, bold, italic, 12., &defs).family,
+                FontFamily::Name(name.into())
+            );
+        }
+    }
 }
