@@ -18,6 +18,9 @@ getrandom = "0.4"
 egui = { version = "0.37.0", default-features = false, features = ["bytemuck", "default_fonts"] }
 tiny-skia.workspace = true
 skrifa.workspace = true
+fontdb = "0.24"
+write-fonts = { version = "0.48.1", features = ["read"] }
+wuff = { version = "0.2.10", default-features = false, features = ["brotli"] }
 image.workspace = true
 rfd.workspace = true
 arboard.workspace = true

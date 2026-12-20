@@ -593,6 +593,10 @@ impl StudioApp {
                 }
             }
         });
+        if ui.button("Font library…").clicked() {
+            self.font_browser.open = true;
+            ui.close();
+        }
         if ui.button("Save Recovery Checkpoint").clicked() {
             self.session.status_message = match self.session.save_recovery_checkpoint() {
                 Ok(()) => "Saved crash recovery checkpoint.".into(),

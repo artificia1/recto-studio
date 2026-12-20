@@ -1,5 +1,7 @@
 mod find;
+mod fonts;
 pub(crate) use find::{Replacements, Resume, SearchResults};
+pub(crate) use fonts::FontBatch;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -472,76 +474,6 @@ impl TextFitRequest {
 struct PreparedFonts {
     manager: Arc<FontManager>,
     definitions: egui::FontDefinitions,
-}
-
-pub(crate) struct ImportedFont {
-    asset: FontAsset,
-    font: LoadedFont,
-}
-
-impl ImportedFont {
-    pub(crate) fn read(path: &Path) -> Result<Self, String> {
-        use std::io::Read;
-        let file_name = path
-            .file_name()
-            .ok_or("Choose a font file.")?
-            .to_string_lossy()
-            .into_owned();
-        const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
-        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let mut bytes = Vec::new();
-        file.take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err("Font files must be 64 MiB or smaller.".into());
-        }
-        if bytes.starts_with(b"ttcf") {
-            return Err("Choose an individual font face in TTF or OTF format.".into());
-        }
-        let mut font = LoadedFont::from_bytes(file_name.clone(), bytes, Default::default())?;
-        if font.permissions.no_embedding
-            || font.permissions.bitmap_only
-            || !font.permissions.editable
-        {
-            return Err(
-                "This font's embedding permissions do not allow saving it in an editable project."
-                    .into(),
-            );
-        }
-        let original = font.display_name().unwrap_or_else(|| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-        let clean_name = original.replace(
-            |ch: char| ch.is_control() || matches!(ch, ',' | '"' | '\'' | '\\'),
-            " ",
-        );
-        let family: String = clean_name.trim().chars().take(200).collect();
-        font.family = if family.is_empty() {
-            "Imported Font".into()
-        } else {
-            family
-        };
-        let extension = if font.has_cff || font.has_cff2 {
-            "otf"
-        } else {
-            "ttf"
-        };
-        let file_name = format!(
-            "{}.{extension}",
-            path.file_stem().unwrap_or_default().to_string_lossy()
-        );
-        let asset = FontAsset {
-            family: font.family.clone(),
-            file_name,
-            data: encode_base64(&font.sfnt_bytes).into(),
-            variations: None,
-        };
-        Ok(Self { asset, font })
-    }
 }
 
 impl PreparedPublication {
@@ -2010,36 +1942,6 @@ impl StudioSession {
         self.font_defs = prepare_editor_fonts(&self.state, &self.system_fonts, &manager);
         self.fonts = manager;
         self.fonts_dirty = true;
-    }
-
-    pub(crate) fn add_document_font(&mut self, mut imported: ImportedFont) {
-        let embedded = self.state.embedded_fonts.get_or_insert_with(Vec::new);
-        if let Some(existing) = embedded.iter().find(|asset| {
-            asset.file_name == imported.asset.file_name && asset.data == imported.asset.data
-        }) {
-            self.status_message =
-                format!("{} is already available in this document.", existing.family);
-            return;
-        }
-        let base = imported.asset.family.clone();
-        let mut suffix = 2;
-        while embedded
-            .iter()
-            .any(|asset| asset.family.eq_ignore_ascii_case(&imported.asset.family))
-            || self.fonts.has_exact_family(&imported.asset.family)
-        {
-            imported.asset.family = format!("{base} ({suffix})");
-            suffix += 1;
-        }
-        let family = imported.asset.family.clone();
-        imported.font.family.clone_from(&family);
-        let manager = Arc::new(self.fonts.snapshot());
-        manager.register_loaded_font(imported.font);
-        embedded.push(imported.asset);
-        self.font_defs = build_egui_font_definitions(&self.system_fonts, embedded, &manager);
-        self.fonts = manager;
-        self.fonts_dirty = true;
-        self.record_document_change(format!("Imported {family}. Choose it under Typeface."));
     }
 
     pub(crate) fn history_entries(
@@ -4717,9 +4619,8 @@ mod history_tests {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../recto-export/tests/fixtures/fonts/SourceSansPro-Regular.otf");
         let mut studio = StudioSession::default();
-        let imported = ImportedFont::read(&path).unwrap();
-        assert!(imported.font.has_cff);
-        studio.add_document_font(imported);
+        let imported = FontBatch::read(vec![(path, None)]);
+        assert!(studio.add_document_fonts(imported).is_empty());
         let assets = studio.state.embedded_fonts.as_ref().unwrap();
         let family = assets.last().unwrap().family.clone();
         assert!(family.contains("Source Sans"), "{family}");

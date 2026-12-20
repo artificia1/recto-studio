@@ -94,7 +94,7 @@ See the [Rust development plan](RUST_ROADMAP.md) for current desktop gaps and pr
 | --- | --- |
 | **Long documents** | Book assembly with chapter refresh and cross-chapter references, automatic story pagination, section labels, tables of contents, multi-level indexes, footnotes and endnotes, and numbered figures and tables |
 | **Typography** | Paragraph and character styles, baseline grids, column balancing, optical margins, copyfit, supported CJK composition, editable LaTeX equations, and variable-font controls |
-| **Font files** | TTF, OTF, WOFF and WOFF2 import, face selection from TTC and OTC collections, document-wide font replacement, and searchable PDF embedding for supported static and variable fonts |
+| **Font files** | Search installed faces, batch import TTF, OTF, WOFF, WOFF2, TTC and OTC, and embed permitted document fonts for offline use |
 | **Artwork** | Bézier and freehand tools, editable linear and radial gradients, shape-to-path conversion, text wrap, reusable artwork, and alignment and distribution |
 | **Tables and catalogs** | Linked table continuations, repeating headers and footers, row splitting and vertical merges, data merge, and conditional editions |
 | **Press and review** | ICC conversion, separations and ink-coverage previews, printer profiles, spot inks, PDF/X candidates, approved book proofs with revision and cover checks, PDF comment import, and booklet imposition |

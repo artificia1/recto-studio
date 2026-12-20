@@ -1,4 +1,5 @@
 mod find;
+mod fonts;
 mod footer;
 mod header;
 mod history;
@@ -30,7 +31,7 @@ use crate::gpu_canvas::{
 };
 use crate::snap::hit_test_selectable_element;
 use crate::studio::{
-    ImportedFont, InterchangeFormat, LinkedTextEdit, ModalDialog, PreparedPublication,
+    FontBatch, InterchangeFormat, LinkedTextEdit, ModalDialog, PreparedPublication,
     PublicationExport, RightTab, StudioSession, TextFit, TextFitResult, ToolMode,
 };
 use crate::theme_icons::{
@@ -216,6 +217,7 @@ fn typeface_picker(
     width: f32,
     family: &mut String,
     embedded: &[FontAsset],
+    browse: &mut bool,
 ) -> (bool, egui::Response) {
     let selected = family.split(',').next().unwrap_or("").trim();
     let mut choice = None;
@@ -229,6 +231,11 @@ fn typeface_picker(
             selected
         })
         .show_ui(ui, |ui| {
+            if ui.button("Browse fonts…").clicked() {
+                *browse = true;
+                ui.close();
+            }
+            ui.separator();
             for (name, value) in [
                 ("Georgia", "Georgia, serif"),
                 ("Times New Roman", "Times New Roman, serif"),
@@ -283,7 +290,7 @@ struct PendingTextFit {
 
 struct PendingFontImport {
     document: u64,
-    result: std::sync::mpsc::Receiver<Result<ImportedFont, String>>,
+    result: std::sync::mpsc::Receiver<FontBatch>,
 }
 
 struct PendingLinkedEdit {
@@ -512,6 +519,7 @@ pub struct StudioApp {
     project_load: Option<ProjectLoad>,
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
+    font_browser: fonts::FontBrowser,
     footnote_draft: Option<(u64, String, String)>,
     search: Option<find::Pending>,
     search_preview: Option<find::Preview>,
@@ -592,6 +600,7 @@ impl StudioApp {
             project_load: None,
             text_fit: None,
             font_import: None,
+            font_browser: Default::default(),
             footnote_draft: None,
             search: None,
             search_preview: None,
@@ -823,6 +832,7 @@ impl StudioApp {
                                 .embedded_fonts
                                 .as_deref()
                                 .unwrap_or_default(),
+                            &mut self.font_browser.open,
                         );
                         typo_changed |= family_changed;
 
@@ -1978,6 +1988,7 @@ impl StudioApp {
                     .embedded_fonts
                     .as_deref()
                     .unwrap_or_default(),
+                &mut self.font_browser.open,
             );
             response.labelled_by(label);
             changed
@@ -1991,7 +2002,7 @@ impl StudioApp {
                     "Import font…"
                 }),
             )
-            .on_hover_text("Embed a TTF, OTF, or WOFF font in this publication.")
+            .on_hover_text("Add one or more TTF, OTF, TTC, OTC, WOFF or WOFF2 files.")
             .clicked();
         for (label, control) in [
             (
@@ -2276,12 +2287,7 @@ impl StudioApp {
         let previous = frame.prev_frame_id.clone();
         let next = frame.next_frame_id.clone();
         if import_font {
-            if let Some(path) = FileDialog::new()
-                .add_filter("Font files", &["ttf", "otf", "woff"])
-                .pick_file()
-            {
-                self.start_font_import(ui.ctx(), path);
-            }
+            self.choose_font_files(ui.ctx());
         }
         if style_changed {
             self.apply_properties_paragraph_style(id, paragraph_style);
@@ -3954,13 +3960,22 @@ impl StudioApp {
         }
     }
 
-    fn start_font_import(&mut self, ctx: &egui::Context, path: std::path::PathBuf) {
+    fn start_font_import(
+        &mut self,
+        ctx: &egui::Context,
+        files: Vec<(std::path::PathBuf, Option<u32>)>,
+    ) {
+        if self.font_import.is_some() || files.is_empty() {
+            return;
+        }
+        self.font_browser.skipped.clear();
         let (send, result) = std::sync::mpsc::sync_channel(1);
         let ctx = ctx.clone();
         match std::thread::Builder::new()
             .name("recto-font-import".into())
             .spawn(move || {
-                let _ = send.send(ImportedFont::read(&path));
+                crate::lower_background_thread_priority();
+                let _ = send.send(FontBatch::read(files));
                 ctx.request_repaint();
             }) {
             Ok(_) => {
@@ -3996,14 +4011,15 @@ impl StudioApp {
             Ok(result) => result,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                Err("The font import worker stopped.".into())
+                self.font_import = None;
+                self.session.status_message = "The font import worker stopped.".into();
+                return;
             }
         };
         self.font_import = None;
-        match result {
-            Ok(font) => self.session.add_document_font(font),
-            Err(error) => self.session.status_message = format!("Could not import font: {error}"),
-        }
+        self.font_browser.skipped = self.session.add_document_fonts(result);
+        self.font_browser.document = self.session.document_generation;
+        self.font_browser.open |= !self.font_browser.skipped.is_empty();
     }
 
     fn finish_text_fit(&mut self) {
@@ -5704,7 +5720,20 @@ impl StudioApp {
                 .and_then(|ext| ext.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            if matches!(extension.as_str(), "recto" | "rectoarchive" | "json") {
+            if matches!(
+                extension.as_str(),
+                "ttf" | "otf" | "ttc" | "otc" | "woff" | "woff2"
+            ) {
+                let files = ctx.input(|input| {
+                    input
+                        .raw
+                        .dropped_files
+                        .iter()
+                        .map(|f| (f.path().to_path_buf(), None))
+                        .collect()
+                });
+                self.start_font_import(&ctx, files);
+            } else if matches!(extension.as_str(), "recto" | "rectoarchive" | "json") {
                 self.start_project_load(&ctx, path);
             } else {
                 self.import_publication_file(&ctx, path);
@@ -5727,6 +5756,7 @@ impl StudioApp {
         log_section("inspector");
         self.render_center_canvas(&ctx, ui);
         self.render_modals(&ctx);
+        self.render_font_browser(&ctx);
         self.render_footnote_dialog(&ctx);
         log_section("canvas and dialogs");
         #[cfg(any(target_os = "windows", test))]
