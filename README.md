@@ -68,13 +68,13 @@ Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLE
 
 Open **History** on the toolbar to review the last 80 document states in the current session. Select any entry to jump directly to it. **Current** marks the active state. You can return to newer entries with **Redo** until you make a new edit. Opening another document starts a new history. For saved recovery points, use **Recovery checkpoints** in this panel or **File → Crash Recovery**.
 
-Press **Ctrl+F** for **Find / Change**. Enter a phrase and press **Enter** or click **Find matches**. Use **Previous** and **Next** to review each occurrence in context, including phrases that cross a linked frame boundary. Expand **Skipped entries** to see why some text is protected.
+Press **Ctrl+F** for **Find / Change**. Enter a phrase and press **Enter** or click **Find matches**. Use **Previous** and **Next** to review each occurrence in context, including phrases that cross a linked frame boundary. The canvas highlights each visible part of the selected match. Expand **Skipped entries** to see why some text is protected.
 
 **Change** edits the highlighted occurrence and advances to the next one. **Replace All** applies the editable matches in one undo step. A blank replacement switches the actions to **Delete match** and **Delete all**. Searches are literal and stay within a paragraph. A replacement inherits the first matched character’s style. Linked stories reflow together. If the publication changes during a search, run the search again.
 
 In **Setup**, adjust the baseline grid spacing in points and its starting position in millimetres. Turn off **Show baseline guides** to hide the lines while keeping paragraph snapping active.
 
-IDML import reads inherited paragraph typography and grid preferences. IDML export writes paragraph styles, styled text runs and page markers. Review linked stories and page breaks before delivery. The current exporter writes a separate story for each frame.
+IDML export writes one story per linked chain, including overset text, and one per independent frame. Recto’s round-trip tests check frame links, named character style inheritance, paragraph typography, grid preferences and page markers. CI also checks package structure. [Check the handoff](INDESIGN_IMPORT.md) in a licensed copy of InDesign before relying on page breaks or visual fidelity.
 
 Use **Display** in the status bar for fast image outlines, the typical editable view or a high-quality PDF proof. The **Plates** selector simulates process inks from the RGB proof and marks spot-tagged frames. **TAC Heatmap** flags frame colors over the configured ink limit. Check image pixels, overlaps and final separations with a print validator.
 
