@@ -1146,7 +1146,9 @@ impl ApplicationHandler<UserEvent> for HostState {
         };
 
         if matches!(event, WindowEvent::CloseRequested) {
-            if !self.app.defer_close_for_save() {
+            if self.app.defer_close_for_save() {
+                window.request_redraw();
+            } else {
                 event_loop.exit();
             }
             return;

@@ -526,12 +526,16 @@ impl PreparedPublication {
                 let chain = recto_core::story::story_frames_from_index(&index, &head.id);
                 let content = recto_core::references::content_of(head);
                 let paragraphs = recto_layout::story_layout::StoryParagraphIndex::new(&content);
-                let ranges = paragraphs.reflow_ranges(
-                    &chain,
-                    &state.paragraph_styles,
-                    state.character_styles.as_deref().unwrap_or_default(),
-                    &manager,
-                );
+                let ranges = paragraphs
+                    .reflow_edit_on_grid(
+                        None,
+                        &chain,
+                        &state.paragraph_styles,
+                        state.character_styles.as_deref().unwrap_or_default(),
+                        &manager,
+                        Some(&state.settings.baseline_grid),
+                    )
+                    .ranges;
                 let last = chain.len().saturating_sub(1);
                 for (position, (frame, range)) in chain.iter().zip(ranges).enumerate() {
                     let end = if position == last {
@@ -3334,7 +3338,10 @@ impl StudioSession {
             &self.state.paragraph_styles,
             self.state.character_styles.as_deref().unwrap_or_default(),
             &self.fonts,
-            &StoryLayoutOptions::default(),
+            &StoryLayoutOptions {
+                baseline_grid: Some(&self.state.settings.baseline_grid),
+                ..Default::default()
+            },
         );
         for (index, ((spread, element), layout)) in [from, to].into_iter().zip(layouts).enumerate()
         {
@@ -3648,12 +3655,13 @@ impl StudioSession {
             next = frame.next_frame_id.as_deref();
         }
         let paragraphs = recto_layout::story_layout::StoryParagraphIndex::new(&story);
-        let plan = paragraphs.reflow_edit(
+        let plan = paragraphs.reflow_edit_on_grid(
             previous,
             &thread,
             &state.paragraph_styles,
             state.character_styles.as_deref().unwrap_or(&[]),
             fonts,
+            Some(&state.settings.baseline_grid),
         );
         let mut frames = Vec::new();
         for (index, range) in plan.ranges.into_iter().enumerate() {

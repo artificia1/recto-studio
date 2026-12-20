@@ -190,7 +190,7 @@ impl StudioApp {
                 .add_filter("Recto Book", &["rectobook", "json"])
                 .pick_file()
             {
-                self.start_book_load(ui.ctx(), path);
+                self.request_document(ui.ctx(), super::unsaved::Action::Book(path));
             }
         }
         ui.add_space(6.0);

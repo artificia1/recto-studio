@@ -1733,6 +1733,20 @@ impl<'a> StoryParagraphIndex<'a> {
         characters: &[CharacterStyle],
         fonts: &FontManager,
     ) -> ThreadReflow {
+        self.reflow_edit_on_grid(previous, thread, styles, characters, fonts, None)
+    }
+
+    /// Match the grid used by the canvas and PDF. Ignoring the grid can
+    /// assign more characters to a frame than the renderer can display.
+    pub fn reflow_edit_on_grid(
+        &self,
+        previous: Option<&Self>,
+        thread: &[&TextElement],
+        styles: &[ParagraphStyle],
+        characters: &[CharacterStyle],
+        fonts: &FontManager,
+        baseline_grid: Option<&BaselineGridSettings>,
+    ) -> ThreadReflow {
         let previous = previous.filter(|old| {
             let mut end = 0;
             for frame in thread {
@@ -1779,6 +1793,7 @@ impl<'a> StoryParagraphIndex<'a> {
             fonts,
             options: &StoryLayoutOptions {
                 position_text: false,
+                baseline_grid,
                 ..Default::default()
             },
         };
@@ -1929,6 +1944,7 @@ pub fn paginate_manuscript(
         };
         let opts = StoryLayoutOptions {
             position_text: false,
+            baseline_grid: Some(&state.settings.baseline_grid),
             ..StoryLayoutOptions::default()
         };
         let env = ComposeEnv {

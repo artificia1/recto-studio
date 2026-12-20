@@ -53,12 +53,15 @@ struct Hit {
     head: Frame,
     paragraph: usize,
     bytes: std::ops::Range<usize>,
-    frame: Frame,
+    frames: std::ops::Range<usize>,
+    chars: std::ops::Range<usize>,
 }
 
 #[derive(Default)]
 pub(crate) struct SearchResults {
     hits: Vec<Hit>,
+    // Shared across all occurrences, in link order.
+    frames: Vec<(Frame, std::ops::Range<usize>)>,
     pub(crate) skipped: Vec<String>,
 }
 
@@ -173,6 +176,12 @@ impl SearchResults {
                         continue;
                     }
                 };
+                let first_frame = results.frames.len();
+                let mut start = 0;
+                for &(end, frame) in &frames {
+                    results.frames.push((frame, start..end));
+                    start = end;
+                }
                 let mut protected_count = 0;
                 let mut offset = 0;
                 for (paragraph, p) in story.paragraphs.iter().enumerate() {
@@ -200,11 +209,14 @@ impl SearchResults {
                         offset += text[last..m.start()].chars().count();
                         last = m.start();
                         let slot = frames.partition_point(|(end, _)| *end <= offset);
+                        let end = offset + m.as_str().chars().count();
+                        let last = frames.partition_point(|(limit, _)| *limit < end);
                         results.hits.push(Hit {
                             head: (si, ei),
                             paragraph,
                             bytes: m.range(),
-                            frame: frames[slot].1,
+                            frames: first_frame + slot..first_frame + last + 1,
+                            chars: offset..end,
                         });
                     }
                     offset += text[last..].chars().count() + 1;
@@ -217,6 +229,23 @@ impl SearchResults {
         Ok(results)
     }
 
+    /// Intersect once per visible continuation. Offsets are local to the
+    /// composition painted in that frame, including at paragraph boundaries.
+    pub(crate) fn spans(
+        &self,
+        n: usize,
+    ) -> impl Iterator<Item = (Frame, std::ops::Range<usize>)> + '_ {
+        self.hits.get(n).into_iter().flat_map(|hit| {
+            self.frames[hit.frames.clone()]
+                .iter()
+                .filter_map(move |(frame, range)| {
+                    let start = hit.chars.start.max(range.start);
+                    let end = hit.chars.end.min(range.end);
+                    (start < end).then(|| (*frame, start - range.start..end - range.start))
+                })
+        })
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.hits.len()
     }
@@ -224,7 +253,10 @@ impl SearchResults {
     pub(crate) fn first_on_or_after(&self, spread: usize) -> usize {
         self.hits
             .iter()
-            .position(|h| h.frame.0 >= spread)
+            .position(|h| {
+                let ((si, _), _) = &self.frames[h.frames.start];
+                *si >= spread
+            })
             .unwrap_or(0)
     }
 
@@ -232,7 +264,8 @@ impl SearchResults {
     // tens of thousands of hits for a common word.
     pub(crate) fn preview(&self, state: &ProjectState, n: usize) -> (usize, String, [String; 3]) {
         let hit = &self.hits[n];
-        let frame = text_frame(state, hit.frame);
+        let (location, _) = &self.frames[hit.frames.start];
+        let frame = text_frame(state, *location);
         let story = source(text_frame(state, hit.head));
         let text = paragraph_text(&story.paragraphs[hit.paragraph]);
         let before = &text[..hit.bytes.start];
@@ -240,7 +273,7 @@ impl SearchResults {
         let begin = before.char_indices().rev().nth(39).map_or(0, |(i, _)| i);
         let end = after.char_indices().nth(40).map_or(after.len(), |(i, _)| i);
         (
-            hit.frame.0,
+            location.0,
             frame.id.clone(),
             [
                 format!("{}{}", if begin > 0 { "…" } else { "" }, &before[begin..]),
@@ -494,6 +527,10 @@ mod tests {
         let phrase = text.chars().skip(edge - 6).take(12).collect::<String>();
         let matches = SearchResults::scan(&s.state, &phrase, true).unwrap();
         assert_eq!(matches.len(), 1);
+        assert_eq!(
+            matches.spans(0).collect::<Vec<_>>(),
+            vec![((0, 0), edge - 6..edge), ((0, 1), 0..6)]
+        );
         let (_, id, preview) = matches.preview(&s.state, 0);
         assert_eq!(id, head);
         assert_eq!(preview[1], phrase);
@@ -523,6 +560,99 @@ mod tests {
         );
         s.export_pdf_path(&tmp.path().join("thread.pdf"), "press")
             .unwrap();
+    }
+
+    #[test]
+    fn styled_find_round_trip_preserves_unicode_notes_and_pdf_reading_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut s = StudioSession::new(Some(tmp.path().join("recovery")));
+        s.new_publication("Reading order", PagePreset::A4, false);
+        let font = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../recto-export/tests/fixtures/fonts/OpenSans-Regular.ttf");
+        assert!(s
+            .add_document_fonts(FontBatch::read(vec![(font, None)]))
+            .is_empty());
+        let family = s.state.embedded_fonts.as_ref().unwrap()[0].family.clone();
+        let words = (0..45).map(|i| format!("row{i:02} ")).collect::<String>();
+        let text = format!("First Straße İ café\n{words}end\nLast ß Élan");
+        let head = s.add_text_frame(20., 20., 110., 26., &text).unwrap();
+        let tail = s.add_text_frame(20., 70., 110., 150., "").unwrap();
+        let CanvasElement::Text(frame) = &mut s.state.spreads[0].elements[0] else {
+            panic!()
+        };
+        let story = frame.story_content.as_mut().unwrap();
+        for p in &mut story.paragraphs {
+            p.runs[0].font_family = Some(family.clone());
+        }
+        story.paragraphs[0].runs[0].underline = Some(true);
+        story.paragraphs[1].runs[0].color = Some("#112288".into());
+        frame.text_content = Some(story.clone());
+        s.append_footnote(&head, "Source note").unwrap();
+        s.link_empty_text_frame(&head, &tail).unwrap();
+        assert_eq!(s.find_and_replace("Straße", "STRASSE", true), 1);
+        assert_eq!(s.find_and_replace("İ", "i", true), 1);
+        let before = text_frame(&s.state, (0, 0));
+        let edge = before.story_end.unwrap();
+        let raw = before.raw_story_text.clone().unwrap();
+        assert_eq!(
+            raw,
+            format!("First STRASSE i café\n{words}end\nLast ß Élan1")
+        );
+        let query = raw.chars().skip(edge - 6).take(12).collect::<String>();
+        let hits = SearchResults::scan(&s.state, &query, true).unwrap();
+        assert_eq!(hits.spans(0).count(), 2, "{query:?} at {edge}");
+        assert_eq!(s.find_and_replace("Élan1", "lost", true), 0);
+        assert_eq!(s.find_and_replace(&query, " revised ", true), 1);
+        let expected = raw.replacen(&query, " revised ", 1);
+        let path = tmp.path().join("unicode.recto");
+        s.save_project_path(&path).unwrap();
+        s.open_project_path(&path).unwrap();
+        let first = text_frame(&s.state, (0, 0));
+        let last = text_frame(&s.state, (0, 1));
+        assert_eq!(first.next_frame_id.as_ref(), Some(&tail));
+        assert_eq!(last.prev_frame_id.as_ref(), Some(&head));
+        assert_eq!(first.story_start, Some(0));
+        assert_eq!(first.story_end, last.story_start);
+        assert_eq!(last.story_end, Some(expected.chars().count()));
+        let story = first.story_content.as_ref().unwrap();
+        assert_eq!(story_text(story), expected);
+        assert_eq!(story.paragraphs[0].runs[0].underline, Some(true));
+        assert_eq!(
+            story.paragraphs[1].runs[0].color.as_deref(),
+            Some("#112288")
+        );
+        assert_eq!(
+            story.paragraphs[2].runs.last().unwrap().note_id.as_ref(),
+            Some(&s.state.settings.footnotes[0].id)
+        );
+        let folder =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-results/text-validation");
+        std::fs::create_dir_all(&folder).unwrap();
+        let pdf = folder.join("find.pdf");
+        s.export_pdf_path(&pdf, "screen").unwrap();
+        std::fs::write(folder.join("find.txt"), &expected).unwrap();
+        // CI extracts the same fixture with pypdf in validate-exports.py.
+        // Poppler also checks it on machines without the Python validators.
+        let output = match std::process::Command::new("pdftotext")
+            .arg("-raw")
+            .arg(&pdf)
+            .arg("-")
+            .output()
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            other => other.unwrap(),
+        };
+        assert!(output.status.success());
+        let actual = String::from_utf8(output.stdout).unwrap();
+        let compact = |s: &str| s.split_whitespace().collect::<String>();
+        assert!(compact(&actual).contains(&compact(&expected)), "{actual}");
+        let lines: Vec<_> = actual.lines().map(compact).collect();
+        let line_of = |token: &str| lines.iter().position(|line| line.contains(token)).unwrap();
+        assert!(line_of("First") < line_of("row00"));
+        assert!(line_of("row00") < line_of("revised"));
+        assert!(line_of("revised") < line_of("row44"));
+        assert!(line_of("row44") < line_of("Last"));
+        assert_eq!(actual.matches("revised").count(), 1);
     }
 
     #[test]

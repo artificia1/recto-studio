@@ -221,6 +221,52 @@ impl StudioApp {
         }
     }
 
+    pub(super) fn paint_search(
+        &self,
+        painter: &egui::Painter,
+        to_screen: &dyn Fn(f64, f64) -> egui::Pos2,
+        scale: f32,
+    ) {
+        let Some(p) = &self.search_preview else {
+            return;
+        };
+        if self.session.modal != Some(super::ModalDialog::FindChange)
+            || !p.key.valid(&self.session)
+            || self.edit_in_progress()
+            || self.search.is_some()
+        {
+            return;
+        }
+        let state = &self.session.state;
+        if !p.results.spans(p.current).all(|((si, ei), _)| {
+            state
+                .spreads
+                .get(si)
+                .and_then(|spread| spread.elements.get(ei))
+                .is_some_and(|element| crate::canvas::element_is_selectable(element, &state.layers))
+        }) {
+            return;
+        }
+        for ((si, ei), range) in p.results.spans(p.current) {
+            if si != state.active_spread_index {
+                continue;
+            }
+            let spread = &state.spreads[si];
+            if let recto_core::model::types::CanvasElement::Text(frame) = &spread.elements[ei] {
+                let dx =
+                    crate::canvas::page_offset_mm(spread, state.settings.width_mm, &frame.page_id);
+                self.gpu_cache.paint_match(
+                    painter,
+                    &self.session,
+                    frame,
+                    range,
+                    &|x, y| to_screen(x + dx, y),
+                    scale,
+                );
+            }
+        }
+    }
+
     fn show_match(&mut self, n: usize) {
         let Some(p) = &mut self.search_preview else {
             return;
@@ -359,6 +405,90 @@ mod tests {
             assert!(start.elapsed().as_secs() < 10);
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn search_overlay_tracks_both_frames_and_rejects_stale_or_locked_matches() {
+        use crate::gpu_canvas::{paint_spread_gpu, CanvasMotion};
+        use recto_core::model::types::CanvasElement;
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        app.session.new_publication("Match", PagePreset::A4, false);
+        let text = (0..55).map(|n| format!("Wi{n:02} ")).collect::<String>();
+        let head = app
+            .session
+            .add_text_frame(20., 30., 65., 18., &text)
+            .unwrap();
+        let tail = app
+            .session
+            .add_text_frame(100., 30., 85., 190., "")
+            .unwrap();
+        app.session.link_empty_text_frame(&head, &tail).unwrap();
+        let Some(CanvasElement::Text(frame)) = app.session.active_frame(&head) else {
+            panic!()
+        };
+        let edge = frame.story_end.unwrap();
+        app.session.find_query = text.chars().skip(edge - 4).take(8).collect();
+        app.session.modal = Some(crate::studio::ModalDialog::FindChange);
+        app.start_search(&ctx, Request::Find(None));
+        wait(&mut app);
+        let draw = |app: &mut StudioApp, scale: f32| {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900., 850.));
+                let painter = ui.painter_at(rect);
+                paint_spread_gpu(
+                    &painter,
+                    rect,
+                    &app.session,
+                    &mut app.gpu_cache,
+                    app.session.active_spread().unwrap(),
+                    None,
+                    CanvasMotion::Idle,
+                );
+                app.paint_search(
+                    &painter,
+                    &|x, y| egui::pos2(x as f32 * scale, y as f32 * scale),
+                    scale,
+                );
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Rect(r)
+                        if r.fill == egui::Color32::from_rgba_unmultiplied(255, 180, 22, 108) =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let rects = draw(&mut app, 2.);
+        assert!(
+            rects.iter().any(|r| r.left() >= 40. && r.right() <= 170.),
+            "{rects:?}"
+        );
+        assert!(
+            rects.iter().any(|r| r.left() >= 200. && r.right() <= 370.),
+            "{rects:?}"
+        );
+        let enlarged = draw(&mut app, 4.);
+        assert_eq!(rects.len(), enlarged.len());
+        for (a, b) in rects.iter().zip(enlarged) {
+            assert!((2. * a.width() - b.width()).abs() < 0.01);
+        }
+        let set_lock = |app: &mut StudioApp, locked| {
+            let CanvasElement::Text(frame) = &mut app.session.state.spreads[0].elements[1] else {
+                panic!()
+            };
+            frame.locked = locked;
+        };
+        set_lock(&mut app, true);
+        assert!(draw(&mut app, 2.).is_empty());
+        set_lock(&mut app, false);
+        app.session.commit_mutation("Intervening edit");
+        assert!(draw(&mut app, 2.).is_empty());
     }
 
     #[test]

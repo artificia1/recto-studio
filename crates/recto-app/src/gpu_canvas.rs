@@ -195,6 +195,76 @@ struct CachedStory {
 }
 
 impl CachedStory {
+    // Visit the galleys actually drawn, including the previous zoom rendition
+    // while sharper glyphs are pending. Never request layout from the overlay.
+    fn match_rects(
+        &self,
+        range: std::ops::Range<usize>,
+        bounds: Rect,
+        scale: f32,
+        mut emit: impl FnMut(Rect),
+    ) {
+        let first = self
+            .comp
+            .lines
+            .partition_point(|line| line.end <= range.start);
+        for (i, line) in self.comp.lines.iter().enumerate().skip(first) {
+            if line.start >= range.end {
+                break;
+            }
+            let Some(prepared) = self.text.get(&i) else {
+                continue;
+            };
+            let (source_scale, visible) = prepared.visible();
+            let mut drawn = visible.iter();
+            let mut start = line.start;
+            for segment in &line.segments {
+                let end = start + segment.text.chars().count();
+                let lo = range.start.max(start);
+                let hi = range.end.min(end);
+                let whitespace = skip_glyphs(segment);
+                let glyphs = if whitespace {
+                    None
+                } else {
+                    let Some(item) = drawn.next() else { break };
+                    Some(item)
+                };
+                if lo < hi {
+                    let rect = if let Some(item) = glyphs {
+                        let Some(row) = item.galley.rows.first() else {
+                            break;
+                        };
+                        let ratio = scale / source_scale;
+                        let origin = bounds.min + (item.pos + row.pos.to_vec2()) * ratio;
+                        let x = |offset: usize| row.x_offset((offset - start).into()) * ratio;
+                        Rect::from_min_max(
+                            origin + Vec2::new(x(lo), 0.),
+                            origin + Vec2::new(x(hi), row.height() * ratio),
+                        )
+                    } else {
+                        let x = |offset: usize| {
+                            segment.x
+                                + segment.width * (offset - start) as f64 / (end - start) as f64
+                        };
+                        Rect::from_min_max(
+                            bounds.min + Vec2::new(x(lo) as f32, line.y as f32) * scale,
+                            bounds.min
+                                + Vec2::new(x(hi) as f32, (line.y + line.height) as f32) * scale,
+                        )
+                    }
+                    .intersect(bounds);
+                    if rect.is_positive() {
+                        emit(rect);
+                    }
+                }
+                if end >= range.end {
+                    break;
+                }
+                start = end;
+            }
+        }
+    }
+
     fn new(size: FrameSize, comp: StoryCompositionResult, notes: Vec<StoryLine>) -> Self {
         let line_font_sizes: Vec<_> = comp
             .lines
@@ -871,6 +941,35 @@ impl GpuRenderCache {
                 worker.latest_draft.lock().unwrap().take();
                 worker.pending.retain(|(_, id)| id != draft.id());
             }
+        }
+    }
+
+    pub(crate) fn paint_match(
+        &self,
+        painter: &Painter,
+        session: &StudioSession,
+        frame: &TextElement,
+        range: std::ops::Range<usize>,
+        to_screen: &dyn Fn(f64, f64) -> Pos2,
+        scale: f32,
+    ) {
+        let epoch = (
+            session.layout_revision,
+            session.fonts.generation(),
+            session.state.active_spread_index,
+        );
+        if self.story_epoch != Some(epoch) || frame.opacity <= 0.0 {
+            return;
+        }
+        let bounds = text_frame_rect(frame, to_screen);
+        if let Some(story) = self
+            .stories
+            .get(&frame.id)
+            .filter(|s| s.size == frame_size(frame) && bounds.intersects(painter.clip_rect()))
+        {
+            story.match_rects(range, bounds, scale, |rect| {
+                painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(255, 180, 22, 108));
+            });
         }
     }
 
@@ -3283,6 +3382,10 @@ fn paint_text_frame(painter: &Painter, t: &TextElement, frame_rect: Rect, px_per
     }
 }
 
+fn skip_glyphs(segment: &recto_layout::story_layout::StorySegment) -> bool {
+    segment.text.trim().is_empty() && !segment.style.underline
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_line_glyphs(
     painter: &Painter,
@@ -3317,7 +3420,7 @@ fn prepare_line_glyphs(
                     break;
                 }
                 prepared.next_segment += 1;
-                if segment.text.trim().is_empty() && !segment.style.underline {
+                if skip_glyphs(segment) {
                     continue;
                 }
                 let style = &segment.style;

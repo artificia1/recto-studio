@@ -114,6 +114,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--render', action='store_true')
     args = parser.parse_args()
+    story = Path('test-results/text-validation/find.pdf')
+    reader = PdfReader(story, strict=True)
+    extracted = '\n'.join(page.extract_text() for page in reader.pages)
+    expected = story.with_suffix('.txt').read_text(encoding='utf-8')
+    assert ''.join(expected.split()) in ''.join(extracted.split()), extracted
+    lines = [''.join(line.split()) for line in extracted.splitlines()]
+    positions = [next(i for i, line in enumerate(lines) if token in line)
+                 for token in ('First', 'row00', 'revised', 'row44', 'Last')]
+    assert positions == sorted(set(positions)), extracted
+    assert extracted.count('revised') == 1, extracted
     folder = Path('test-results/export-validation')
     for landscape in (False, True):
         width, height = (297, 210) if landscape else (210, 297)

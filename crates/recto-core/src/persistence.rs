@@ -771,6 +771,37 @@ mod tests {
     }
 
     #[test]
+    fn partial_recovery_write_keeps_last_readable_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = RecoveryJournal::new(dir.path().to_owned()).unwrap();
+        let mut state = initial_editorial_state();
+        state.settings.title = "Last complete version".into();
+        journal.save_checkpoint("draft", &state, 1, None).unwrap();
+        let path = dir.path().join("draft.recovery.json");
+        let result = persist_file_with(&path, None, |file| {
+            file.write_all(br#"{"entry":{"id":"draft"},"state":"#)
+                .unwrap();
+            file.sync_all().unwrap();
+            assert_eq!(
+                journal.load_checkpoint("draft").unwrap().entry.updated_at,
+                1
+            );
+            Err("Interrupted".into())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            journal
+                .load_checkpoint("draft")
+                .unwrap()
+                .state
+                .settings
+                .title,
+            state.settings.title
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
     fn roundtrips_project_archive_with_checksum_verification() {
         let mut state = initial_editorial_state();
         state.spreads.iter_mut().for_each(|sp| {

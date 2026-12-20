@@ -6,6 +6,7 @@ mod history;
 mod navigation;
 mod new_publication;
 mod overview;
+mod unsaved;
 
 use egui::{
     self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke,
@@ -276,6 +277,7 @@ fn typeface_picker(
 }
 
 struct ProjectLoad {
+    document: u64,
     revision: (u64, u64),
     font_generation: u64,
     result: std::sync::mpsc::Receiver<Result<LoadedProject, String>>,
@@ -311,7 +313,7 @@ struct ProjectSave {
     path: std::path::PathBuf,
     document: u64,
     revision: (u64, u64),
-    close_after_save: bool,
+    after: Option<unsaved::Action>,
     export_label: Option<&'static str>,
     result: std::sync::mpsc::Receiver<Result<WriteOutcome, String>>,
 }
@@ -516,6 +518,7 @@ pub struct StudioApp {
     process_ink_percent: [u8; 4],
     title_edited: bool,
     discard_for_new: bool,
+    unsaved: Option<unsaved::Prompt>,
     project_load: Option<ProjectLoad>,
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
@@ -597,6 +600,7 @@ impl StudioApp {
             process_ink_percent: [0, 0, 0, 100],
             title_edited: false,
             discard_for_new: false,
+            unsaved: None,
             project_load: None,
             text_fit: None,
             font_import: None,
@@ -633,6 +637,9 @@ impl StudioApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.unsaved.is_some() {
+            return;
+        }
         let wants_kb = ctx.egui_wants_keyboard_input();
         if self.session.modal.is_none()
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::G))
@@ -4901,6 +4908,7 @@ impl StudioApp {
                     },
                 );
 
+                self.paint_search(&painter.with_clip_rect(content_rect), &mm_to_pos, px_per_mm);
                 self.render_canvas_text_edit(ui, &mm_to_pos, px_per_mm);
 
                 // Live marquee preview while dragging out a new frame
@@ -5321,14 +5329,10 @@ impl StudioApp {
                                         .button(format!("Restore “{}” ({})", entry.title, entry.id))
                                         .clicked()
                                     {
-                                        if let Ok(rec) = j.load_checkpoint(&entry.id) {
-                                            self.session.replace_state(
-                                                rec.state,
-                                                None,
-                                                format!("Recovered {}.", entry.id),
-                                            );
-                                            self.session.modal = None;
-                                        }
+                                        self.request_document(
+                                            ctx,
+                                            unsaved::Action::Restore(entry.id),
+                                        );
                                     }
                                 }
                             }
@@ -5395,15 +5399,8 @@ impl StudioApp {
             self.session.status_message = "A save or export is already in progress.".into();
             return;
         }
-        self.finish_canvas_text_edit();
-        if self.linked_edit.is_some() {
-            self.session.status_message =
-                "The story is reflowing. Save or export after it finishes.".into();
+        if !self.settle_edits() {
             return;
-        }
-        self.finish_title_edit();
-        if let Some(message) = self.pending_control_edit.take() {
-            self.commit_control_edit(message);
         }
         let snapshot = self.session.snapshot_for_editor_save();
         let (send, result) = std::sync::mpsc::sync_channel(1);
@@ -5439,7 +5436,7 @@ impl StudioApp {
                     path,
                     document: self.session.document_generation,
                     revision: self.session.document_revision(),
-                    close_after_save: false,
+                    after: None,
                     export_label,
                     result,
                 });
@@ -5447,20 +5444,6 @@ impl StudioApp {
             Err(error) => {
                 self.session.status_message = format!("Unable to start document writer: {error}")
             }
-        }
-    }
-
-    pub(crate) fn defer_close_for_save(&mut self) -> bool {
-        self.finish_canvas_text_edit();
-        if self.linked_edit.is_some() {
-            self.session.status_message = "The story is reflowing. Close after it finishes.".into();
-            return true;
-        }
-        if let Some(save) = &mut self.project_save {
-            save.close_after_save = true;
-            true
-        } else {
-            false
         }
     }
 
@@ -5479,24 +5462,20 @@ impl StudioApp {
         match result {
             Ok(WriteOutcome::Exported(message)) => {
                 self.session.status_message = message;
-                if save.close_after_save
-                    && self.session.document_generation == save.document
-                    && self.session.document_revision() == save.revision
-                    && !self.session.dirty
-                    && self.drag_move.is_none()
-                {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if let Some(action) = save.after {
+                    if self.session.document_generation == save.document
+                        && self.session.document_revision() == save.revision
+                        && !self.edit_in_progress()
+                    {
+                        self.request_document(ctx, action);
+                    }
                 }
             }
             Ok(WriteOutcome::Saved(length))
                 if self.session.document_generation == save.document =>
             {
-                let up_to_date = self.session.document_revision() == save.revision
-                    && !self.title_edited
-                    && self.drag_resize.as_ref().is_none_or(|drag| !drag.resized)
-                    && self.pending_control_edit.is_none()
-                    && self.linked_edit.is_none()
-                    && self.canvas_text_edit.is_none();
+                let up_to_date =
+                    self.session.document_revision() == save.revision && !self.edit_in_progress();
                 self.session.dirty = !up_to_date;
                 self.session.status_message = if up_to_date {
                     format!("Saved {} ({length} bytes).", save.path.display())
@@ -5504,8 +5483,8 @@ impl StudioApp {
                     format!("Saved {}. Newer edits are unsaved.", save.path.display())
                 };
                 self.session.current_file = Some(save.path);
-                if save.close_after_save && up_to_date && self.drag_move.is_none() {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if let Some(action) = save.after.filter(|_| up_to_date) {
+                    self.continue_document(ctx, action);
                 }
             }
             Ok(_) => {}
@@ -5618,6 +5597,7 @@ impl StudioApp {
             Ok(_) => {
                 self.session.status_message = message;
                 self.project_load = Some(ProjectLoad {
+                    document: self.session.document_generation,
                     revision: self.session.document_revision(),
                     font_generation,
                     result,
@@ -5643,15 +5623,18 @@ impl StudioApp {
         let pending = self.project_load.take().expect("checked pending load");
         match result {
             Ok(project)
-                if self.session.document_revision() == pending.revision
+                if self.session.document_generation == pending.document
+                    && self.session.document_revision() == pending.revision
                     && self.session.fonts.generation() == pending.font_generation
                     && !self.edit_in_progress() =>
             {
+                let imported = project.save_path.is_none();
                 self.session.replace_prepared_publication(
                     project.publication,
                     project.save_path,
                     project.message,
                 );
+                self.session.dirty = imported;
                 self.show_spread_overview = false;
                 self.session.pan_px = [0.0; 2];
             }
@@ -5734,9 +5717,9 @@ impl StudioApp {
                 });
                 self.start_font_import(&ctx, files);
             } else if matches!(extension.as_str(), "recto" | "rectoarchive" | "json") {
-                self.start_project_load(&ctx, path);
+                self.request_document(&ctx, unsaved::Action::Open(path));
             } else {
-                self.import_publication_file(&ctx, path);
+                self.request_import(&ctx, path);
             }
         }
 
@@ -5756,6 +5739,7 @@ impl StudioApp {
         log_section("inspector");
         self.render_center_canvas(&ctx, ui);
         self.render_modals(&ctx);
+        self.render_unsaved(&ctx);
         self.render_font_browser(&ctx);
         self.render_footnote_dialog(&ctx);
         log_section("canvas and dialogs");

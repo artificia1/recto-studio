@@ -466,7 +466,7 @@ impl StudioApp {
                 .add_filter("Recto Project", &["recto", "rectoarchive", "json"])
                 .pick_file()
             {
-                self.start_project_load(ui.ctx(), path);
+                self.request_document(ui.ctx(), unsaved::Action::Open(path));
             }
             ui.close();
         }
@@ -475,7 +475,7 @@ impl StudioApp {
                 .add_filter("Recto Book", &["rectobook", "json"])
                 .pick_file()
             {
-                self.start_book_load(ui.ctx(), path);
+                self.request_document(ui.ctx(), unsaved::Action::Book(path));
             }
             ui.close();
         }
@@ -524,7 +524,7 @@ impl StudioApp {
                     )
                     .pick_file()
                 {
-                    self.import_publication_file(ui.ctx(), path);
+                    self.request_import(ui.ctx(), path);
                 }
                 ui.close();
             }
@@ -581,7 +581,7 @@ impl StudioApp {
                                 self.session.import_spread_layout_path(&path).map(|_| ())
                             }
                             _ => {
-                                self.import_publication_file(ui.ctx(), path);
+                                self.request_import(ui.ctx(), path);
                                 Ok(())
                             }
                         };
