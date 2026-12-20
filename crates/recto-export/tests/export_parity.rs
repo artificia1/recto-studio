@@ -682,7 +682,7 @@ fn fixture_fonts() -> Vec<recto_core::model::types::FontAsset> {
             recto_core::model::types::FontAsset {
                 family: family.into(),
                 file_name: file_name.into(),
-                data: format!("data:font/ttf;base64,{}", encode_base64(&bytes)),
+                data: format!("data:font/ttf;base64,{}", encode_base64(&bytes)).into(),
                 variations: None,
             }
         })

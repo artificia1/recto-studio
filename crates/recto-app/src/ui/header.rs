@@ -311,10 +311,10 @@ impl StudioApp {
         }
         if ui
             .add_sized([64., 28.], Button::new("History"))
-            .on_hover_text("Recovery checkpoints")
+            .on_hover_text("Review edits and recovery checkpoints")
             .clicked()
         {
-            self.session.modal = Some(ModalDialog::Recovery);
+            self.open_history();
         }
         let live = self.collaboration.is_some();
         let button = ui.button(if live { "    Live" } else { "    Collaborate" });

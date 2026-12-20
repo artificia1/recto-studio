@@ -142,7 +142,7 @@ pub fn generate_epub_bytes(
         let b64 = font
             .data
             .split_once("base64,")
-            .map_or(font.data.as_str(), |(_, b)| b);
+            .map_or(font.data.as_ref(), |(_, b)| b);
         if let Ok(raw) = decode_base64(b64) {
             let href = format!("fonts/font-{idx}.{ext}");
             entries.push((format!("OEBPS/{href}"), raw));

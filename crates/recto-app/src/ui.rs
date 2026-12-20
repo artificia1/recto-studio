@@ -1,6 +1,7 @@
 mod find;
 mod footer;
 mod header;
+mod history;
 mod navigation;
 mod new_publication;
 mod overview;
@@ -5284,6 +5285,12 @@ impl StudioApp {
                         });
                     });
             }
+            ModalDialog::History => {
+                egui::Window::new("Edit history")
+                    .open(&mut open)
+                    .resizable(false)
+                    .show(ctx, |ui| self.history_controls(ui));
+            }
             ModalDialog::Recovery => {
                 egui::Window::new("Crash Recovery Checkpoints")
                     .open(&mut open)
@@ -6389,7 +6396,8 @@ mod tests {
             file_name: "OpenSans-Regular.ttf".into(),
             data: recto_layout::fonts::encode_base64(include_bytes!(
                 "../../recto-export/tests/fixtures/fonts/OpenSans-Regular.ttf"
-            )),
+            ))
+            .into(),
             variations: None,
         }]);
         let selected = fixture

@@ -12,6 +12,12 @@ Use `--release` on **both** revisions for release decisions. The fixture diagnos
 
 For a same-machine comparison, copy the test file into the older checkout's `crates/recto-app/tests/` directory if necessary. Keep hardware, toolchain, fonts, power mode and build profile fixed. Repeat after other builds finish. Use the [Rust development plan](RUST_ROADMAP.md) for follow-up profiling and proposed budgets.
 
+## Undo history and embedded fonts
+
+The desktop editor retains up to 80 document states. Each history entry shares unchanged spreads and document metadata with the preceding entry. Embedded font data is an immutable `Arc<str>` in Rust, so a metadata change such as renaming the publication can keep the same font payload. Project JSON still stores the original string. A history jump restores the selected state directly, without applying the intermediate edits.
+
+Run `cargo test --workspace --locked --lib -- history` to check history navigation, branching, preflight and memory sharing. The 80-state test checks allocation identity for a synthetic 1 MiB font payload and two title versions. Total process memory also includes the document, artwork, caches and other state.
+
 ## Incremental reflow
 
 When editing a linked story, Recto checks the stored frame ranges against the last verified layout. It reconsiders the paragraph before the edit because a heading can be set to stay with the following paragraph. Layout stops once the remaining styled text begins in the same frame as before. Insertions and deletions can shift later character offsets without changing the words on those pages. Both direct editing and Find / Change use this check.

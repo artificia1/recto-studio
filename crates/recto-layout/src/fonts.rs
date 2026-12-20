@@ -779,7 +779,7 @@ impl FontManager {
             let data_str = asset
                 .data
                 .split_once("base64,")
-                .map_or(asset.data.as_str(), |(_, b)| b);
+                .map_or(asset.data.as_ref(), |(_, b)| b);
             match decode_base64(data_str) {
                 Ok(bytes) => {
                     let vars: HashMap<String, f32> = asset

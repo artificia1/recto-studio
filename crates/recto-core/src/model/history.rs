@@ -42,24 +42,31 @@ impl<T: Clone> StateHistory<T> {
         self.index.is_some_and(|i| i + 1 < self.entries.len())
     }
 
-    pub fn undo(&mut self) -> Option<T> {
-        let idx = self.index?;
-        if idx == 0 {
+    pub fn position(&self) -> Option<usize> {
+        self.index
+    }
+
+    pub fn entries(&self) -> impl DoubleEndedIterator<Item = &T> + ExactSizeIterator {
+        self.entries.iter()
+    }
+
+    /// Move directly to a retained state without cloning intermediate
+    /// snapshots. Only a subsequent push discards the redo branch.
+    pub fn jump_to(&mut self, index: usize) -> Option<T> {
+        if self.index == Some(index) {
             return None;
         }
-        let next = idx - 1;
-        self.index = Some(next);
-        self.entries.get(next).cloned()
+        let target = self.entries.get(index)?.clone();
+        self.index = Some(index);
+        Some(target)
+    }
+
+    pub fn undo(&mut self) -> Option<T> {
+        self.jump_to(self.index?.checked_sub(1)?)
     }
 
     pub fn redo(&mut self) -> Option<T> {
-        let idx = self.index?;
-        if idx + 1 >= self.entries.len() {
-            return None;
-        }
-        let next = idx + 1;
-        self.index = Some(next);
-        self.entries.get(next).cloned()
+        self.jump_to(self.index? + 1)
     }
 
     pub fn clear(&mut self) {
@@ -79,6 +86,26 @@ impl<T: Clone> StateHistory<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_history_navigation_keeps_redo_until_a_new_edit() {
+        let mut history = StateHistory::new(4);
+        assert_eq!(history.jump_to(0), None);
+        for i in 0..6 {
+            history.push(i);
+        }
+        assert_eq!(history.entries().copied().collect::<Vec<_>>(), [2, 3, 4, 5]);
+        assert_eq!(history.jump_to(0), Some(2));
+        assert_eq!(history.jump_to(0), None);
+        assert_eq!(history.jump_to(4), None);
+        assert_eq!(history.position(), Some(0));
+        assert_eq!(history.redo(), Some(3));
+        assert_eq!(history.jump_to(3), Some(5));
+        assert_eq!(history.jump_to(1), Some(3));
+        history.push(7);
+        assert!(!history.can_redo());
+        assert_eq!(history.entries().copied().collect::<Vec<_>>(), [2, 3, 7]);
+    }
 
     #[test]
     fn history_limits_branching_and_isolation() {

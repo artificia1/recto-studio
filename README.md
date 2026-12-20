@@ -66,6 +66,8 @@ Use `V` for Selection, `T` for Type, `P` for Pen, and `W` for Preview.
 
 Use the toolbar’s **Appearance** popup to choose Dark, Light, Midnight, or OLED themes and switch pasteboard tones. Use **Ctrl+K** for Quick Apply.
 
+Open **History** on the toolbar to review the last 80 document states in the current session. Select any entry to jump directly to it. **Current** marks the active state. You can return to newer entries with **Redo** until you make a new edit. Opening another document starts a new history. For saved recovery points, use **Recovery checkpoints** in this panel or **File → Crash Recovery**.
+
 Press **Ctrl+F** for **Find / Change**. Enter a phrase and press **Enter** or click **Find matches**. Use **Previous** and **Next** to review each occurrence in context, including phrases that cross a linked frame boundary. Expand **Skipped entries** to see why some text is protected.
 
 **Change** edits the highlighted occurrence and advances to the next one. **Replace All** applies the editable matches in one undo step. A blank replacement switches the actions to **Delete match** and **Delete all**. Searches are literal and stay within a paragraph. A replacement inherits the first matched character’s style. Linked stories reflow together. If the publication changes during a search, run the search again.

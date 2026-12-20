@@ -124,7 +124,7 @@ pub fn write_print_package_zip(
             let b64 = font
                 .data
                 .split_once("base64,")
-                .map_or(font.data.as_str(), |(_, b)| b);
+                .map_or(font.data.as_ref(), |(_, b)| b);
             if let Ok(raw) = decode_base64(b64) {
                 let name = if font.file_name.trim().is_empty() {
                     format!("Fonts/font-{idx}.ttf")

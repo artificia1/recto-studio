@@ -194,12 +194,14 @@ pub enum ModalDialog {
     EquationEditor,
     BarcodeQr,
     Appearance,
+    History,
     Recovery,
 }
 
 #[derive(Clone)]
 pub(crate) struct StudioSnapshot {
-    metadata: ProjectState,
+    label: Arc<str>,
+    metadata: Arc<ProjectState>,
     spreads: Vec<Arc<Spread>>,
 }
 
@@ -535,7 +537,7 @@ impl ImportedFont {
         let asset = FontAsset {
             family: font.family.clone(),
             file_name,
-            data: encode_base64(&font.sfnt_bytes),
+            data: encode_base64(&font.sfnt_bytes).into(),
             variations: None,
         };
         Ok(Self { asset, font })
@@ -859,7 +861,7 @@ impl StudioSnapshot {
     }
 
     pub(crate) fn into_project(self) -> ProjectState {
-        let mut state = self.metadata;
+        let mut state = Arc::unwrap_or_clone(self.metadata);
         state.spreads = self.spreads.into_iter().map(Arc::unwrap_or_clone).collect();
         state
     }
@@ -884,7 +886,12 @@ impl StudioSnapshot {
         edited_spread: Option<usize>,
     ) -> Self {
         let spreads = std::mem::take(&mut state.spreads);
-        let metadata = state.clone();
+        // The metadata contains styles, master pages, comments and revisions.
+        // Keep one immutable copy while edits only touch spread contents.
+        let metadata = match previous {
+            Some(old) if old.metadata.as_ref() == state => Arc::clone(&old.metadata),
+            _ => Arc::new(state.clone()),
+        };
         // General captures compare each spread they can match. The active-only
         // fast path still requires a stable spread count and ordering.
         let edited_spread = edited_spread
@@ -904,6 +911,7 @@ impl StudioSnapshot {
             .collect();
         state.spreads = spreads;
         Self {
+            label: Arc::from("Initial state"),
             metadata,
             spreads: spreads_in_history,
         }
@@ -912,8 +920,10 @@ impl StudioSnapshot {
     fn restore(self, live: &mut ProjectState) -> Vec<usize> {
         let mut previous = std::mem::take(&mut live.spreads).into_iter();
         let mut changed = Vec::new();
-        let mut state = self.metadata;
-        state.spreads = self
+        if self.metadata.as_ref() != live {
+            *live = Arc::unwrap_or_clone(self.metadata);
+        }
+        live.spreads = self
             .spreads
             .into_iter()
             .enumerate()
@@ -925,7 +935,6 @@ impl StudioSnapshot {
                 }
             })
             .collect();
-        *live = state;
         changed
     }
 }
@@ -1550,12 +1559,15 @@ impl StudioSession {
     fn record_document_change(&mut self, msg: impl Into<String>) {
         self.dirty = true;
         self.invalidate_layout();
-        self.history.push(StudioSnapshot::capture(
-            &mut self.state,
-            self.history.current(),
-            None,
-        ));
-        self.status_message = msg.into();
+        self.push_edit(msg.into(), None);
+    }
+
+    fn push_edit(&mut self, message: String, edited_spread: Option<usize>) {
+        let mut snapshot =
+            StudioSnapshot::capture(&mut self.state, self.history.current(), edited_spread);
+        snapshot.label = Arc::from(message.as_str());
+        self.history.push(snapshot);
+        self.status_message = message;
     }
 
     pub(crate) fn commit_layer_change(&mut self) {
@@ -1572,12 +1584,7 @@ impl StudioSession {
         // A title edit changes export metadata and running title tokens. All
         // spreads except the active one can still share their previous snapshot.
         let active = self.state.active_spread_index;
-        self.history.push(StudioSnapshot::capture(
-            &mut self.state,
-            self.history.current(),
-            Some(active),
-        ));
-        self.status_message = "Renamed publication.".into();
+        self.push_edit("Renamed publication.".into(), Some(active));
     }
 
     pub fn commit_active_spread(&mut self, msg: impl Into<String>) {
@@ -1838,12 +1845,7 @@ impl StudioSession {
         self.metadata_revision += 1;
         self.dirty = true;
         let index = self.state.active_spread_index;
-        self.history.push(StudioSnapshot::capture(
-            &mut self.state,
-            self.history.current(),
-            Some(index),
-        ));
-        self.status_message = msg.into();
+        self.push_edit(msg.into(), Some(index));
     }
 
     fn load_image_source_info(path: &Path) -> Result<LoadedImageSource, String> {
@@ -2038,6 +2040,27 @@ impl StudioSession {
         self.fonts = manager;
         self.fonts_dirty = true;
         self.record_document_change(format!("Imported {family}. Choose it under Typeface."));
+    }
+
+    pub(crate) fn history_entries(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = &str> + ExactSizeIterator {
+        self.history.entries().map(|entry| entry.label.as_ref())
+    }
+
+    pub(crate) fn history_position(&self) -> usize {
+        self.history
+            .position()
+            .expect("editor history is initialized")
+    }
+
+    pub(crate) fn jump_to_edit(&mut self, index: usize) -> bool {
+        let Some(snapshot) = self.history.jump_to(index) else {
+            return false;
+        };
+        let message = format!("History · {}", snapshot.label);
+        self.restore_history(snapshot, &message);
+        true
     }
 
     pub fn undo(&mut self) -> bool {
@@ -4364,6 +4387,103 @@ fn encode_b64_bytes(input: &[u8]) -> String {
 #[cfg(test)]
 mod history_tests {
     use super::*;
+
+    #[test]
+    fn history_jump_restores_once_and_keeps_redo_until_an_edit() {
+        let mut studio = StudioSession::default();
+        studio.new_publication("Journal", PagePreset::A4, false);
+        let id = studio.add_text_frame(10., 10., 60., 40., "Draft").unwrap();
+        let original = studio.state.spreads.clone();
+        studio.edit_element_text(&id, "Second draft").unwrap();
+        studio.state.settings.title = "Final title".into();
+        studio.commit_title_edit();
+        studio.add_page();
+        let final_state = studio.state.clone();
+        let revision = studio.canvas_revision;
+        assert_eq!(studio.history_position(), 4);
+        assert_eq!(
+            studio.history_entries().nth(3),
+            Some("Renamed publication.")
+        );
+        assert!(studio.jump_to_edit(1));
+        assert_eq!(studio.canvas_revision, revision + 1);
+        assert_eq!(studio.state.settings.title, "Journal");
+        assert_eq!(studio.state.spreads, original);
+        assert_eq!(
+            studio.preflight_issues(),
+            run_editor_preflight(&studio.state)
+        );
+        assert!(!studio.jump_to_edit(1));
+        assert!(!studio.jump_to_edit(999));
+        assert_eq!(studio.canvas_revision, revision + 1);
+        assert!(studio.jump_to_edit(4));
+        assert_eq!(studio.state.spreads, final_state.spreads);
+        assert_eq!(studio.state.settings.title, "Final title");
+        assert!(studio.jump_to_edit(1));
+        studio.edit_element_text(&id, "New direction").unwrap();
+        assert_eq!(studio.history_entries().len(), 3);
+        assert!(!studio.redo());
+        assert!(studio.undo());
+        assert_eq!(studio.state.spreads, original);
+        studio.new_publication("Clean", PagePreset::A4, false);
+        assert_eq!(
+            studio.history_entries().collect::<Vec<_>>(),
+            ["Initial state"]
+        );
+    }
+
+    #[test]
+    fn history_shares_metadata_and_embedded_fonts_across_eighty_states() {
+        let mut studio = StudioSession::default();
+        studio.new_publication("Book", PagePreset::A4, false);
+        let id = studio
+            .add_text_frame(10., 10., 100., 30., "Original")
+            .unwrap();
+        let payload: Arc<str> = "A".repeat(1024 * 1024).into();
+        studio.state.embedded_fonts = Some(vec![FontAsset {
+            family: "Fixture".into(),
+            file_name: "fixture.ttf".into(),
+            data: Arc::clone(&payload),
+            variations: None,
+        }]);
+        studio.commit_mutation("Added fixture.");
+        let first = studio.snapshot_for_proof();
+        for i in 1..80 {
+            if i == 40 {
+                studio.state.settings.title = "Revised".into();
+                studio.commit_title_edit();
+            } else {
+                studio
+                    .edit_element_text(&id, &format!("Revision {i}"))
+                    .unwrap();
+            }
+        }
+        let last = studio.snapshot_for_proof();
+        assert_eq!(studio.history_entries().len(), 80);
+        assert!(!Arc::ptr_eq(&first.metadata, &last.metadata));
+        for (i, entry) in studio.history.entries().enumerate() {
+            let font = &entry.metadata.embedded_fonts.as_ref().unwrap()[0];
+            assert!(Arc::ptr_eq(&font.data, &payload));
+            assert!(Arc::ptr_eq(
+                &entry.metadata,
+                if i < 40 {
+                    &first.metadata
+                } else {
+                    &last.metadata
+                }
+            ));
+        }
+        assert!(studio.jump_to_edit(0));
+        assert_eq!(studio.state.settings.title, "Book");
+        assert!(studio.jump_to_edit(79));
+        assert_eq!(studio.state.settings.title, "Revised");
+        let frozen = studio.snapshot_for_editor_save();
+        studio.state.embedded_fonts.as_mut().unwrap()[0].data = "other".into();
+        assert!(Arc::ptr_eq(
+            &frozen.into_project().embedded_fonts.unwrap()[0].data,
+            &payload
+        ));
+    }
 
     #[test]
     fn blank_publication_pairs_pages_without_sample_artwork() {

@@ -145,7 +145,7 @@ pub fn build_egui_font_definitions(
             let b64 = asset
                 .data
                 .split_once("base64,")
-                .map_or(asset.data.as_str(), |(_, b)| b);
+                .map_or(asset.data.as_ref(), |(_, b)| b);
             decode_base64(b64).ok().and_then(|raw| {
                 let unpacked = if raw.starts_with(b"wOFF") {
                     unpack_woff1_to_sfnt(&raw).ok()?

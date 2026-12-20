@@ -1544,7 +1544,9 @@ pub struct MasterSpread {
 pub struct FontAsset {
     pub family: String,
     pub file_name: String,
-    pub data: String,
+    /// The serialized value remains a string. Snapshots and background jobs
+    /// share the immutable font payload even if the rest of the project changes.
+    pub data: Arc<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variations: Option<HashMap<String, f64>>,
 }
