@@ -568,7 +568,7 @@ fn idml_linked_overset_and_named_styles_survive_reopen_and_editing() {
     let [first, last] = threads[0].as_slice() else {
         panic!()
     };
-    assert_eq!(report.overset_heads, [first.id.clone()]);
+    assert_eq!(report.overset_heads, std::slice::from_ref(&first.id));
     assert_eq!(first.next_frame_id.as_ref(), Some(&last.id));
     assert_eq!(last.prev_frame_id.as_ref(), Some(&first.id));
     assert_eq!(first.story_end, last.story_start);

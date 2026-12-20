@@ -186,6 +186,11 @@ pub fn build_egui_font_definitions(
     defs
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FACE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub fn egui_font_id_for_style(
     family_spec: &str,
     bold: bool,
@@ -193,6 +198,8 @@ pub fn egui_font_id_for_style(
     px_size: f32,
     defs: &FontDefinitions,
 ) -> FontId {
+    #[cfg(test)]
+    FACE_LOOKUPS.set(FACE_LOOKUPS.get() + 1);
     let lower = family_spec.trim().to_ascii_lowercase();
     for part in lower.split(',') {
         let clean = part.trim().trim_matches(['"', '\'']);

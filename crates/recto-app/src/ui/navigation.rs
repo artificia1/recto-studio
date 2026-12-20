@@ -5,6 +5,8 @@ use recto_core::story::format_page_label;
 
 #[derive(Default)]
 pub(super) struct Outline {
+    #[cfg(test)]
+    pub(super) scans: usize,
     revision: Option<(u64, (u64, u64))>,
     headings: Vec<PublicationHeading>,
     query: String,
@@ -22,6 +24,10 @@ impl Outline {
         let new_document = self.revision.is_none_or(|(doc, _)| doc != key.0);
         if new_document {
             self.query.clear();
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
         }
         self.headings = publication_headings(&session.state);
         self.revision = Some(key);

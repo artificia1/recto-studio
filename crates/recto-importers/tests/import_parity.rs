@@ -390,6 +390,6 @@ fn idml_thread_and_named_character_inheritance_survive_two_packages() {
             ),
             (1, 1, 2, 2)
         );
-        assert_eq!(report.overset_heads, vec![head.id.clone()]);
+        assert_eq!(report.overset_heads, std::slice::from_ref(&head.id));
     }
 }

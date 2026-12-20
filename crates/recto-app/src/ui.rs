@@ -3,6 +3,8 @@ mod fonts;
 mod footer;
 mod header;
 mod history;
+#[cfg(test)]
+mod idml_perf;
 mod navigation;
 mod new_publication;
 mod overview;
@@ -5688,7 +5690,9 @@ impl StudioApp {
         self.finish_text_fit();
         self.finish_font_import();
         self.update_collaboration(&ctx);
+        log_section("worker results");
         self.sync_theme_and_fonts(&ctx);
+        log_section("theme and font sync");
         if !ctx.input(|input| input.pointer.primary_down()) {
             if let Some(message) = self.pending_control_edit.take() {
                 self.commit_control_edit(message);
@@ -5735,9 +5739,9 @@ impl StudioApp {
         log_section("contextual controls");
 
         self.render_footer(ui);
-
+        log_section("status bar");
         self.render_tool_palette(ui);
-        log_section("status and tools");
+        log_section("tool palette");
         if self.show_inspector {
             self.render_right_inspector(ui);
         }
@@ -5768,7 +5772,7 @@ impl eframe::App for StudioApp {
 mod tests {
     use super::*;
 
-    fn desktop_input() -> egui::RawInput {
+    pub(super) fn desktop_input() -> egui::RawInput {
         egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1366.0, 768.0))),
             ..Default::default()
