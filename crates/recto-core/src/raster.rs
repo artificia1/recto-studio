@@ -203,6 +203,23 @@ pub fn mark_proof_region(
     (changed, bounds)
 }
 
+/// Decode URL escapes in linked filenames and binary data URIs. A literal
+/// plus is part of the filename, not form-encoded whitespace.
+pub fn decode_uri_bytes(input: &str) -> Option<Vec<u8>> {
+    let mut bytes = input.bytes();
+    let mut out = Vec::with_capacity(input.len());
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let hi = char::from(bytes.next()?).to_digit(16)?;
+            let lo = char::from(bytes.next()?).to_digit(16)?;
+            out.push((hi * 16 + lo) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

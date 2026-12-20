@@ -39,9 +39,10 @@
 
 - The [import tests](crates/recto-importers/tests/import_parity.rs) now cover synthetic cases from [issue #6](https://github.com/artificia1/recto-studio/issues/6). The [round-trip test](crates/recto-app/tests/studio_e2e.rs) checks text runs, page markers, grid, color and alignment inside Recto. Test a real InDesign export and open the resulting package in InDesign before claiming compatibility.
 - **Verified · Threaded IDML.** Each linked chain owns one story. Recto round trips retain links, overset, named character styles, inheritance and effective formatting.
-- **Verified · IDML fixes.** [Package tests](crates/recto-importers/tests/import_parity.rs) check facing-page artwork coordinates, stable frame IDs across two round trips, design-map story paths and the sorted fallback. The handoff reports omitted tables. Graphic frames retain their placement. Image assets still require separate verification.
+- **Verified · IDML fixes.** [Package tests](crates/recto-importers/tests/import_parity.rs) check facing-page artwork coordinates, stable frame IDs across two round trips, design-map story paths and the sorted fallback. The handoff counts embedded and external artwork, flags image problems and reports skipped tables.
+- **Verified · Assets and tables.** Identical embedded artwork shares a ZIP entry. Right-page frames, escaped filenames and external links round-trip. A standalone table retains merged cells, headers, footers, Unicode and basic styling through native save/reopen and a second export.
 - **Verified · Spaces.** Tests cover styled Find/Change, trailing spaces, cursor and selection offsets across frames, and PDF line order for U+00A0, U+202F and U+2007. Poppler normalizes space widths.
-- **Open.** Test native Adobe InDesign handoff, mixed parent pages, object-style strokes and fills, table export, paragraph indents, Russian language mapping and licensed hyphenation patterns.
+- **Open.** Test native Adobe InDesign handoff, mixed parent pages, object-style strokes and fills, linked and mixed-content tables, paragraph indents, Russian language mapping and licensed hyphenation patterns.
 - **Exit check** — record line breaks, page labels, overflow and style IDs for a known manuscript before and after IDML import, save/reopen and PDF generation. Report unsupported features visibly.
 
 ### 4. Finish the native publishing panels
@@ -52,11 +53,13 @@ The footer shows approximate process plates from the RGB proof, spot frame marke
 
 | Current Rust behavior | Next addition | Done when |
 | --- | --- | --- |
-| Links lists artwork on the active spread and allows individual replacement | Document-wide links with missing/modified filters, folder matching and preview | A renamed asset, duplicate filename and missing file can be reviewed without silently replacing the wrong image. One undo restores the batch. |
+| Links now checks every spread, filters missing and modified files and previews folder matches | Review renamed files manually and test large folders on Windows | Verified ambiguity refusal, one undo and redo across spreads and zero rescans on unchanged frames. |
 | Book assembles archived chapters into a project and shows their imported positions | Refresh one chapter, compare changes, merge document-level metadata and save a portable archive | Two chapters created from the same template retain distinct destinations and linked text after round-trip. |
 | The outline uses paragraph tags and jumps to frames | Jump to the precise paragraph, add collapsed sections and distinguish repeated printed labels | A long chapter with two headings in one frame and repeated page labels opens the chosen destination. |
 | Native proof, preflight, ICC and PDF presets exist | Group findings by cause, add next/previous, and show a pre-export checklist with validator results | A user can fix an issue and confirm its removal. Separate generated files, validation results and printer approval. |
 | Two-editor collaboration uses a trusted private connection | Prioritize transport protection, reconnect and conflict recovery before richer presence | Reconnect tests preserve edits and prevent an older snapshot from replacing a newer one. |
+
+Windows Direct3D runtime testing and licensed Adobe InDesign visual checks remain open.
 
 ### Later, with dedicated fixtures
 

@@ -15,6 +15,7 @@ sha2.workspace = true
 zip.workspace = true
 flate2.workspace = true
 image.workspace = true
+roxmltree.workspace = true
 skrifa.workspace = true
 subsetter.workspace = true
 hayro.workspace = true

@@ -634,22 +634,27 @@ pub fn idml_handoff_findings(state: &ProjectState) -> Vec<Value> {
                         }));
                     }
                 }
-                CanvasElement::Image(img)
-                    if !img.src.starts_with("data:") && !img.src.is_empty() =>
-                {
-                    out.push(json!({
-                        "spread": si + 1,
-                        "elementId": img.id,
-                        "severity": "warning",
-                        "message": "External image link should be packaged before sending IDML."
-                    }));
+                CanvasElement::Image(img) => {
+                    use recto_export::idml_export::{image_source, ImageSource};
+                    let message = match image_source(&img.src) {
+                        ImageSource::Embedded(..) => continue,
+                        ImageSource::External(_) => {
+                            "External image link is not packaged. Verify the file before delivery."
+                        }
+                        ImageSource::Invalid(reason) => reason,
+                    };
+                    out.push(json!({"spread":si+1,"elementId":img.id,"severity":"warning","message":message}));
                 }
-                CanvasElement::Table(table) => out.push(json!({
-                    "spread": si + 1,
-                    "elementId": table.id,
-                    "severity": "warning",
-                    "message": "IDML export omits this table. Recreate it before delivery."
-                })),
+                CanvasElement::Table(table) => {
+                    if let Some(issue) = recto_export::idml_export::table_issue(table) {
+                        out.push(json!({
+                        "spread": si + 1,
+                        "elementId": table.id,
+                        "severity": "warning",
+                        "message": format!("Table omitted from IDML. {issue}.")
+                        }));
+                    }
+                }
                 _ => {}
             }
         }
@@ -661,8 +666,33 @@ pub fn idml_handoff_findings(state: &ProjectState) -> Vec<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn idml_image_findings_distinguish_missing_and_bad_data() {
+        let mut state = initial_editorial_state();
+        state.spreads.truncate(1);
+        state.spreads[0].elements = ["/missing/image.png", "data:image/png;base64,!!!!", ""]
+            .into_iter()
+            .enumerate()
+            .map(|(i, src)| {
+                recto_core::model::types::ImageElement {
+                    id: i.to_string(),
+                    src: src.into(),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+        let findings = idml_handoff_findings(&state);
+        assert_eq!(findings.len(), 3);
+        for (item, label) in findings.iter().zip(["External", "Unreadable", "Missing"]) {
+            assert!(item["message"].as_str().unwrap().contains(label));
+        }
+        let report = recto_export::idml_export::idml_handoff(&state).unwrap();
+        assert_eq!((report.external_links, report.image_issues.len()), (1, 2));
+    }
+    #[test]
     fn idml_handoff_warns_for_each_skipped_table() {
         let mut state = initial_editorial_state();
+        state.spreads.truncate(1);
         state.spreads[0].elements = ["first", "second"]
             .into_iter()
             .map(|id| {
@@ -673,6 +703,18 @@ mod tests {
                 .into()
             })
             .collect();
+        state.spreads[0].elements.push(
+            recto_core::model::types::TableElement {
+                id: "supported".into(),
+                rows: 1,
+                cols: 1,
+                width: 10.,
+                height: 10.,
+                cells: vec![vec![Default::default()]],
+                ..Default::default()
+            }
+            .into(),
+        );
         let findings = idml_handoff_findings(&state);
         assert_eq!(findings.len(), 2);
         for (finding, id) in findings.iter().zip(["first", "second"]) {

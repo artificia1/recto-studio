@@ -2,8 +2,6 @@
 
 ## Editable layouts: IDML
 
-IDML export omits tables. Check `skippedTables` in `handoff.json` and recreate omitted tables before delivery.
-
 Open the original document in a compatible, licensed InDesign installation,
 then use **File → Export → InDesign Markup (IDML)**. Import that `.idml` file
 in Recto Studio. This uses InDesign's actual document conversion, followed by
@@ -41,6 +39,29 @@ to a parent style after reopening a project. Separate tests cover paragraph
 styles, page markers and grid preferences. CI checks ZIP structure, mimetype,
 manifest references and XML parsing. These checks do not establish Adobe
 compatibility. Review fonts, artwork, swatches, complex effects and page breaks.
+
+## Artwork and tables
+
+Embedded PNG, JPEG, GIF, WebP and SVG payloads go into `Links/` under a
+content hash. Repeated placements share one file. External references remain
+links and need the original files. Check `embeddedImages` and `externalLinks`
+for frame counts and `imageIssues` for empty or unreadable sources. Recto
+tests cover a right-page placement, image borders, layers, nonprinting,
+escaped filenames, byte equality and a missing external file.
+
+Each supported table gets a dedicated story and frame. Both count in the
+package totals. Recto restores the table as one editable object. Tests cover
+merged cells, Unicode text, header and footer rows, explicit row and column
+sizes, fills, a uniform border and padding through native save and reopen.
+A processing instruction distinguishes inherited cell defaults from overrides.
+Third-party editors may remove this hint. Check `tables` and `skippedTables`
+before delivery. Linked, malformed or oversized grids (over 250,000 slots)
+are omitted with individual handoff warnings. Import reports an error for
+mixed prose and tables, nested tables or multiple frames sharing a table.
+
+The ZIP and Recto round-trip checks do not verify visual placement in
+InDesign. Inspect table breaks, cell styles, image cropping and link resolution
+in a licensed installation. Mixed parent pages and object styles remain open.
 
 ## Check a Recto export in InDesign
 

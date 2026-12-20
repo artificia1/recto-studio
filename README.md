@@ -82,8 +82,14 @@ Use **Collaborate** to edit a publication with another Recto desktop user on a t
 private network. Committed changes synchronize directly without a cloud account.
 See the [collaboration guide](COLLABORATION.md) for invitation setup and current limits.
 
-Use **Links** to locate an image on the current spread.
-Select the frame and use **Properties → Place or relink image** to replace it.
+Use **Links** to review artwork across all spreads. Click a page badge to locate a frame.
+**External** includes missing and modified files. Use **Refresh** after changes on disk.
+**Match folder** previews unique filename matches across the document, including subfolders.
+Duplicate names require a manual **Choose…**. Apply the batch once and undo it in one step.
+
+IDML includes shared embedded image files and standalone tables with merged cells.
+External paths still need their files. Check the [handoff report](INDESIGN_IMPORT.md)
+for missing artwork and skipped tables. Native InDesign visual verification is pending.
 Use the **Pages** panel to export or import a `.rectolayout` file.
 
 See the [Rust development plan](RUST_ROADMAP.md) for current desktop gaps and proposed priorities.

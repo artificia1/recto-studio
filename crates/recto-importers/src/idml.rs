@@ -1,4 +1,5 @@
 mod styles;
+mod tables;
 use regex::Regex;
 use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet};
@@ -52,28 +53,61 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
+fn image_link(raw: &str, files: &HashMap<String, Vec<u8>>) -> (String, Option<String>) {
+    let decoded = recto_core::raster::decode_uri_bytes(raw)
+        .and_then(|v| String::from_utf8(v).ok())
+        .unwrap_or_else(|| raw.to_owned())
+        .replace('\\', "/");
+    let decoded = decoded.trim_start_matches("./");
+    let name = decoded.rsplit('/').next().unwrap_or("");
+    if name.is_empty()
+        || decoded.contains('\0')
+        || decoded.split('/').any(|part| matches!(part, ".." | "."))
+    {
+        return (String::new(), None);
     }
-    out
+    // Never open external files during import or resolve a different file
+    // just because it has the same basename as an external reference.
+    let local = !decoded.starts_with('/') && !decoded.contains(':');
+    let data = local
+        .then(|| {
+            files.get(decoded).or_else(|| {
+                if decoded.contains('/') {
+                    return None;
+                }
+                ["Links/", "Resources/", "Resources/Links/"]
+                    .iter()
+                    .find_map(|dir| files.get(&format!("{dir}{name}")))
+            })
+        })
+        .flatten();
+    let src = if let Some(bytes) = data {
+        format!(
+            "data:{};base64,{}",
+            image_mime(name),
+            recto_layout::fonts::encode_base64(bytes)
+        )
+    } else {
+        raw.to_owned()
+    };
+    (src, Some(name.to_owned()))
+}
+
+fn image_mime(name: &str) -> &'static str {
+    match name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => "image/png",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "jpg" | "jpeg" => "image/jpeg",
+        _ => "application/octet-stream",
+    }
 }
 
 fn parse_transform(raw: Option<&str>) -> [f64; 6] {
@@ -281,6 +315,8 @@ fn parse_spread_pages(
 }
 
 fn parse_element_bounds(node: Node<'_, '_>) -> (f64, f64, f64, f64) {
+    // Keep small but valid native frames. Only degenerate bounds need a fallback.
+    let span = |v: f64| if v > 0. { v } else { 10. };
     let [a, b, c, d, tx, ty] = parse_transform(node.attribute("ItemTransform"));
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
@@ -309,12 +345,7 @@ fn parse_element_bounds(node: Node<'_, '_>) -> (f64, f64, f64, f64) {
         }
     }
     if min_x.is_finite() {
-        return (
-            min_x,
-            min_y,
-            (max_x - min_x).max(10.0),
-            (max_y - min_y).max(10.0),
-        );
+        return (min_x, min_y, span(max_x - min_x), span(max_y - min_y));
     }
 
     if let Some(gb) = child_prop(node, "GeometricBounds") {
@@ -331,8 +362,8 @@ fn parse_element_bounds(node: Node<'_, '_>) -> (f64, f64, f64, f64) {
             return (
                 gx1.min(gx2),
                 gy1.min(gy2),
-                (gx2 - gx1).abs().max(10.0),
-                (gy2 - gy1).abs().max(10.0),
+                span((gx2 - gx1).abs()),
+                span((gy2 - gy1).abs()),
             );
         }
     }
@@ -607,7 +638,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             continue;
                         }
                         let ord = layers.len();
-                        let id = format!("idml-layer-{}", ord + 1);
+                        let id = sid.to_owned();
                         layer_ids.insert(sid.into(), id.clone());
                         layers.push(Layer {
                             id,
@@ -670,6 +701,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         color: Option<String>,
     }
     let mut inline_grid = false;
+    let mut table_stories = HashMap::new();
     let mut stories_map: HashMap<String, StoryInfo> = HashMap::new();
     if story_order.is_empty() {
         story_order.extend(
@@ -703,6 +735,12 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             })
             .to_string();
 
+        if let Some(table) =
+            tables::parse(&doc, &colors).map_err(|err| format!("{fname}: {err}"))?
+        {
+            table_stories.insert(story_id, Some(table));
+            continue;
+        }
         let mut paragraphs: Vec<StoryParagraph> = Vec::new();
         let mut style_id = None;
         let mut font_size = None;
@@ -997,6 +1035,39 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         {
             let (sx, sy, w_pt, h_pt) = parse_element_bounds(tf);
             let (tpage, lx, ly) = find_target(sx, sy, w_pt);
+            if let Some(slot) = tf
+                .attribute("ParentStory")
+                .and_then(|id| table_stories.get_mut(id))
+            {
+                if ["PreviousTextFrame", "NextTextFrame"].iter().any(|key| {
+                    tf.attribute(*key)
+                        .is_some_and(|id| !matches!(id, "n" | "kInvalidRef" | ""))
+                }) {
+                    return Err("Linked IDML tables require manual splitting before import".into());
+                }
+                let mut t = slot
+                    .take()
+                    .ok_or("Multiple frames reference the same IDML table")?;
+                t.id = ids.unique(
+                    tf.attribute("Self")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("idml-table-{s_idx}-{tf_idx}")),
+                );
+                t.page_id = tpage.id.clone();
+                t.layer_id = Some(
+                    tf.attribute("ItemLayer")
+                        .and_then(|l| layer_ids.get(l).cloned())
+                        .unwrap_or_else(|| default_layer_id.clone()),
+                );
+                t.nonprinting = tf.attribute("Nonprinting").map(|v| v == "true");
+                t.x = (sx - tpage.spread_left) * PT_TO_MM;
+                t.y = sy * PT_TO_MM;
+                t.width = w_pt * PT_TO_MM;
+                t.height = h_pt * PT_TO_MM;
+                t.z_index = (10 + tf_idx) as i32;
+                elements.push(t.into());
+                continue;
+            }
             let story = tf
                 .attribute("ParentStory")
                 .and_then(|sid| stories_map.get(sid));
@@ -1145,56 +1216,34 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                             .or_else(|| n.attribute("LinkResourceURI"))
                     })
                     .unwrap_or("");
-                let base_name = raw_uri
-                    .replace('\\', "/")
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                let mut img_src = String::new();
-                if let Some(cnode) = rect
+                let (mut img_src, base_name) = image_link(raw_uri, &files);
+                if let Some(contents) = rect
                     .descendants()
-                    .find(|n| n.is_element() && n.tag_name().name() == "Contents")
+                    .find(|n| n.has_tag_name("Contents"))
+                    .and_then(|n| n.text())
                 {
-                    let b64: String = cnode
-                        .text()
-                        .unwrap_or("")
-                        .chars()
-                        .filter(|c| !c.is_whitespace())
-                        .collect();
+                    let b64: String = contents.split_whitespace().collect();
                     if !b64.is_empty() {
-                        let mime = if base_name.to_ascii_lowercase().ends_with(".png") {
-                            "image/png"
-                        } else {
-                            "image/jpeg"
-                        };
-                        img_src = format!("data:{mime};base64,{b64}");
-                    }
-                }
-                if img_src.is_empty() && !base_name.is_empty() {
-                    let candidates = [
-                        base_name.clone(),
-                        format!("Links/{base_name}"),
-                        format!("Resources/{base_name}"),
-                        format!("Resources/Links/{base_name}"),
-                    ];
-                    if let Some(bytes) = candidates.iter().find_map(|k| files.get(k)) {
-                        let mime = if base_name.to_ascii_lowercase().ends_with(".png") {
-                            "image/png"
-                        } else {
-                            "image/jpeg"
-                        };
-                        img_src = format!("data:{mime};base64,{}", encode_base64(bytes));
+                        img_src = format!("data:{};base64,{b64}", image_mime(raw_uri));
                     }
                 }
                 elements.push(CanvasElement::from(ImageElement {
-                    id: ids.unique(format!("idml-img-{s_idx}-{r_idx}")),
+                    id: ids.unique(
+                        rect.attribute("Self")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("idml-img-{s_idx}-{r_idx}")),
+                    ),
                     page_id: tpage.id.clone(),
-                    name: (!base_name.is_empty()).then_some(base_name),
-                    x: lx,
-                    y: ly,
-                    width: round1(w_pt * PT_TO_MM).max(5.0),
-                    height: round1(h_pt * PT_TO_MM).max(5.0),
+                    name: rect
+                        .attribute("Name")
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_owned)
+                        .or(base_name),
+                    nonprinting: rect.attribute("Nonprinting").map(|v| v == "true"),
+                    x: (sx - tpage.spread_left) * PT_TO_MM,
+                    y: sy * PT_TO_MM,
+                    width: w_pt * PT_TO_MM,
+                    height: h_pt * PT_TO_MM,
                     opacity: 1.0,
                     z_index: (5 + r_idx) as i32,
                     layer_id: Some(layer_id),
@@ -1206,7 +1255,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         sc.clone()
                     },
                     border_width_mm: if sc != "transparent" {
-                        round1(sw * PT_TO_MM)
+                        sw * PT_TO_MM
                     } else {
                         0.0
                     },
@@ -1224,7 +1273,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     })
                     .unwrap_or_else(|| "transparent".into());
                 elements.push(CanvasElement::from(ShapeElement {
-                    id: ids.unique(format!("idml-rect-{s_idx}-{r_idx}")),
+                    id: ids.unique(
+                        rect.attribute("Self")
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("idml-rect-{s_idx}-{r_idx}")),
+                    ),
                     page_id: tpage.id.clone(),
                     x: lx,
                     y: ly,
@@ -1278,7 +1331,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 "transparent".into()
             };
             elements.push(CanvasElement::from(ShapeElement {
-                id: ids.unique(format!("idml-oval-{s_idx}-{o_idx}")),
+                id: ids.unique(
+                    oval.attribute("Self")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("idml-oval-{s_idx}-{o_idx}")),
+                ),
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,
@@ -1395,7 +1452,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             );
 
             elements.push(CanvasElement::from(VectorPathElement {
-                id: ids.unique(format!("idml-path-{s_idx}-{p_idx}")),
+                id: ids.unique(
+                    item.attribute("Self")
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("idml-path-{s_idx}-{p_idx}")),
+                ),
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,

@@ -1,3 +1,7 @@
+mod tables;
+pub use tables::table_issue;
+mod assets;
+pub use assets::{image_source, ImageSource};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
@@ -106,6 +110,10 @@ pub struct IdmlHandoff {
     pub threaded_stories: usize,
     pub text_frames: usize,
     pub character_styles: usize,
+    pub embedded_images: usize,
+    pub external_links: usize,
+    pub image_issues: Vec<String>,
+    pub tables: usize,
     pub skipped_tables: usize,
     pub overset_heads: Vec<String>,
 }
@@ -122,14 +130,28 @@ pub fn idml_handoff(state: &ProjectState) -> Result<IdmlHandoff, String> {
     let characters = state.character_styles.as_deref().unwrap_or_default();
     let mut report = IdmlHandoff {
         character_styles: characters.len(),
-        skipped_tables: state
-            .spreads
-            .iter()
-            .flat_map(|spread| &spread.elements)
-            .filter(|el| matches!(el, CanvasElement::Table(_)))
-            .count(),
         ..Default::default()
     };
+    for el in state.spreads.iter().flat_map(|s| &s.elements) {
+        if let CanvasElement::Table(t) = el {
+            if table_issue(t).is_some() {
+                report.skipped_tables += 1;
+            } else {
+                report.tables += 1;
+                report.stories += 1;
+                report.text_frames += 1;
+            }
+        }
+        if let CanvasElement::Image(img) = el {
+            match image_source(&img.src) {
+                ImageSource::Embedded(..) => report.embedded_images += 1,
+                ImageSource::External(_) => report.external_links += 1,
+                ImageSource::Invalid(reason) => {
+                    report.image_issues.push(format!("{}: {reason}", img.id))
+                }
+            }
+        }
+    }
     let options = StoryLayoutOptions {
         position_text: false,
         baseline_grid: Some(&state.settings.baseline_grid),
@@ -432,6 +454,8 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     );
     files.push(("Resources/Styles.xml".into(), styles.into_bytes()));
 
+    let mut table_index = 0;
+    let mut assets = assets::Assets::default();
     let mut story_refs = String::new();
     let mut spread_refs = String::new();
     let mut story_by_frame = HashMap::new();
@@ -522,16 +546,40 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     );
                 }
                 CanvasElement::Image(img) => {
+                    let image = assets.xml(img, &mut files);
+                    let name = escape_xml(img.name.as_deref().unwrap_or_default());
+                    let layer =
+                        escape_xml(img.layer_id.as_deref().unwrap_or(&state.active_layer_id));
+                    let nonprinting = img.nonprinting.unwrap_or(false);
+                    let border = swatch_color_id(Some(&img.border_color), &mut swatches);
+                    let weight = img.border_width_mm * MM_TO_PT;
                     let y = img.y * MM_TO_PT;
                     let w = img.width * MM_TO_PT;
                     let h = img.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Rectangle Self="{}" ContentType="GraphicType" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></Rectangle>"#,
+                        r#"    <Rectangle Self="{}" ContentType="GraphicType" Name="{name}" ItemLayer="{layer}" Nonprinting="{nonprinting}" StrokeColor="{border}" StrokeWeight="{weight:.6}" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.6} 0" LeftDirection="{w:.6} 0" RightDirection="{w:.6} 0"/><PathPointType Anchor="{w:.6} {h:.6}" LeftDirection="{w:.6} {h:.6}" RightDirection="{w:.6} {h:.6}"/><PathPointType Anchor="0 {h:.6}" LeftDirection="0 {h:.6}" RightDirection="0 {h:.6}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{image}</Rectangle>"#,
                         escape_xml(&img.id)
                     );
                 }
-                CanvasElement::Table(_) => {}
+                CanvasElement::Table(t) => {
+                    if table_issue(t).is_some() {
+                        continue;
+                    }
+                    table_index += 1;
+                    let id = format!("Story_table{table_index}");
+                    let path = format!("Stories/{id}.xml");
+                    let _ = writeln!(story_refs, r#"  <idPkg:Story src="{path}"/>"#);
+                    files.push((path, tables::xml(t, &id, &mut swatches).into_bytes()));
+                    let frame = escape_xml(&t.id);
+                    let layer = escape_xml(t.layer_id.as_deref().unwrap_or(&state.active_layer_id));
+                    let (y, w, h) = (t.y * MM_TO_PT, t.width * MM_TO_PT, t.height * MM_TO_PT);
+                    let _ = writeln!(
+                        items_xml,
+                        r#"    <TextFrame Self="{frame}" ParentStory="{id}" ItemLayer="{layer}" PreviousTextFrame="n" NextTextFrame="n" Nonprinting="{}" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0"/><PathPointType Anchor="{w} 0"/><PathPointType Anchor="{w} {h}"/><PathPointType Anchor="0 {h}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
+                        t.nonprinting.unwrap_or(false)
+                    );
+                }
             }
         }
 

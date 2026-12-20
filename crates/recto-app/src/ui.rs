@@ -5,6 +5,7 @@ mod header;
 mod history;
 #[cfg(test)]
 mod idml_perf;
+mod links;
 mod navigation;
 mod new_publication;
 mod overview;
@@ -330,11 +331,7 @@ enum WriteOutcome {
     Exported(String),
 }
 
-#[derive(Default)]
-struct ArtworkRows {
-    key: Option<(u64, usize)>,
-    indices: Vec<usize>,
-}
+use links::ArtworkRows;
 
 fn paint_overview_preview(
     preview: &egui::Painter,
@@ -2890,107 +2887,6 @@ impl StudioApp {
         }
         if changed {
             self.record_control_edit(ui, "Updated document setup.");
-        }
-    }
-
-    fn ui_links_tab(&mut self, ui: &mut egui::Ui) {
-        let elements = self
-            .session
-            .active_spread()
-            .map_or(&[][..], |spread| spread.elements.as_slice());
-        let key = (
-            self.session.layout_revision,
-            self.session.state.active_spread_index,
-        );
-        if self.artwork_rows.key != Some(key) {
-            self.artwork_rows.indices.clear();
-            self.artwork_rows
-                .indices
-                .extend(elements.iter().enumerate().filter_map(|(index, element)| {
-                    matches!(element, CanvasElement::Image(_)).then_some(index)
-                }));
-            self.artwork_rows.key = Some(key);
-        }
-
-        let artwork = &self.artwork_rows.indices;
-        let fonts = self
-            .session
-            .state
-            .embedded_fonts
-            .as_deref()
-            .unwrap_or_default();
-        let selected_id = self.session.first_selected_id();
-        let mut selected = None;
-        let fonts_heading = artwork.len() + 1;
-        let row_height = ui.spacing().interact_size.y;
-        egui::ScrollArea::vertical()
-            .id_salt("links_list")
-            .show_rows(
-                ui,
-                row_height,
-                fonts_heading + 1 + fonts.len().max(1),
-                |ui, rows| {
-                    for row in rows {
-                        let width = ui.available_width();
-                        if row == 0 || row == fonts_heading {
-                            let title = if row == 0 {
-                                format!("Artwork on this spread ({})", artwork.len())
-                            } else {
-                                format!("Document fonts ({})", fonts.len())
-                            };
-                            ui.add_sized(
-                                [width, row_height],
-                                egui::Label::new(egui::RichText::new(title).strong()).truncate(),
-                            );
-                        } else if row < fonts_heading {
-                            let CanvasElement::Image(image) = &elements[artwork[row - 1]] else {
-                                continue;
-                            };
-                            let name = image.name.as_deref().unwrap_or(&image.id);
-                            let status = if is_embedded_artwork(&image.src) {
-                                "Embedded"
-                            } else if image.src.is_empty() {
-                                "No artwork"
-                            } else {
-                                "Linked"
-                            };
-                            ui.horizontal(|ui| {
-                                let status_width = 69.0;
-                                let name_width =
-                                    (width - status_width - ui.spacing().item_spacing.x).max(1.0);
-                                if ui
-                                    .add_sized(
-                                        [name_width, row_height],
-                                        egui::Button::selectable(
-                                            selected_id == Some(&image.id),
-                                            name,
-                                        )
-                                        .truncate(),
-                                    )
-                                    .on_hover_text(name)
-                                    .clicked()
-                                {
-                                    selected = Some(image.id.clone());
-                                }
-                                ui.add_sized(
-                                    [status_width, row_height],
-                                    egui::Label::new(egui::RichText::new(status).weak()).truncate(),
-                                );
-                            });
-                        } else {
-                            let label = fonts
-                                .get(row - fonts_heading - 1)
-                                .map_or("No embedded fonts", |font| &font.family);
-                            ui.add_sized([width, row_height], egui::Label::new(label).truncate());
-                        }
-                    }
-                },
-            );
-        if let Some(id) = selected {
-            self.reveal_on_canvas(self.session.state.active_spread_index, Some(id));
-            if self.session.first_selected_id().is_some() {
-                self.session.right_tab = RightTab::Properties;
-            }
         }
     }
 
@@ -6748,6 +6644,8 @@ mod tests {
     fn links_sidebar_draws_visible_artwork_and_refreshes_after_deletion() {
         use recto_core::model::types::ImageElement;
         let mut app = StudioApp::new_headless();
+        app.session.state.spreads.truncate(1);
+        app.session.state.active_spread_index = 0;
         let spread = app.session.active_spread_mut().unwrap();
         let page_id = spread.pages[0].id.clone();
         spread.elements = (0..64)
@@ -6788,6 +6686,11 @@ mod tests {
             "expected visible artwork rows, got {short}"
         );
         assert_eq!(short, long);
+        let scans = app.artwork_rows.scans;
+        for _ in 0..4 {
+            let _ = render_test_frame(&ctx, &mut app);
+        }
+        assert_eq!(app.artwork_rows.scans, scans);
         app.session.select_single(Some("artwork-0"));
         assert_eq!(app.session.delete_selected(), 1);
         let _ = render_test_frame(&ctx, &mut app);

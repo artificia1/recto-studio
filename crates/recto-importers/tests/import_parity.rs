@@ -426,6 +426,14 @@ fn idml_facing_artwork_and_skipped_table_handoff() {
     ] {
         let item = items.iter().find(|el| el.element_type() == kind).unwrap();
         assert_eq!(item.page_id(), "right", "{kind}");
+        assert_eq!(
+            item.id(),
+            match kind {
+                "shape" => "r",
+                "path" => "p",
+                _ => "i",
+            }
+        );
         assert!(
             (item.x() - x * 25.4 / 72.).abs() < 0.1,
             "{kind}: {}",
@@ -487,4 +495,95 @@ fn idml_designmap_story_paths_and_colliding_frame_ids_are_stable() {
         text_threads(&fallback.spreads).unwrap()[0][0].text,
         "Chapter one"
     );
+}
+
+#[test]
+fn idml_packaged_images_are_deduplicated_and_links_are_safe() {
+    use recto_export::idml_export::{export_document_to_idml_bytes, idml_handoff};
+    use recto_layout::fonts::encode_base64;
+    let logo = include_bytes!("../../../public/logo-192.png");
+    let svg =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><circle r="4"/></svg>"#;
+    let spread=br#"<Spread><Page Self="left" GeometricBounds="0 0 800 600"/><Page Self="right" GeometricBounds="0 600 800 1200"/>
+        <Rectangle Self="one" GeometricBounds="10 10 110 110"><Image><Link LinkResourceURI="Links/logo.png"/></Image></Rectangle>
+        <Rectangle Self="two" Nonprinting="true" StrokeWeight="2" StrokeColor="Color/Black" GeometricBounds="10 610 110 710"><Image><Link LinkResourceURI="Links/logo.png"/></Image></Rectangle>
+        <Rectangle Self="three" GeometricBounds="50 100 150 200"><Image><Link LinkResourceURI="Links/Blue%20Star.svg"/></Image></Rectangle>
+        <Rectangle Self="four" GeometricBounds="200 10 240 50"><Image><Link LinkResourceURI="/missing/logo.png"/></Image></Rectangle>
+        <Rectangle Self="bad"><Image><Link LinkResourceURI="Links/%2e%2e/logo.png"/></Image></Rectangle></Spread>"#;
+    let state = parse_idml_package(&build_zip(&[
+        ("Spreads/Spread_1.xml", spread),
+        ("Links/logo.png", logo),
+        ("Links/Blue Star.svg", svg),
+    ]))
+    .unwrap();
+    let report = idml_handoff(&state).unwrap();
+    assert_eq!(
+        (
+            report.embedded_images,
+            report.external_links,
+            report.image_issues.len()
+        ),
+        (3, 1, 1)
+    );
+    let bytes = export_document_to_idml_bytes(&state).unwrap();
+    if let Some(out) = std::env::var_os("RECTO_IMAGE_FIXTURE") {
+        std::fs::write(out, &bytes).unwrap();
+    }
+    let zip = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).unwrap();
+    let names = zip
+        .file_names()
+        .map(Result::unwrap)
+        .filter(|s| s.starts_with("Links/"))
+        .collect::<Vec<_>>();
+    assert_eq!(names.len(), 2);
+    assert_eq!(names.iter().filter(|n| n.ends_with(".png")).count(), 1);
+    let restored = parse_idml_package(&bytes).unwrap();
+    let image = |id: &str| {
+        restored.spreads[0]
+            .elements
+            .iter()
+            .find_map(|el| match el {
+                CanvasElement::Image(i) if i.id == id => Some(i),
+                _ => None,
+            })
+            .unwrap()
+    };
+    for id in ["one", "two"] {
+        assert_eq!(
+            &*image(id).src,
+            format!("data:image/png;base64,{}", encode_base64(logo))
+        );
+    }
+    let right = image("two");
+    assert_eq!(right.page_id, "right");
+    assert!((right.x - 3.5).abs() < 0.1 && (right.width - 35.28).abs() < 0.1);
+    assert_eq!(right.nonprinting, Some(true));
+    assert!((right.border_width_mm - 2. * 25.4 / 72.).abs() < 0.001);
+    assert_eq!(right.layer_id.as_ref(), Some(&state.layers[0].id));
+    assert_eq!(image("three").name.as_deref(), Some("Blue Star.svg"));
+    assert_eq!(
+        &*image("three").src,
+        format!("data:image/svg+xml;base64,{}", encode_base64(svg))
+    );
+    assert_eq!(&*image("four").src, "/missing/logo.png");
+    assert!(image("bad").src.is_empty());
+}
+
+#[test]
+fn idml_table_story_is_exclusive_and_bounds_checked() {
+    let spread=br#"<Spread><Page Self="p"/><TextFrame Self="f" ParentStory="S" GeometricBounds="10 10 100 200"/></Spread>"#;
+    for (extra, cell, reason) in [
+        ("<Content>Prose</Content>", "", "Mixed prose"),
+        ("", "<Table/>", "nested"),
+        ("", "", "span"),
+    ] {
+        let story = format!(
+            r#"<Story Self="S">{extra}<Table BodyRowCount="1" ColumnCount="1"><Cell Name="0:0" RowSpan="2">{cell}</Cell></Table></Story>"#
+        );
+        let bytes = build_zip(&[
+            ("Stories/Story_S.xml", story.as_bytes()),
+            ("Spreads/Spread_1.xml", spread),
+        ]);
+        assert!(parse_idml_package(&bytes).unwrap_err().contains(reason));
+    }
 }

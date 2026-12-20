@@ -1,5 +1,6 @@
 mod find;
 mod fonts;
+pub(crate) mod links;
 pub(crate) use find::{Replacements, Resume, SearchResults};
 pub(crate) use fonts::FontBatch;
 use std::cell::{Cell, Ref, RefCell};
@@ -925,11 +926,33 @@ fn write_project(state: &ProjectState, path: &Path) -> Result<u64, String> {
 }
 
 struct LoadedImageSource {
+    fingerprint: Option<recto_core::persistence::Fingerprint>,
     src: String,
     width: Option<f64>,
     height: Option<f64>,
     file_size: u64,
     format: String,
+}
+
+impl LoadedImageSource {
+    fn apply(self, image: &mut ImageElement) {
+        let loaded = self;
+        image.extra.remove(links::FINGERPRINT);
+        if let Some(hash) = loaded.fingerprint {
+            image
+                .extra
+                .insert(links::FINGERPRINT.into(), serde_json::json!(hash));
+        }
+        image.src = loaded.src.into();
+        image.proxy_src = None;
+        image.asset_id = None;
+        image.alpha_contour = None;
+        image.original_width = loaded.width;
+        image.original_height = loaded.height;
+        image.actual_dpi = None;
+        image.file_size = Some(loaded.file_size);
+        image.format = Some(loaded.format);
+    }
 }
 
 #[cfg_attr(test, derive(PartialEq))]
@@ -1817,6 +1840,7 @@ impl StudioSession {
                 )
             };
             return Ok(LoadedImageSource {
+                fingerprint: None,
                 src,
                 width: Some(f64::from(parsed.width)),
                 height: Some(f64::from(parsed.height)),
@@ -1838,6 +1862,7 @@ impl StudioSession {
             .ok_or("The image path must be valid Unicode.")?
             .to_owned();
         Ok(LoadedImageSource {
+            fingerprint: Some(recto_core::persistence::fingerprint(path)?),
             src,
             width,
             height,
@@ -1859,15 +1884,7 @@ impl StudioSession {
         }) else {
             return Err("Select an image frame to place artwork.".into());
         };
-        image.src = loaded.src.into();
-        image.proxy_src = None;
-        image.asset_id = None;
-        image.alpha_contour = None;
-        image.original_width = loaded.width;
-        image.original_height = loaded.height;
-        image.actual_dpi = None;
-        image.file_size = Some(loaded.file_size);
-        image.format = Some(loaded.format);
+        loaded.apply(image);
         self.commit_active_spread("Placed linked image.");
         Ok(())
     }
@@ -1892,7 +1909,7 @@ impl StudioSession {
         };
         let x_mm = ((self.state.settings.width_mm - w_mm) * 0.5).max(8.0);
         let y_mm = ((self.state.settings.height_mm - h_mm) * 0.5).max(12.0);
-        let el = CanvasElement::Image(Box::new(ImageElement {
+        let mut image = ImageElement {
             id: id.clone(),
             page_id,
             x: x_mm,
@@ -1901,17 +1918,14 @@ impl StudioSession {
             height: h_mm,
             opacity: 1.0,
             z_index: 12,
-            src: loaded.src.into(),
             fit_mode: "fit".into(),
             border_color: "transparent".into(),
             border_width_mm: 0.0,
-            original_width: loaded.width,
-            original_height: loaded.height,
-            file_size: Some(loaded.file_size),
-            format: Some(loaded.format),
             name: Some(name.clone()),
             ..Default::default()
-        }));
+        };
+        loaded.apply(&mut image);
+        let el = image.into();
         if let Some(sp) = self.active_spread_mut() {
             sp.elements.push(el);
         }

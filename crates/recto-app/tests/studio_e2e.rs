@@ -595,3 +595,89 @@ fn idml_linked_overset_and_named_styles_survive_reopen_and_editing() {
     );
     assert!(studio.undo());
 }
+
+#[test]
+fn idml_table_roundtrip_retains_merged_grid_on_right_page() {
+    use recto_core::model::types::{CanvasElement, Page};
+    use recto_export::idml_export::idml_handoff;
+    let dir = tempfile::tempdir().unwrap();
+    let mut studio = StudioSession::default();
+    studio.new_publication("Tables", PagePreset::A4, true);
+    studio.add_table_element(16., 24., 4, 3).unwrap();
+    let sp = &mut studio.state.spreads[0];
+    sp.pages.truncate(1);
+    sp.pages[0].side = "left".into();
+    sp.pages.push(Page {
+        id: "right".into(),
+        page_number: 2,
+        side: "right".into(),
+        section: None,
+    });
+    let CanvasElement::Table(t) = &mut sp.elements[0] else {
+        panic!()
+    };
+    t.page_id = "right".into();
+    t.footer_row_count = Some(1);
+    t.footer_fill_color = Some("#aaddff".into());
+    t.footer_text_color = Some("#111111".into());
+    t.row_heights_mm = Some(vec![8., 9., 10., 9.]);
+    t.col_widths_mm = Some(vec![20., 60., 40.]);
+    t.cells[1][0].row_span = Some(2);
+    t.cells[1][0].col_span = Some(2);
+    t.cells[1][0].text = "Café\u{00a0}12\u{202f}kg & <total>\n東京".into();
+    t.cells[1][0].fill_color = Some("#ab1234".into());
+    t.cells[1][0].text_color = Some("#ffffff".into());
+    t.cells[1][0].align = Some("center".into());
+    for (r, c) in [(1, 1), (2, 0), (2, 1)] {
+        t.cells[r][c] = Default::default();
+    }
+    let original = t.clone();
+    for pass in 0..2 {
+        let path = dir.path().join(format!("table-{pass}.idml"));
+        studio.export_idml_path(&path).unwrap();
+        if let Some(out) = std::env::var_os("RECTO_TABLE_FIXTURE") {
+            std::fs::copy(&path, out).unwrap();
+        }
+        studio.import_path(&path).unwrap();
+        if pass == 0 {
+            let archive = dir.path().join("tables.recto");
+            studio.save_project_path(&archive).unwrap();
+            studio.open_project_path(&archive).unwrap();
+        }
+        let report = idml_handoff(&studio.state).unwrap();
+        assert_eq!(
+            (
+                report.tables,
+                report.skipped_tables,
+                report.text_frames,
+                report.stories
+            ),
+            (1, 0, 1, 1)
+        );
+        let [CanvasElement::Table(t)] = studio.state.spreads[0].elements.as_slice() else {
+            panic!("expected just one native table")
+        };
+        assert_eq!(
+            (t.rows, t.cols, t.header_row_count, t.footer_row_count),
+            (4, 3, 1, Some(1))
+        );
+        assert_eq!(t.id, original.id);
+        assert_eq!(t.page_id, "right");
+        for (a, b) in [
+            (t.x, 16.),
+            (t.y, 24.),
+            (t.width, 120.),
+            (t.height, 36.),
+            (t.border_width_mm, 0.3),
+            (t.cell_padding_mm, 2.),
+        ] {
+            assert!((a - b).abs() < 0.001, "{a} vs {b}");
+        }
+        assert_eq!(t.cells, original.cells);
+        assert_eq!(t.col_widths_mm, original.col_widths_mm);
+        assert_eq!(t.row_heights_mm, original.row_heights_mm);
+        assert_eq!(t.border_color, original.border_color);
+        assert_eq!(t.header_fill_color, original.header_fill_color);
+        assert_eq!(t.footer_fill_color, original.footer_fill_color);
+    }
+}

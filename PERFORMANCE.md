@@ -199,3 +199,24 @@ Median open after warmup was **1.964 ms**. Across 155 warm frames, median time w
 
 Profile the toolbar (about 39% of the median frame) and status bar (17%) first. Separate menu, title and navigation costs on the original document before changing widget work.
 The counts provide no evidence that an outline or font cache change would help.
+
+## 20 December 2026 · Synthetic IDML before and after the UI experiment
+
+Pentium B980, Linux release build, 1366 × 768, References inspector, `synthetic-thread.idml`. Both runs used `cargo test --release --locked -p recto-app --lib ui::idml_perf::report_idml_warm_sections -- --ignored --nocapture`. Before is the logged 155-frame run above. After is the same diagnostic on the assets and tables build with the proposed toolbar and footer caches enabled.
+
+| Section (µs) | Before median | After median | Before p95 | After p95 |
+|---|---:|---:|---:|---:|
+| All 155 warm frames | 501.234 | 555.646 | 636.141 | 908.627 |
+| Main toolbar | 197.408 | 218.301 | 251.032 | 343.536 |
+| Status bar | 85.518 | 90.778 | 101.031 | 112.747 |
+| Inspector | 54.020 | 61.591 | 70.165 | 84.929 |
+| Contextual controls | 45.309 | 50.930 | 57.653 | 79.633 |
+| Tool palette | 44.492 | 49.480 | 51.090 | 68.876 |
+| Canvas and dialogs | 27.061 | 29.437 | 42.290 | 47.034 |
+| Worker results | 1.136 | 0.905 | 1.974 | 2.207 |
+| Document and input | 0.856 | 1.034 | 1.534 | 2.209 |
+| Theme and font sync | 0.363 | 0.352 | 0.582 | 0.648 |
+
+Median open changed from 1.964356 to 1.473454 ms. Both runs recorded zero warm outline scans and 52 canvas face lookups. The experiment reused formatted labels and the two turn-arrow meshes. Tests verified label invalidation and exact mesh equality at three display scales.
+
+**Decision · Removed the toolbar and status bar changes.** The candidate missed the no-regression requirement. Unchanged sections also slowed and the five groups varied significantly. These two observations cannot isolate the cause. The after column describes the rejected candidate. The delivered app uses the previous toolbar and footer. For the next performance test, alternate builds on a fixed power profile with the same document and measure allocations separately.
