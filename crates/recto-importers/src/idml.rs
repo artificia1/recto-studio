@@ -1,7 +1,7 @@
 mod styles;
 use regex::Regex;
 use roxmltree::{Document, Node};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
@@ -18,6 +18,35 @@ use recto_core::story::story_text;
 use crate::indd::is_indd_buffer;
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
+
+// Resolve both ends of a link through the same map, even for forward
+// references and colliding source names such as A and idml-A.
+#[derive(Default)]
+struct ElementIds {
+    frames: HashMap<String, String>,
+    used: HashSet<String>,
+}
+
+impl ElementIds {
+    fn unique(&mut self, base: String) -> String {
+        let mut id = base.clone();
+        let mut suffix = 2;
+        while !self.used.insert(id.clone()) {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        id
+    }
+
+    fn frame(&mut self, raw: &str) -> String {
+        if let Some(id) = self.frames.get(raw) {
+            return id.clone();
+        }
+        let id = self.unique(format!("idml-{}", raw.strip_prefix("idml-").unwrap_or(raw)));
+        self.frames.insert(raw.to_owned(), id.clone());
+        id
+    }
+}
 
 fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
@@ -541,6 +570,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     let mut text_variables: HashMap<String, String> = HashMap::new();
     let mut layers: Vec<Layer> = Vec::new();
     let mut layer_ids: HashMap<String, String> = HashMap::new();
+    let mut story_order: Vec<String> = Vec::new();
     let mut spread_order: Vec<String> = Vec::new();
     let mut active_layer_attr: Option<String> = None;
 
@@ -590,12 +620,13 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         });
                     }
                 }
-                for sref in dm
-                    .descendants()
-                    .filter(|n| n.is_element() && n.tag_name().name() == "Spread")
-                {
-                    if let Some(src) = sref.attribute("src") {
-                        spread_order.push(src.into());
+                for node in dm.descendants().filter(Node::is_element) {
+                    if let Some(src) = node.attribute("src") {
+                        match node.tag_name().name() {
+                            "Spread" => spread_order.push(src.into()),
+                            "Story" => story_order.push(src.into()),
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -640,10 +671,19 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     }
     let mut inline_grid = false;
     let mut stories_map: HashMap<String, StoryInfo> = HashMap::new();
-    for (fname, data) in &files {
-        if !(fname.starts_with("Stories/Story_") && fname.ends_with(".xml")) {
+    if story_order.is_empty() {
+        story_order.extend(
+            files
+                .keys()
+                .filter(|name| name.starts_with("Stories/") && name.ends_with(".xml"))
+                .cloned(),
+        );
+        story_order.sort();
+    }
+    for fname in &story_order {
+        let Some(data) = files.get(fname) else {
             continue;
-        }
+        };
         let Ok(xml) = std::str::from_utf8(data) else {
             continue;
         };
@@ -883,11 +923,13 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     }
 
     // 5. Spreads + MasterSpreads
-    let master_files: Vec<String> = files
+    let mut master_files: Vec<String> = files
         .keys()
         .filter(|k| k.starts_with("MasterSpreads/MasterSpread_") && k.ends_with(".xml"))
         .cloned()
         .collect();
+    master_files.sort();
+    let mut ids = ElementIds::default();
     let mut ordered_files = spread_order;
     ordered_files.extend(master_files);
 
@@ -990,10 +1032,10 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             {
                 text_color = "#ffffff".into();
             }
-            let el_id = tf
-                .attribute("Self")
-                .map(|id| format!("idml-{id}"))
-                .unwrap_or_else(|| format!("idml-text-{s_idx}-{tf_idx}"));
+            let el_id = match tf.attribute("Self") {
+                Some(id) => ids.frame(id),
+                None => ids.unique(format!("idml-text-{s_idx}-{tf_idx}")),
+            };
             if !is_master {
                 if let Some(parent) = tf.attribute("ParentStory") {
                     parents.insert(el_id.clone(), parent.to_owned());
@@ -1002,11 +1044,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             let next_frame_id = tf
                 .attribute("NextTextFrame")
                 .filter(|&s| s != "n" && s != "kInvalidRef")
-                .map(|s| format!("idml-{s}"));
+                .map(|s| ids.frame(s));
             let prev_frame_id = tf
                 .attribute("PreviousTextFrame")
                 .filter(|&s| s != "n" && s != "kInvalidRef")
-                .map(|s| format!("idml-{s}"));
+                .map(|s| ids.frame(s));
 
             // Keep exactly one complete copy until every spread has been parsed.
             let owner = story.filter(|_| is_master || prev_frame_id.is_none());
@@ -1086,9 +1128,10 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             } else {
                 "transparent".into()
             };
-            let is_img = rect
-                .descendants()
-                .any(|n| n.is_element() && n.tag_name().name() == "Image");
+            let is_img = rect.attribute("ContentType") == Some("GraphicType")
+                || rect
+                    .descendants()
+                    .any(|n| n.is_element() && n.tag_name().name() == "Image");
             let layer_id = rect
                 .attribute("ItemLayer")
                 .and_then(|l| layer_ids.get(l).cloned())
@@ -1145,7 +1188,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     }
                 }
                 elements.push(CanvasElement::from(ImageElement {
-                    id: format!("idml-img-{s_idx}-{r_idx}"),
+                    id: ids.unique(format!("idml-img-{s_idx}-{r_idx}")),
                     page_id: tpage.id.clone(),
                     name: (!base_name.is_empty()).then_some(base_name),
                     x: lx,
@@ -1181,7 +1224,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     })
                     .unwrap_or_else(|| "transparent".into());
                 elements.push(CanvasElement::from(ShapeElement {
-                    id: format!("idml-rect-{s_idx}-{r_idx}"),
+                    id: ids.unique(format!("idml-rect-{s_idx}-{r_idx}")),
                     page_id: tpage.id.clone(),
                     x: lx,
                     y: ly,
@@ -1235,7 +1278,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 "transparent".into()
             };
             elements.push(CanvasElement::from(ShapeElement {
-                id: format!("idml-oval-{s_idx}-{o_idx}"),
+                id: ids.unique(format!("idml-oval-{s_idx}-{o_idx}")),
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,
@@ -1352,7 +1395,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             );
 
             elements.push(CanvasElement::from(VectorPathElement {
-                id: format!("idml-path-{s_idx}-{p_idx}"),
+                id: ids.unique(format!("idml-path-{s_idx}-{p_idx}")),
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,

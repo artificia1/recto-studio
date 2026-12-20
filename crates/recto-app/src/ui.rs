@@ -7442,6 +7442,10 @@ mod tests {
             );
             let first = &layout[0].lines[0];
             let next = &layout[1].lines[0];
+            assert_eq!((first.start, first.end), (0, 8));
+            // The line range includes both trailing spaces and the paragraph break.
+            assert_eq!((next.start, next.end), (0, 14));
+            assert_eq!(content.paragraphs[0].runs[1].text, format!("{space}kg"));
             let cursor = |line: &recto_layout::story_layout::StoryLine, i| {
                 let x = canvas_edit_line_x(line, i);
                 let hit = canvas_edit_hit(std::slice::from_ref(line), Pos2::new(x, line.y as f32))
@@ -7472,12 +7476,13 @@ mod tests {
             };
             assert!(output.status.success());
             let text = String::from_utf8(output.stdout).unwrap();
+            // Poppler normalizes space widths. Check word boundaries as well as line order.
             let lines: Vec<_> = text
                 .lines()
-                .map(|s| s.split_whitespace().collect::<String>())
+                .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|s| !s.is_empty())
                 .collect();
-            assert_eq!(lines, ["Before", "12kglater", "Done"], "{space:?}");
+            assert_eq!(lines, ["Before", "12 kg later", "Done"], "{space:?}");
         }
     }
 

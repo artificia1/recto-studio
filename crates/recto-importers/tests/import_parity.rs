@@ -393,3 +393,98 @@ fn idml_thread_and_named_character_inheritance_survive_two_packages() {
         assert_eq!(report.overset_heads, std::slice::from_ref(&head.id));
     }
 }
+
+#[test]
+fn idml_facing_artwork_and_skipped_table_handoff() {
+    use recto_core::model::types::TableElement;
+    use recto_export::idml_export::{
+        export_document_to_idml_bytes, export_idml_validation_kit_bytes,
+    };
+    let spread = br#"<Spread><Page Self="left" GeometricBounds="0 0 800 600"/>
+    <Page Self="right" GeometricBounds="0 600 800 1200"/>
+    <Rectangle Self="r" GeometricBounds="40 650 90 700"/>
+    <Rectangle Self="i" GeometricBounds="120 710 160 770"><Image/></Rectangle>
+    <Polygon Self="p" ItemTransform="1 0 0 1 780 180"><GeometryPathType PathOpen="false"><PathPointArray>
+    <PathPointType Anchor="0 0"/><PathPointType Anchor="30 0"/><PathPointType Anchor="0 30"/>
+    </PathPointArray></GeometryPathType></Polygon></Spread>"#;
+    let mut state = parse_idml_package(&build_zip(&[("Spreads/Spread_1.xml", spread)])).unwrap();
+    state.spreads[0].elements.push(
+        TableElement {
+            id: "table".into(),
+            page_id: "right".into(),
+            ..Default::default()
+        }
+        .into(),
+    );
+    let restored = parse_idml_package(&export_document_to_idml_bytes(&state).unwrap()).unwrap();
+    let items = &restored.spreads[0].elements;
+    assert_eq!(items.len(), 3);
+    for (kind, x, y) in [
+        ("shape", 50., 40.),
+        ("image", 110., 120.),
+        ("path", 180., 180.),
+    ] {
+        let item = items.iter().find(|el| el.element_type() == kind).unwrap();
+        assert_eq!(item.page_id(), "right", "{kind}");
+        assert!(
+            (item.x() - x * 25.4 / 72.).abs() < 0.1,
+            "{kind}: {}",
+            item.x()
+        );
+        assert!(
+            (item.y() - y * 25.4 / 72.).abs() < 0.1,
+            "{kind}: {}",
+            item.y()
+        );
+    }
+    let mut kit = zip::ZipArchive::new(std::io::Cursor::new(
+        export_idml_validation_kit_bytes(&state).unwrap(),
+    ))
+    .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_reader(kit.by_name("handoff.json").unwrap()).unwrap();
+    assert_eq!(report["skippedTables"], 1);
+}
+
+#[test]
+fn idml_designmap_story_paths_and_colliding_frame_ids_are_stable() {
+    use recto_core::story::text_threads;
+    use recto_export::idml_export::export_document_to_idml_bytes;
+    let design=br#"<Document xmlns:idPkg="urn:pkg"><idPkg:Story src="Stories/ChapterOne.xml"/></Document>"#;
+    let spread = br#"<Spread><Page Self="p"/>
+    <TextFrame Self="A" NextTextFrame="idml-A" ParentStory="S" GeometricBounds="10 10 80 200"/>
+    <TextFrame Self="idml-A" PreviousTextFrame="A" ParentStory="S" GeometricBounds="90 10 160 200"/>
+    <TextFrame Self="B" ParentStory="unused" GeometricBounds="170 10 240 200"/></Spread>"#;
+    let story=br#"<Story Self="S"><ParagraphStyleRange><CharacterStyleRange><Content>Chapter one</Content></CharacterStyleRange></ParagraphStyleRange></Story>"#;
+    let orphan=br#"<Story Self="unused"><ParagraphStyleRange><CharacterStyleRange><Content>Ignore me</Content></CharacterStyleRange></ParagraphStyleRange></Story>"#;
+    let mut state = parse_idml_package(&build_zip(&[
+        ("designmap.xml", design),
+        ("Spreads/Spread_1.xml", spread),
+        ("Stories/ChapterOne.xml", story),
+        ("Stories/Story_old.xml", orphan),
+    ]))
+    .unwrap();
+    for round in 0..=2 {
+        let chains = text_threads(&state.spreads).unwrap();
+        assert_eq!(chains[0].len(), 2);
+        let (a, b) = (chains[0][0], chains[0][1]);
+        assert_eq!(a.id, "idml-A");
+        assert_eq!(b.id, "idml-A-2");
+        assert_eq!(a.next_frame_id.as_ref(), Some(&b.id));
+        assert_eq!(b.prev_frame_id.as_ref(), Some(&a.id));
+        assert_eq!(a.text, "Chapter one");
+        assert!(!chains[1][0].text.contains("Ignore me"));
+        if round < 2 {
+            state = parse_idml_package(&export_document_to_idml_bytes(&state).unwrap()).unwrap();
+        }
+    }
+    let fallback = parse_idml_package(&build_zip(&[
+        ("Spreads/Spread_1.xml", spread),
+        ("Stories/ChapterOne.xml", story),
+    ]))
+    .unwrap();
+    assert_eq!(
+        text_threads(&fallback.spreads).unwrap()[0][0].text,
+        "Chapter one"
+    );
+}

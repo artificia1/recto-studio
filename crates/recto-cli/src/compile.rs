@@ -644,9 +644,41 @@ pub fn idml_handoff_findings(state: &ProjectState) -> Vec<Value> {
                         "message": "External image link should be packaged before sending IDML."
                     }));
                 }
+                CanvasElement::Table(table) => out.push(json!({
+                    "spread": si + 1,
+                    "elementId": table.id,
+                    "severity": "warning",
+                    "message": "IDML export omits this table. Recreate it before delivery."
+                })),
                 _ => {}
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn idml_handoff_warns_for_each_skipped_table() {
+        let mut state = initial_editorial_state();
+        state.spreads[0].elements = ["first", "second"]
+            .into_iter()
+            .map(|id| {
+                recto_core::model::types::TableElement {
+                    id: id.into(),
+                    ..Default::default()
+                }
+                .into()
+            })
+            .collect();
+        let findings = idml_handoff_findings(&state);
+        assert_eq!(findings.len(), 2);
+        for (finding, id) in findings.iter().zip(["first", "second"]) {
+            assert_eq!(finding["elementId"], id);
+            assert_eq!(finding["spread"], 1);
+            assert_eq!(finding["severity"], "warning");
+        }
+    }
 }

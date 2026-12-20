@@ -25,9 +25,9 @@
 
 ### 1. Protect styled text and saved work
 
-- **Find/Change review is implemented.** The [story editor](crates/recto-app/src/studio/find.rs) locates matches in each complete story. The [dialog](crates/recto-app/src/ui/find.rs) highlights the selected occurrence in context, selects its starting frame, lists skipped entries and supports Change and Replace All. Next, highlight the exact words on the canvas, including both halves of a match spanning two frames.
-- **Extend the round-trip checks.** A cross-frame replacement now runs through save, reopen, text and link assertions, and PDF export. Check the actual exported text and line positions with an independent PDF reader. Combine styled runs, notes and case-changing characters in one fixture.
-- **Protect replacement and recovery.** Extend discard/save checks to Open, import, recovery and close. Exercise a failed save, an interrupted write and edits during a background task. Keep the previous file recoverable and never report a newer edit as saved.
+- **Verified · Find/Change.** The [canvas overlay](crates/recto-app/src/ui/find.rs) highlights the selected words on both sides of a linked frame break. Edits and locked frames invalidate stale highlights.
+- **Verified · PDF reading order.** The [linked-story test](crates/recto-app/src/studio/find.rs) combines styled runs, protected notes, Unicode case changes and a cross-frame replacement. It checks save/reopen and independent PDF text extraction. Exact visual positions still need proofing.
+- **Verified · Save and recovery.** Open, import, recovery and close use [unsaved-work checks](crates/recto-app/src/ui/unsaved.rs). Tests cover failed saves, interrupted writes and edits while a worker runs. The previous file survives and newer edits remain unsaved.
 
 ### 2. Make performance measurable on the two target machines
 
@@ -38,8 +38,10 @@
 ### 3. Match imported typography on the page and in output
 
 - The [import tests](crates/recto-importers/tests/import_parity.rs) now cover synthetic cases from [issue #6](https://github.com/artificia1/recto-studio/issues/6). The [round-trip test](crates/recto-app/tests/studio_e2e.rs) checks text runs, page markers, grid, color and alignment inside Recto. Test a real InDesign export and open the resulting package in InDesign before claiming compatibility.
-- Next tackle threaded stories. Use one authoritative story per linked chain, distribute its ranges once, then retain links and overset content through export. Add mixed parent pages and object-style stroke and fill checks. Preserve named character styles and their inheritance, alongside effective run formatting.
-- Add line-end space and nonbreaking-space tests for U+00A0, U+202F and U+2007. Compare styled editing, paragraph indents, cursor movement across frames and PDF line endings. Add Russian language mapping and licensed hyphenation patterns after these tests pass.
+- **Verified · Threaded IDML.** Each linked chain owns one story. Recto round trips retain links, overset, named character styles, inheritance and effective formatting.
+- **Verified · IDML fixes.** [Package tests](crates/recto-importers/tests/import_parity.rs) check facing-page artwork coordinates, stable frame IDs across two round trips, design-map story paths and the sorted fallback. The handoff reports omitted tables. Graphic frames retain their placement. Image assets still require separate verification.
+- **Verified · Spaces.** Tests cover styled Find/Change, trailing spaces, cursor and selection offsets across frames, and PDF line order for U+00A0, U+202F and U+2007. Poppler normalizes space widths.
+- **Open.** Test native Adobe InDesign handoff, mixed parent pages, object-style strokes and fills, table export, paragraph indents, Russian language mapping and licensed hyphenation patterns.
 - **Exit check** — record line breaks, page labels, overflow and style IDs for a known manuscript before and after IDML import, save/reopen and PDF generation. Report unsupported features visibly.
 
 ### 4. Finish the native publishing panels

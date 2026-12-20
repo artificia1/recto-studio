@@ -233,27 +233,9 @@ pub fn resolve_paragraph_style(
     style_id: Option<&str>,
 ) -> Option<ParagraphStyle> {
     let target_id = style_id?;
-    let by_id: HashMap<&str, &ParagraphStyle> = styles.iter().map(|s| (s.id.as_str(), s)).collect();
-    let mut chain = Vec::new();
-    let mut seen = HashSet::new();
-    let mut cursor = Some(target_id);
-    while let Some(id) = cursor {
-        if !seen.insert(id) || chain.len() >= 32 {
-            break;
-        }
-        let Some(style) = by_id.get(id).copied() else {
-            break;
-        };
-        chain.push(style);
-        cursor = style.based_on_id.as_deref();
-    }
-    let first = chain.pop()?;
-    let mut resolved = first.clone();
-    for child in chain.into_iter().rev() {
-        resolved = child.clone();
-        resolved.based_on_id = child.based_on_id.clone();
-    }
-    Some(resolved)
+    // Paragraph styles already contain the effective values. The last
+    // definition wins, as in the previous ID map, even with a missing parent.
+    styles.iter().rev().find(|s| s.id == target_id).cloned()
 }
 
 pub fn resolve_character_formatting(
@@ -565,6 +547,20 @@ pub fn story_frames_from_index<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paragraph_resolution_returns_the_last_effective_definition() {
+        let mut styles = crate::model::defaults::default_paragraph_styles();
+        let mut child = styles[0].clone();
+        child.based_on_id = Some(child.id.clone());
+        child.keep_together = Some(true);
+        styles.push(child.clone());
+        assert_eq!(
+            resolve_paragraph_style(&styles, Some(&child.id)).as_ref(),
+            Some(&child)
+        );
+        assert!(resolve_paragraph_style(&styles, Some("absent")).is_none());
+    }
 
     #[test]
     fn edits_story_keeping_formatting_runs() {

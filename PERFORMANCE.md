@@ -174,3 +174,28 @@ retained. Photoshop support still contributes an eager dependency because curren
 layer operations use synchronous APIs. Change that boundary only with dedicated
 PSD workflow checks. See PUBLISHING.md for independent export validation, publishing limitations, and
 the dependency audit enforced by CI.
+
+## 20 December 2026 · Synthetic IDML warm frames, release
+
+Pentium B980, Linux, 1366 × 768 headless References view. With `RECTO_FIXTURES` unset, the diagnostic used `crates/recto-app/tests/fixtures/synthetic-thread.idml` (two pages, threaded styled text and an embedded image). This measures CPU work before presentation. It cannot establish a change against the 18 December editorial document.
+
+```sh
+cargo test --release --locked -p recto-app --lib ui::idml_perf::report_idml_warm_sections -- --ignored --nocapture
+```
+
+Median open after warmup was **1.964 ms**. Across 155 warm frames, median time was **0.501 ms** and p95 was **0.636 ms**. The run recorded **0 warm outline scans** and **52 canvas face lookups**.
+
+| Section | Median (µs) | p95 (µs) |
+| --- | ---: | ---: |
+| Main toolbar | 197.408 | 251.032 |
+| Status bar | 85.518 | 101.031 |
+| Inspector | 54.020 | 70.165 |
+| Contextual controls | 45.309 | 57.653 |
+| Tool palette | 44.492 | 51.090 |
+| Canvas and dialogs | 27.061 | 42.290 |
+| Worker results | 1.136 | 1.974 |
+| Document and input | 0.856 | 1.534 |
+| Theme and font sync | 0.363 | 0.582 |
+
+Profile the toolbar (about 39% of the median frame) and status bar (17%) first. Separate menu, title and navigation costs on the original document before changing widget work.
+The counts provide no evidence that an outline or font cache change would help.

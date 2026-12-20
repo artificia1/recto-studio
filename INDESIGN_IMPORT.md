@@ -2,6 +2,8 @@
 
 ## Editable layouts: IDML
 
+IDML export omits tables. Check `skippedTables` in `handoff.json` and recreate omitted tables before delivery.
+
 Open the original document in a compatible, licensed InDesign installation,
 then use **File → Export → InDesign Markup (IDML)**. Import that `.idml` file
 in Recto Studio. This uses InDesign's actual document conversion, followed by

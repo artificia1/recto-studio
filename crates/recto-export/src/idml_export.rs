@@ -106,6 +106,7 @@ pub struct IdmlHandoff {
     pub threaded_stories: usize,
     pub text_frames: usize,
     pub character_styles: usize,
+    pub skipped_tables: usize,
     pub overset_heads: Vec<String>,
 }
 
@@ -121,6 +122,12 @@ pub fn idml_handoff(state: &ProjectState) -> Result<IdmlHandoff, String> {
     let characters = state.character_styles.as_deref().unwrap_or_default();
     let mut report = IdmlHandoff {
         character_styles: characters.len(),
+        skipped_tables: state
+            .spreads
+            .iter()
+            .flat_map(|spread| &spread.elements)
+            .filter(|el| matches!(el, CanvasElement::Table(_)))
+            .count(),
         ..Default::default()
     };
     let options = StoryLayoutOptions {
@@ -457,17 +464,17 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
 
         let mut items_xml = String::new();
         for el in &spread.elements {
+            let page = spread
+                .pages
+                .iter()
+                .position(|page| page.id == el.page_id())
+                .unwrap_or(0);
+            let x = el.x() * MM_TO_PT + page as f64 * pw;
             match el {
                 CanvasElement::Text(t) => {
                     let story_id = &story_by_frame[t.id.as_str()];
                     let previous = escape_xml(t.prev_frame_id.as_deref().unwrap_or("n"));
                     let next = escape_xml(t.next_frame_id.as_deref().unwrap_or("n"));
-                    let page = spread
-                        .pages
-                        .iter()
-                        .position(|p| p.id == t.page_id)
-                        .unwrap_or(0);
-                    let x = t.x * MM_TO_PT + page as f64 * pw;
                     let y = t.y * MM_TO_PT;
                     let w = t.width * MM_TO_PT;
                     let h = t.height * MM_TO_PT;
@@ -485,7 +492,6 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     } else {
                         "Rectangle"
                     };
-                    let x = s.x * MM_TO_PT;
                     let y = s.y * MM_TO_PT;
                     let w = s.width * MM_TO_PT;
                     let h = s.height * MM_TO_PT;
@@ -498,7 +504,6 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                 }
                 CanvasElement::Path(p) => {
                     let fc = swatch_color_id(Some(&p.fill_color), &mut swatches);
-                    let x = p.x * MM_TO_PT;
                     let y = p.y * MM_TO_PT;
                     let mut pts = String::new();
                     for n in &p.nodes {
@@ -517,13 +522,12 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     );
                 }
                 CanvasElement::Image(img) => {
-                    let x = img.x * MM_TO_PT;
                     let y = img.y * MM_TO_PT;
                     let w = img.width * MM_TO_PT;
                     let h = img.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Rectangle Self="{}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></Rectangle>"#,
+                        r#"    <Rectangle Self="{}" ContentType="GraphicType" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></Rectangle>"#,
                         escape_xml(&img.id)
                     );
                 }
