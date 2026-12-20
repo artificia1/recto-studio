@@ -4,3 +4,4 @@
 !Cargo.lock
 !crates/
 !crates/**
+!public/conversion/Recto-Validate-IDML.jsx
