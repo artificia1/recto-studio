@@ -3213,6 +3213,8 @@ dependencies = [
  "psd",
  "pulldown-cmark",
  "recto-core",
+ "recto-export",
+ "recto-layout",
  "regex",
  "roxmltree 0.21.2",
  "serde",

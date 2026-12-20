@@ -22,55 +22,39 @@ manual review. Preserve the source and compare important pages and exports.
 
 ## Export back to IDML
 
-The IDML export writes linked text frames as one story across spreads. Supported
-paragraph styles, inline formatting, parent pages and parent inheritance, and
-process-colour artwork round trip through Recto's importer. Install the intended
-font faces in the receiving application. Verify the handoff in InDesign before
-replacing a production document. Advanced effects, unsupported objects, arbitrary
-spot swatch definitions, and exact InDesign composition still require review.
+Choose **Export → Adobe InDesign Package (.idml)**. Recto writes one Story
+for each linked chain, even when it crosses spreads. Each TextFrame references
+the same story and its neighbours. Independent frames keep separate stories.
+The head owns the full styled text. On import, Recto composes local ranges
+and keeps any overset in the last frame for editing.
 
-Editable single-contour Bézier artwork and supported linear and radial gradient
-fills travel in both directions. Gradient stops retain their process CMYK values.
-Check handoffs that use compound paths, special inks, custom gradient midpoints,
-or skewed and non-uniformly scaled gradient frames in the receiving application.
+Named character styles are exported with their parent references. Direct
+overrides remain on individual runs. Recto records which part of a combined
+bold/italic face was inherited in an XML processing instruction. Other editors
+may discard that hint. Check the resulting face and the installed fonts.
 
-Document layers carry their stacking order, names, visibility, locks, and
-printing settings. Per-object nonprinting flags carry over too. Use the **Layers**
-panel to include or exclude a whole layer from publication output while keeping
-its artwork editable.
+Rust tests inspect the XML and reimport generated packages. They check thread
+counts, reciprocal links, overset, inherited character formatting and changes
+to a parent style after reopening a project. Separate tests cover paragraph
+styles, page markers and grid preferences. CI checks ZIP structure, mimetype,
+manifest references and XML parsing. These checks do not establish Adobe
+compatibility. Review fonts, artwork, swatches, complex effects and page breaks.
 
 ## Check a Recto export in InDesign
 
-Run **Pages → Production & books → Check IDML handoff** before sending the
-file. The report identifies page objects with unsupported effects or geometry
-and linked assets to include or relink. Publishing automation exposes the same
-report through `recto_check_idml_handoff`.
+1. Export **InDesign Validation Kit (.zip)** and extract it. Compare the
+   story, threaded story, frame and named character style counts in
+   `handoff.json` with the source. The `oversetHeads` list is a Recto estimate
+   using local fonts. The `recto_check_idml_handoff` automation tool returns
+   the same summary alongside its review findings.
+2. Install the intended fonts, gather linked assets and run the included
+   [validation script](public/conversion/Recto-Validate-IDML.jsx) in a licensed
+   Adobe InDesign installation. Choose the exported IDML and a results folder.
+3. Inspect `roundtrip-report.txt`, compare the pages visually and reopen
+   `indesign-roundtrip.idml` in Recto. Check overset and missing fonts or
+   links before approving the handoff. Keep the JSON report and both files.
 
-1. Choose **Export → InDesign Validation Kit** in Recto and extract the ZIP.
-   The kit includes the IDML export and validation script. Gather any linked
-   images and fonts for the handoff.
-2. Copy [Recto-Validate-IDML.jsx](public/conversion/Recto-Validate-IDML.jsx) to
-   InDesign's user Scripts Panel folder. The conversion kit also includes it.
-3. Run the script in InDesign. Choose the Recto IDML file and a location for the
-   results. InDesign opens the package, exports its own IDML, then reopens it.
-4. Read `roundtrip-report.txt` and open `indesign-roundtrip.idml` in Recto for a
-   return check. Compare the rendered pages before approving the handoff.
-   Keep `roundtrip-report.json` with the source and returned IDML files.
-
-The report compares page geometry, parent pages, layers, stories and thread
-counts, artwork bounds, styles, and swatches. It flags missing fonts and links.
-Both temporary documents are closed without saving changes, and the output goes
-into a new folder. These checks cover native serialization. Visual fidelity
-requires comparing the pages against the source publication.
-
-The automated `productionInterchange` test supplies `editorial-interchange.idml`
-in the CI benchmark artifact. It exercises a styled threaded story, parent
-items, and embedded and externally linked images through Recto. Use that file
-with the native validation kit when testing a licensed InDesign installation.
-Resolve the fixture's deliberately missing image before expecting a clean
-native report. CI independently checks the ZIP, `mimetype`, XML manifest, and
-referenced parts. To record a native result and file checksums after running
-the JSX, point the checker at the original file and the result folder.
+To verify the container and record the result of that native check, run
 
 ```sh
 python scripts/validate-idml.py handoff.idml --native-results path/to/results

@@ -4684,7 +4684,14 @@ mod tests {
         let paint = |cache: &mut GpuRenderCache, scale: f32, expired: bool| {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let bounds = Rect::from_min_size(origin, Vec2::new(110., 60.) * scale);
-                cache.text_prep_deadline = expired.then(std::time::Instant::now);
+                // Model exhausted and available budgets deterministically.
+                // A real interactive deadline can expire during test scheduling.
+                let budget = if expired {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs(5)
+                };
+                cache.text_prep_deadline = Some(std::time::Instant::now() + budget);
                 paint_text_content(
                     &ui.painter_at(bounds),
                     frame,

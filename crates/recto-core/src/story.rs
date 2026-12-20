@@ -260,20 +260,26 @@ pub fn resolve_character_formatting(
     styles: &[CharacterStyle],
     style_id: Option<&str>,
 ) -> TextFormatting {
-    let Some(target_id) = style_id else {
-        return TextFormatting::default();
-    };
-    let Some(st) = styles.iter().find(|s| s.id == target_id) else {
-        return TextFormatting::default();
-    };
-    TextFormatting {
-        bold: st.bold,
-        italic: st.italic,
-        underline: st.underline,
-        font_family: st.font_family.clone(),
-        font_size_pt: st.font_size_pt,
-        color: st.color.clone(),
+    let mut result = TextFormatting::default();
+    let mut cursor = style_id;
+    let mut seen = HashSet::new();
+    while let Some(id) = cursor {
+        let Some(style) = styles.iter().find(|s| s.id == id) else {
+            break;
+        };
+        // Child values win, including explicit false. Bound cyclic input.
+        result.bold = result.bold.or(style.bold);
+        result.italic = result.italic.or(style.italic);
+        result.underline = result.underline.or(style.underline);
+        result.font_size_pt = result.font_size_pt.or(style.font_size_pt);
+        result.font_family = result.font_family.or_else(|| style.font_family.clone());
+        result.color = result.color.or_else(|| style.color.clone());
+        cursor = style.based_on_id.as_deref();
+        if cursor.is_none() || !seen.insert(id) || seen.len() >= 64 {
+            break;
+        }
     }
+    result
 }
 
 pub fn resolve_master_spread(
@@ -464,6 +470,56 @@ pub fn record_story_revision(
         replacement: replacement.to_string(),
     };
     revisions.push(rev);
+}
+
+/// Heads follow document order. The links, never the stacking order, determine
+/// the order of continuation frames. Refuse ambiguous ownership before writing.
+pub fn text_threads(
+    spreads: &[crate::model::types::Spread],
+) -> Result<Vec<Vec<&TextElement>>, String> {
+    let mut index = HashMap::new();
+    let mut heads = Vec::new();
+    for element in spreads.iter().flat_map(|s| &s.elements) {
+        let CanvasElement::Text(frame) = element else {
+            continue;
+        };
+        if index.insert(frame.id.as_str(), frame.as_ref()).is_some() {
+            return Err(format!("Duplicate text frame ID: {}", frame.id));
+        }
+        if frame.prev_frame_id.is_none() {
+            heads.push(frame.as_ref());
+        }
+    }
+    let mut threads = Vec::with_capacity(heads.len());
+    let mut seen = HashSet::new();
+    for head in heads {
+        let mut chain = vec![head];
+        let mut frame = head;
+        loop {
+            if !seen.insert(frame.id.as_str()) {
+                return Err(format!("Repeated text frame: {}", frame.id));
+            }
+            let Some(id) = frame.next_frame_id.as_deref() else {
+                break;
+            };
+            let next = *index
+                .get(id)
+                .ok_or_else(|| format!("Missing continuation: {id}"))?;
+            if next.prev_frame_id.as_deref() != Some(&frame.id) {
+                return Err(format!(
+                    "Inconsistent text frame link: {} to {id}",
+                    frame.id
+                ));
+            }
+            chain.push(next);
+            frame = next;
+        }
+        threads.push(chain);
+    }
+    if seen.len() != index.len() {
+        return Err("A text thread has a missing head or cyclic links.".into());
+    }
+    Ok(threads)
 }
 
 pub fn story_frames<'a>(

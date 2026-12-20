@@ -309,3 +309,87 @@ fn idml_typography_survives_import_and_project_validation() {
     assert!(body.snap_to_baseline);
     assert_eq!((body.bold, body.italic), (Some(true), Some(true)));
 }
+
+#[test]
+fn idml_thread_and_named_character_inheritance_survive_two_packages() {
+    use recto_core::story::{resolve_character_formatting, story_text, text_threads};
+    use recto_export::idml_export::{export_document_to_idml_bytes, idml_handoff};
+    use std::io::{Cursor, Read};
+
+    let body = format!("{}Overset Épilogue", "long text ".repeat(140));
+    let story = format!(
+        r#"<Story Self="S"><ParagraphStyleRange><CharacterStyleRange AppliedCharacterStyle="CharacterStyle/Child" Underline="false"><Content>{body}</Content></CharacterStyleRange></ParagraphStyleRange></Story>"#
+    );
+    let package = build_zip(&[
+        ("designmap.xml", br#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging"><idPkg:Spread src="Spreads/Spread_1.xml"/><idPkg:Spread src="Spreads/Spread_2.xml"/></Document>"#),
+        ("Resources/Styles.xml",br#"<RootCharacterStyleGroup>
+        <CharacterStyle Self="CharacterStyle/Child" Name="Emphasis" Underline="true"><Properties><BasedOn type="object">CharacterStyle/Base</BasedOn></Properties></CharacterStyle>
+        <CharacterStyle Self="CharacterStyle/Base" Name="Body" PointSize="13" FontStyle="Bold"><Properties><AppliedFont type="string">Serif</AppliedFont></Properties></CharacterStyle>
+        </RootCharacterStyleGroup>"#),
+        ("Stories/Story_1.xml",story.as_bytes()),
+        ("Spreads/Spread_1.xml",br#"<Spread Self="s1"><Page Self="p1"/><TextFrame Self="A" ParentStory="S" PreviousTextFrame="n" NextTextFrame="B" GeometricBounds="20 20 100 240"/></Spread>"#),
+        ("Spreads/Spread_2.xml",br#"<Spread Self="s2"><Page Self="p2"/><TextFrame Self="B" ParentStory="S" PreviousTextFrame="A" NextTextFrame="n" GeometricBounds="20 20 100 240"/></Spread>"#),
+    ]);
+    let source = parse_idml_package(&package).unwrap();
+    let bytes = export_document_to_idml_bytes(&source).unwrap();
+    let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    assert_eq!(
+        zip.file_names()
+            .map(Result::unwrap)
+            .filter(|s| s.starts_with("Stories/"))
+            .count(),
+        1
+    );
+    let mut xml = |name: &str| {
+        let mut text = String::new();
+        zip.by_name(name)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        text
+    };
+    let story = xml("Stories/Story_u1.xml");
+    assert_eq!(story.matches("Overset Épilogue").count(), 1);
+    assert!(
+        story.contains(r#"AppliedCharacterStyle="CharacterStyle/Child" Underline="false""#),
+        "{story}"
+    );
+    assert!(!story.contains("PointSize=\"13\"") && !story.contains("FontStyle="));
+    assert!(xml("Resources/Styles.xml").contains(">CharacterStyle/Base</BasedOn>"));
+    assert!(xml("Spreads/Spread_s1.xml").contains(r#"NextTextFrame="idml-B""#));
+    assert!(xml("Spreads/Spread_s2.xml").contains(r#"PreviousTextFrame="idml-A""#));
+    let restored = parse_idml_package(&bytes).unwrap();
+    for project in [&source, &restored] {
+        let threads = text_threads(&project.spreads).unwrap();
+        assert_eq!(threads.len(), 1);
+        let chain = &threads[0];
+        assert_eq!(chain.len(), 2);
+        let (head, tail) = (chain[0], chain[1]);
+        assert!(head.story_end.unwrap() > 0 && head.story_end == tail.story_start);
+        assert_eq!(tail.story_end, Some(body.chars().count()));
+        assert!(tail.raw_story_text.is_none());
+        assert_eq!(format!("{}{}", head.text, tail.text), body);
+        let content = head.story_content.as_ref().unwrap();
+        assert_eq!(story_text(content), body);
+        let run = &content.paragraphs[0].runs[0];
+        assert_eq!(run.character_style_id.as_deref(), Some("Child"));
+        assert_eq!(run.underline, Some(false));
+        assert_eq!(run.font_size_pt, None);
+        let styles = project.character_styles.as_ref().unwrap();
+        assert_eq!(styles[0].based_on_id.as_deref(), Some("Base"));
+        let effective = resolve_character_formatting(styles, Some("Child"));
+        assert_eq!(effective.font_size_pt, Some(13.));
+        assert_eq!(effective.bold, Some(true));
+        let report = idml_handoff(project).unwrap();
+        assert_eq!(
+            (
+                report.stories,
+                report.threaded_stories,
+                report.text_frames,
+                report.character_styles
+            ),
+            (1, 1, 2, 2)
+        );
+        assert_eq!(report.overset_heads, vec![head.id.clone()]);
+    }
+}

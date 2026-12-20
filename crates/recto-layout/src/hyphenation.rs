@@ -48,6 +48,10 @@ pub fn graphemes(text: &str) -> Vec<String> {
     text.graphemes(true).map(str::to_string).collect()
 }
 
+pub(crate) fn nonbreaking(ch: char) -> bool {
+    matches!(ch, '\u{00a0}' | '\u{202f}' | '\u{2007}')
+}
+
 pub fn cjk_groups(text: &str) -> Vec<String> {
     let chars = graphemes(text);
     let mut groups: Vec<String> = Vec::new();
@@ -71,7 +75,9 @@ pub fn cjk_groups(text: &str) -> Vec<String> {
         let join = !current.is_empty()
             && ch != '\n'
             && prev_ch != '\n'
-            && (CJK_NO_START.contains(ch)
+            && (nonbreaking(ch)
+                || nonbreaking(prev_ch)
+                || CJK_NO_START.contains(ch)
                 || CJK_NO_END.contains(prev_ch)
                 || (CJK_NO_END.contains(prev_ns) && prev_is_ws)
                 || western_word);

@@ -615,11 +615,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
     // 3. Paragraph styles
     let mut parsed_styles = default_paragraph_styles();
-    let style_refs = files
+    let (style_refs, character_styles) = files
         .get("Resources/Styles.xml")
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|xml| Document::parse(xml).ok())
-        .map(|doc| styles::parse(&doc, &colors, &mut parsed_styles))
+        .map(|doc| {
+            (
+                styles::parse(&doc, &colors, &mut parsed_styles),
+                styles::parse_characters(&doc, &colors),
+            )
+        })
         .unwrap_or_default();
 
     // 4. Stories
@@ -797,12 +802,10 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         _ => {}
                     }
                 }
-                let (bold, italic) = child_prop(cr, "FontStyle")
-                    .map(|name| {
-                        let (b, i) = styles::face(&name);
-                        (Some(b), Some(i))
-                    })
-                    .unwrap_or_default();
+                let (bold, italic) = styles::face_overrides(cr);
+                let character_style_id = cr
+                    .attribute("AppliedCharacterStyle")
+                    .and_then(styles::character_id);
                 let underline = cr.attribute("Underline").map(|u| u == "true");
 
                 // Color and face overrides belong to the actual run. Turning
@@ -824,6 +827,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     if !seg.is_empty() {
                         runs.push(StoryRun {
                             text: seg.to_string(),
+                            character_style_id: character_style_id.map(str::to_owned),
                             bold,
                             italic,
                             underline,
@@ -890,6 +894,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     let mut spreads = Vec::new();
     let mut master_spreads = Vec::new();
     let mut global_page = 1u32;
+    let mut parents = HashMap::new();
 
     for (s_idx, s_file) in ordered_files.iter().enumerate() {
         let Some(s_bytes) = files.get(s_file) else {
@@ -989,6 +994,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 .attribute("Self")
                 .map(|id| format!("idml-{id}"))
                 .unwrap_or_else(|| format!("idml-text-{s_idx}-{tf_idx}"));
+            if !is_master {
+                if let Some(parent) = tf.attribute("ParentStory") {
+                    parents.insert(el_id.clone(), parent.to_owned());
+                }
+            }
             let next_frame_id = tf
                 .attribute("NextTextFrame")
                 .filter(|&s| s != "n" && s != "kInvalidRef")
@@ -998,6 +1008,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 .filter(|&s| s != "n" && s != "kInvalidRef")
                 .map(|s| format!("idml-{s}"));
 
+            // Keep exactly one complete copy until every spread has been parsed.
+            let owner = story.filter(|_| is_master || prev_frame_id.is_none());
             let cols = tf
                 .attribute("TextColumnCount")
                 .and_then(|s| s.parse::<u32>().ok())
@@ -1024,11 +1036,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 locked: tf.attribute("Locked") == Some("true"),
                 layer_id: Some(layer_id),
                 nonprinting: (tf.attribute("Nonprinting") == Some("true")).then_some(true),
-                text: story
+                text: owner
                     .map(|s| s.text.clone())
                     .unwrap_or_else(|| "Text Frame".into()),
-                raw_story_text: story.map(|s| s.text.clone()),
-                story_content: story.map(|s| s.content.clone()),
+                raw_story_text: owner.map(|s| s.text.clone()),
+                story_content: owner.map(|s| s.content.clone()),
                 font_family: story
                     .and_then(|s| s.font_family.clone())
                     .unwrap_or_else(|| "serif".into()),
@@ -1459,6 +1471,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     });
     project.spreads = spreads;
     project.paragraph_styles = parsed_styles;
+    project.character_styles = Some(character_styles);
     project.master_spreads = if master_spreads.is_empty() {
         default_master_spreads()
     } else {
@@ -1472,5 +1485,74 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.selected_element_id = None;
     project.selected_element_ids.clear();
 
+    distribute_threads(&mut project, &parents)?;
     Ok(project)
+}
+
+fn distribute_threads(
+    project: &mut ProjectState,
+    parents: &HashMap<String, String>,
+) -> Result<(), String> {
+    use recto_layout::{fonts::FontManager, story_layout::StoryParagraphIndex};
+    let mut slices = HashMap::new();
+    let mut fonts = None;
+    for chain in recto_core::story::text_threads(&project.spreads)? {
+        if chain.len() == 1 {
+            continue;
+        }
+        let head = chain[0];
+        let parent = parents
+            .get(&head.id)
+            .ok_or_else(|| format!("Missing ParentStory for {}", head.id))?;
+        if chain
+            .iter()
+            .any(|frame| parents.get(&frame.id) != Some(parent))
+        {
+            return Err(format!(
+                "Linked frames disagree on ParentStory for {}",
+                head.id
+            ));
+        }
+        let story = head
+            .story_content
+            .as_ref()
+            .ok_or_else(|| format!("Missing IDML story {parent}"))?;
+        let paragraphs = StoryParagraphIndex::new(story);
+        let plan = paragraphs.reflow_edit_on_grid(
+            None,
+            &chain,
+            &project.paragraph_styles,
+            project.character_styles.as_deref().unwrap_or_default(),
+            fonts.get_or_insert_with(FontManager::with_system_fonts),
+            Some(&project.settings.baseline_grid),
+        );
+        for (frame, range) in chain.into_iter().zip(plan.ranges) {
+            let slice = StoryContent {
+                version: story.version,
+                paragraphs: paragraphs.slice(range.start, range.end),
+            };
+            slices.insert(frame.id.clone(), (range, slice));
+        }
+    }
+    if slices.is_empty() {
+        return Ok(());
+    }
+    for spread in &mut project.spreads {
+        for element in &mut spread.elements {
+            let CanvasElement::Text(frame) = element else {
+                continue;
+            };
+            if let Some((range, slice)) = slices.remove(&frame.id) {
+                frame.story_start = Some(range.start);
+                frame.story_end = Some(range.end);
+                frame.text = story_text(&slice);
+                if frame.prev_frame_id.is_some() {
+                    frame.story_content = Some(slice.clone());
+                    frame.raw_story_text = None;
+                }
+                frame.text_content = Some(slice);
+            }
+        }
+    }
+    Ok(())
 }

@@ -512,3 +512,86 @@ fn idml_roundtrip_preserves_run_boundaries_grid_and_page_numbers() {
     assert_eq!(a.color.to_ascii_lowercase(), "#ff0000");
     assert_eq!(b.color, "#000000");
 }
+
+#[test]
+fn idml_linked_overset_and_named_styles_survive_reopen_and_editing() {
+    use recto_core::model::types::{CanvasElement, CharacterStyle};
+    use recto_core::story::{story_text, text_threads};
+    use recto_export::idml_export::idml_handoff;
+    use recto_layout::story_layout::{resolve_paragraph_style, resolve_run_style};
+    let tmp = tempfile::tempdir().unwrap();
+    let mut studio = StudioSession::default();
+    studio.new_publication("Threads", PagePreset::A4, false);
+    let body = format!("{}Overset marker", "Styled material ".repeat(120));
+    let head = studio.add_text_frame(20., 20., 65., 26., &body).unwrap();
+    let tail = studio.add_text_frame(100., 20., 65., 26., "").unwrap();
+    studio.state.character_styles = Some(vec![
+        CharacterStyle {
+            id: "base".into(),
+            name: "Parent & body".into(),
+            font_size_pt: Some(12.),
+            bold: Some(true),
+            ..Default::default()
+        },
+        CharacterStyle {
+            id: "em".into(),
+            name: "Emphasis".into(),
+            based_on_id: Some("base".into()),
+            italic: Some(true),
+            ..Default::default()
+        },
+    ]);
+    let CanvasElement::Text(frame) = &mut studio.state.spreads[0].elements[0] else {
+        panic!()
+    };
+    let story = frame.story_content.as_mut().unwrap();
+    story.paragraphs[0].runs[0].character_style_id = Some("em".into());
+    frame.text_content = Some(story.clone());
+    studio.link_empty_text_frame(&head, &tail).unwrap();
+    let path = tmp.path().join("thread.idml");
+    studio.export_idml_path(&path).unwrap();
+    studio.import_path(&path).unwrap();
+    let archive = tmp.path().join("reopened.recto");
+    studio.save_project_path(&archive).unwrap();
+    studio.open_project_path(&archive).unwrap();
+    let report = idml_handoff(&studio.state).unwrap();
+    assert_eq!(
+        (
+            report.stories,
+            report.threaded_stories,
+            report.character_styles,
+            report.text_frames
+        ),
+        (1, 1, 2, 2)
+    );
+    let threads = text_threads(&studio.state.spreads).unwrap();
+    let [first, last] = threads[0].as_slice() else {
+        panic!()
+    };
+    assert_eq!(report.overset_heads, [first.id.clone()]);
+    assert_eq!(first.next_frame_id.as_ref(), Some(&last.id));
+    assert_eq!(last.prev_frame_id.as_ref(), Some(&first.id));
+    assert_eq!(first.story_end, last.story_start);
+    assert_eq!(last.story_end, Some(body.chars().count()));
+    assert!(last.text.ends_with("Overset marker"));
+    let story = first.story_content.as_ref().unwrap();
+    assert_eq!(story_text(story), body);
+    let p = &story.paragraphs[0];
+    let run = &p.runs[0];
+    assert_eq!(run.character_style_id.as_deref(), Some("em"));
+    assert_eq!((run.bold, run.italic, run.font_size_pt), (None, None, None));
+    let para = resolve_paragraph_style(p, &studio.state.paragraph_styles);
+    let styles = studio.state.character_styles.as_mut().unwrap();
+    assert_eq!(styles[1].based_on_id.as_deref(), Some("base"));
+    assert_eq!(styles[1].bold, None);
+    let style = resolve_run_style(first, &para, run, styles);
+    assert!(style.bold && style.italic);
+    assert_eq!(style.font_size_pt, 12.);
+    styles[0].bold = Some(false);
+    assert!(!resolve_run_style(first, &para, run, styles).bold);
+    assert_eq!(
+        studio.find_and_replace("Overset marker", "Corrected", true),
+        1
+    );
+    assert!(studio.undo());
+}

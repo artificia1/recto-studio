@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io::{Cursor, Write as _};
 
-use recto_core::model::types::{CanvasElement, ProjectState, StoryRun, TextElement};
-use recto_core::story::{plain_story, story_text};
+use recto_core::model::types::{CanvasElement, ProjectState, StoryContent, StoryRun, TextElement};
+use recto_core::story::{plain_story, resolve_character_formatting, story_text, text_threads};
 use recto_layout::color::{explicit_cmyk, rgb_color};
 use recto_layout::story_layout::{resolve_paragraph_style, resolve_run_style};
 use zip::write::SimpleFileOptions;
@@ -76,6 +76,151 @@ fn grid_alignment(snap: bool) -> &'static str {
     }
 }
 
+fn source(frame: &TextElement) -> std::borrow::Cow<'_, StoryContent> {
+    if frame.next_frame_id.is_some() {
+        if let Some(story) = &frame.story_content {
+            return std::borrow::Cow::Borrowed(story);
+        }
+        if let Some(text) = &frame.raw_story_text {
+            return std::borrow::Cow::Owned(plain_story(text, frame.paragraph_style_id.as_deref()));
+        }
+    }
+    if let Some(content) = frame
+        .text_content
+        .as_ref()
+        .or(frame.story_content.as_ref())
+        .filter(|c| story_text(c) == frame.text)
+    {
+        return std::borrow::Cow::Borrowed(content);
+    }
+    std::borrow::Cow::Owned(plain_story(
+        &frame.text,
+        frame.paragraph_style_id.as_deref(),
+    ))
+}
+
+#[derive(Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdmlHandoff {
+    pub stories: usize,
+    pub threaded_stories: usize,
+    pub text_frames: usize,
+    pub character_styles: usize,
+    pub overset_heads: Vec<String>,
+}
+
+/// Counts refer to the package. Overflow is a Recto composition estimate,
+/// since receiving applications can substitute fonts and change page breaks.
+pub fn idml_handoff(state: &ProjectState) -> Result<IdmlHandoff, String> {
+    use recto_layout::{
+        fonts::FontManager,
+        story_layout::{reflow_story_frames, StoryLayoutOptions},
+    };
+    let fonts = FontManager::with_system_fonts();
+    fonts.restore_fonts(state.embedded_fonts.as_deref().unwrap_or_default());
+    let characters = state.character_styles.as_deref().unwrap_or_default();
+    let mut report = IdmlHandoff {
+        character_styles: characters.len(),
+        ..Default::default()
+    };
+    let options = StoryLayoutOptions {
+        position_text: false,
+        baseline_grid: Some(&state.settings.baseline_grid),
+        ..Default::default()
+    };
+    for chain in text_threads(&state.spreads)? {
+        report.stories += 1;
+        report.threaded_stories += usize::from(chain.len() > 1);
+        report.text_frames += chain.len();
+        let content = source(chain[0]);
+        let layouts = reflow_story_frames(
+            &chain,
+            &content,
+            &state.paragraph_styles,
+            characters,
+            &fonts,
+            &options,
+        );
+        if layouts.last().is_some_and(|f| f.overset) {
+            report.overset_heads.push(chain[0].id.clone());
+        }
+    }
+    Ok(report)
+}
+
+// IDML names a whole font face. Keep track of which axis was a direct
+// override when Recto supplied only one, so an inherited axis stays live.
+fn inherited_axis(bold: Option<bool>, italic: Option<bool>) -> &'static str {
+    match (bold, italic) {
+        (Some(_), None) => "<?recto-inherit italic?>",
+        (None, Some(_)) => "<?recto-inherit bold?>",
+        _ => "",
+    }
+}
+
+fn character_xml(
+    state: &ProjectState,
+    swatches: &mut HashMap<String, String>,
+) -> Result<String, String> {
+    let mut xml = String::new();
+    let characters = state.character_styles.as_deref().unwrap_or_default();
+    let mut ids = std::collections::HashSet::new();
+    for style in characters {
+        if style.id.is_empty() || !ids.insert(&style.id) {
+            return Err(format!(
+                "Missing or duplicate character style ID: {}",
+                style.id
+            ));
+        }
+        let _ = write!(
+            xml,
+            r#"<CharacterStyle Self="CharacterStyle/{}" Name="{}""#,
+            escape_xml(&style.id),
+            escape_xml(&style.name)
+        );
+        if let Some(size) = style.font_size_pt {
+            let _ = write!(xml, r#" PointSize="{size}""#);
+        }
+        if let Some(color) = style.color.as_deref() {
+            let fill = swatch_color_id(Some(color), swatches);
+            let _ = write!(xml, r#" FillColor="{fill}""#);
+        }
+        if let Some(underline) = style.underline {
+            let _ = write!(xml, r#" Underline="{underline}""#);
+        }
+        if style.bold.is_some() || style.italic.is_some() {
+            let effective = resolve_character_formatting(characters, Some(&style.id));
+            let _ = write!(
+                xml,
+                r#" FontStyle="{}""#,
+                face(
+                    effective.bold.unwrap_or(false),
+                    effective.italic.unwrap_or(false)
+                )
+            );
+        }
+        xml.push('>');
+        xml.push_str(inherited_axis(style.bold, style.italic));
+        xml.push_str("<Properties>");
+        if let Some(parent) = &style.based_on_id {
+            let _ = write!(
+                xml,
+                r#"<BasedOn type="object">CharacterStyle/{}</BasedOn>"#,
+                escape_xml(parent)
+            );
+        }
+        if let Some(font) = &style.font_family {
+            let _ = write!(
+                xml,
+                r#"<AppliedFont type="string">{}</AppliedFont>"#,
+                escape_xml(font)
+            );
+        }
+        xml.push_str("</Properties></CharacterStyle>\n");
+    }
+    Ok(xml)
+}
+
 fn story_xml(
     frame: &TextElement,
     story_id: &str,
@@ -87,20 +232,7 @@ fn story_xml(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <idPkg:Story xmlns:idPkg="{IDML_NS}" DOMVersion="8.0"><Story Self="{story_id}">"#
     );
-    // A threaded head may contain the whole manuscript. Export only this
-    // frame's composed slice, falling back to its current text after edits.
-    let plain;
-    let content = if let Some(c) = frame
-        .text_content
-        .as_ref()
-        .or(frame.story_content.as_ref())
-        .filter(|c| story_text(c) == frame.text)
-    {
-        c
-    } else {
-        plain = plain_story(&frame.text, frame.paragraph_style_id.as_deref());
-        &plain
-    };
+    let content = source(frame);
     let empty = StoryRun::default();
     for (i, para) in content.paragraphs.iter().enumerate() {
         let id = para
@@ -166,23 +298,36 @@ fn story_xml(
                 run,
                 state.character_styles.as_deref().unwrap_or_default(),
             );
-            let explicit = run.character_style_id.is_some();
-            xml.push_str(r#"<CharacterStyleRange AppliedCharacterStyle="CharacterStyle/$ID/[No character style]""#);
-            if explicit || run.font_size_pt.is_some() {
+            let named_character = run.character_style_id.as_deref().filter(|id| {
+                state
+                    .character_styles
+                    .as_deref()
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|s| s.id == *id)
+            });
+            let applied = named_character.unwrap_or("$ID/[No character style]");
+            let _ = write!(
+                xml,
+                r#"<CharacterStyleRange AppliedCharacterStyle="CharacterStyle/{}""#,
+                escape_xml(applied)
+            );
+            if run.font_size_pt.is_some() {
                 let _ = write!(xml, r#" PointSize="{}""#, rs.font_size_pt);
             }
-            if explicit || run.color.is_some() || direct("color") {
+            if run.color.is_some() || (named_character.is_none() && direct("color")) {
                 let color = swatch_color_id(Some(&rs.color), swatches);
                 let _ = write!(xml, r#" FillColor="{color}""#);
             }
-            if explicit || run.bold.is_some() || run.italic.is_some() {
+            if run.bold.is_some() || run.italic.is_some() {
                 let _ = write!(xml, r#" FontStyle="{}""#, face(rs.bold, rs.italic));
             }
-            if explicit || run.underline.is_some() {
+            if run.underline.is_some() {
                 let _ = write!(xml, r#" Underline="{}""#, rs.underline);
             }
             xml.push('>');
-            if explicit || run.font_family.is_some() || direct("fontFamily") {
+            xml.push_str(inherited_axis(run.bold, run.italic));
+            if run.font_family.is_some() || (named_character.is_none() && direct("fontFamily")) {
                 let _ = write!(
                     xml,
                     r#"<Properties><AppliedFont type="string">{}</AppliedFont></Properties>"#,
@@ -268,20 +413,31 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         );
     }
 
+    let characters = character_xml(state, &mut swatches)?;
     let styles = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Styles xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
   <RootParagraphStyleGroup Self="RootParagraphStyleGroup">
     <ParagraphStyle Self="ParagraphStyle/$ID/NormalParagraphStyle" Name="$ID/NormalParagraphStyle" PointSize="10"/>
 {style_xml}  </RootParagraphStyleGroup>
-  <RootCharacterStyleGroup Self="RootCharacterStyleGroup"><CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/></RootCharacterStyleGroup>
+  <RootCharacterStyleGroup Self="RootCharacterStyleGroup"><CharacterStyle Self="CharacterStyle/$ID/[No character style]" Name="$ID/[No character style]"/>{characters}</RootCharacterStyleGroup>
 </idPkg:Styles>"#
     );
     files.push(("Resources/Styles.xml".into(), styles.into_bytes()));
 
     let mut story_refs = String::new();
     let mut spread_refs = String::new();
-    let mut story_idx = 0usize;
+    let mut story_by_frame = HashMap::new();
+    for (idx, chain) in text_threads(&state.spreads)?.into_iter().enumerate() {
+        let story_id = format!("Story_u{}", idx + 1);
+        let story_path = format!("Stories/{story_id}.xml");
+        let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
+        let xml = story_xml(chain[0], &story_id, state, &style_ids, &mut swatches);
+        files.push((story_path, xml.into_bytes()));
+        for frame in chain {
+            story_by_frame.insert(frame.id.as_str(), story_id.clone());
+        }
+    }
 
     for (s_idx, spread) in state.spreads.iter().enumerate() {
         let spread_id = format!("Spread_s{}", s_idx + 1);
@@ -303,20 +459,21 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         for el in &spread.elements {
             match el {
                 CanvasElement::Text(t) => {
-                    story_idx += 1;
-                    let story_id = format!("Story_u{story_idx}");
-                    let story_path = format!("Stories/{story_id}.xml");
-                    let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
-                    let story_xml = story_xml(t, &story_id, state, &style_ids, &mut swatches);
-                    files.push((story_path, story_xml.into_bytes()));
-
-                    let x = t.x * MM_TO_PT;
+                    let story_id = &story_by_frame[t.id.as_str()];
+                    let previous = escape_xml(t.prev_frame_id.as_deref().unwrap_or("n"));
+                    let next = escape_xml(t.next_frame_id.as_deref().unwrap_or("n"));
+                    let page = spread
+                        .pages
+                        .iter()
+                        .position(|p| p.id == t.page_id)
+                        .unwrap_or(0);
+                    let x = t.x * MM_TO_PT + page as f64 * pw;
                     let y = t.y * MM_TO_PT;
                     let w = t.width * MM_TO_PT;
                     let h = t.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <TextFrame Self="{}" ParentStory="{story_id}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
+                        r#"    <TextFrame Self="{}" ParentStory="{story_id}" PreviousTextFrame="{previous}" NextTextFrame="{next}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
                         escape_xml(&t.id)
                     );
                 }
@@ -384,7 +541,9 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         files.push((spread_path, spread_xml.into_bytes()));
     }
 
-    let swatch_defs: String = swatches.values().cloned().collect::<Vec<_>>().join("\n  ");
+    let mut definitions: Vec<_> = swatches.into_values().collect();
+    definitions.sort_unstable();
+    let swatch_defs = definitions.join("\n  ");
     let graphic = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Graphic xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
@@ -441,6 +600,7 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
 
 pub fn export_idml_validation_kit_bytes(state: &ProjectState) -> Result<Vec<u8>, String> {
     let idml_bytes = export_document_to_idml_bytes(state)?;
+    let report = serde_json::to_vec_pretty(&idml_handoff(state)?).map_err(|e| e.to_string())?;
     let slug: String = state
         .settings
         .title
@@ -461,20 +621,11 @@ pub fn export_idml_validation_kit_bytes(state: &ProjectState) -> Result<Vec<u8>,
         &slug
     };
     let idml_name = format!("{base}.idml");
-    let jsx = format!(
-        r#"// Recto Studio InDesign Validation Kit Script
-var scriptFile = new File($.fileName);
-var idmlFile = new File(scriptFile.parent.fsName + "/{idml_name}");
-if (!idmlFile.exists) {{
-  alert("Place {idml_name} next to this script before running.");
-}} else {{
-  var doc = app.open(idmlFile);
-  alert("Opened " + doc.name + " · Pages: " + doc.pages.length + " · Stories: " + doc.stories.length);
-}}
-"#
-    );
+    // This script is an exported asset for licensed InDesign. Recto does
+    // not execute it or require a script engine.
+    let jsx = include_str!("../../../public/conversion/Recto-Validate-IDML.jsx");
     let readme = format!(
-        "Recto Studio InDesign Validation Kit\n\nContents:\n- {idml_name}: Adobe InDesign IDML interchange package\n- Recto-Validate-IDML.jsx: ExtendScript round-trip validation check for Adobe InDesign\n"
+        "Recto Studio InDesign Validation Kit\n\nContents:\n- {idml_name}: Adobe InDesign IDML interchange package\n- handoff.json: Recto story and style counts and estimated overset heads\n- Recto-Validate-IDML.jsx: ExtendScript round-trip validation check for Adobe InDesign\n"
     );
 
     let mut cursor = Cursor::new(Vec::new());
@@ -487,6 +638,7 @@ if (!idmlFile.exists) {{
             (idml_name.as_str(), idml_bytes.as_slice()),
             ("Recto-Validate-IDML.jsx", jsx.as_bytes()),
             ("README.txt", readme.as_bytes()),
+            ("handoff.json", report.as_slice()),
         ] {
             zip.start_file(name, deflated).map_err(|e| e.to_string())?;
             zip.write_all(bytes).map_err(|e| e.to_string())?;

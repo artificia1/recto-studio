@@ -397,10 +397,12 @@ impl Default for ParagraphStyle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CharacterStyle {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub based_on_id: Option<String>,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bold: Option<bool>,

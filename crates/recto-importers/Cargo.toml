@@ -8,6 +8,7 @@ description = "Pure-Rust importers for IDML, Scribus, INDD recovery, DOCX, Markd
 
 [dependencies]
 recto-core = { path = "../recto-core" }
+recto-layout = { path = "../recto-layout" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -17,3 +18,6 @@ roxmltree.workspace = true
 pulldown-cmark.workspace = true
 psd.workspace = true
 regex.workspace = true
+
+[dev-dependencies]
+recto-export = { path = "../recto-export" }

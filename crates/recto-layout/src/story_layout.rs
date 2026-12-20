@@ -12,7 +12,7 @@ use recto_core::model::types::{
 };
 
 use crate::fonts::FontManager;
-use crate::hyphenation::{cjk_run_slices, graphemes, hyphenate_language};
+use crate::hyphenation::{cjk_run_slices, graphemes, hyphenate_language, nonbreaking};
 use crate::wrap_geometry::{available_text_interval, prepare_wrap_obstacles};
 
 const PT_TO_MM: f64 = 25.4 / 72.0;
@@ -185,7 +185,7 @@ pub fn resolve_run_style(
     let char_style = run
         .character_style_id
         .as_deref()
-        .and_then(|id| characters.iter().find(|c| c.id == id));
+        .map(|id| recto_core::story::resolve_character_formatting(characters, Some(id)));
 
     let mut font_family = para
         .font_family
@@ -305,6 +305,10 @@ fn balanced_break_offsets(
         .collect()
 }
 
+fn breakable_space(ch: char) -> bool {
+    ch.is_whitespace() && !nonbreaking(ch)
+}
+
 fn split_story_tokens(mut remaining: &str) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         let mut chars = remaining.char_indices();
@@ -313,13 +317,54 @@ fn split_story_tokens(mut remaining: &str) -> impl Iterator<Item = &str> {
             1
         } else {
             chars
-                .find(|&(_, ch)| ch == '\n' || ch.is_whitespace() != first.is_whitespace())
+                .find(|&(_, ch)| ch == '\n' || breakable_space(ch) != breakable_space(first))
                 .map_or(remaining.len(), |(index, _)| index)
         };
         let (token, rest) = remaining.split_at(end);
         remaining = rest;
         Some(token)
     })
+}
+
+// A style boundary inside “12 kg” must not introduce a line break. Measure
+// the whole group at its first piece while keeping the original styled slices.
+fn joined_run_slices(
+    runs: &[StoryRun],
+    mut measure: impl FnMut(&str, &StoryRun) -> f64,
+) -> Vec<(&StoryRun, &str, Option<f64>)> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut joined = false;
+    for run in runs {
+        for token in split_story_tokens(&run.text) {
+            if token.chars().all(breakable_space) {
+                if joined {
+                    measure_joined(&mut items[start..], &mut measure);
+                }
+                start = items.len() + 1;
+                joined = false;
+            } else {
+                joined |= token.contains(nonbreaking);
+            }
+            items.push((run, token, None));
+        }
+    }
+    if joined {
+        measure_joined(&mut items[start..], &mut measure);
+    }
+    items
+}
+
+fn measure_joined(
+    items: &mut [(&StoryRun, &str, Option<f64>)],
+    measure: &mut impl FnMut(&str, &StoryRun) -> f64,
+) {
+    let mut width = 0.;
+    for (run, text, group) in items.iter_mut() {
+        width += measure(text, run);
+        *group = Some(0.);
+    }
+    items[0].2 = Some(width);
 }
 
 fn render_note_digits(s: &str) -> String {
@@ -763,25 +808,34 @@ fn compose_story_with_breaks(
             Vec::new()
         };
         let cjk = pstyle.cjk_line_break;
-        let cjk_items = if cjk {
-            cjk_run_slices(&para.runs, |t, r| {
-                let mut rs = resolve_run_style(frame, &pstyle, r, characters);
-                if r.note_id.is_some() {
-                    rs.font_size_pt *= 0.7;
-                }
-                measure_run(fonts, t, &rs)
-            })
+        let measure = |t: &str, r: &StoryRun| {
+            let mut rs = resolve_run_style(frame, &pstyle, r, characters);
+            if r.note_id.is_some() {
+                rs.font_size_pt *= 0.7;
+            }
+            measure_run(fonts, t, &rs)
+        };
+        let grouped = if cjk {
+            cjk_run_slices(&para.runs, measure)
+        } else if initial_bytes == 0
+            && para
+                .runs
+                .iter()
+                .any(|r| !r.text.is_ascii() && r.text.contains(nonbreaking))
+        {
+            joined_run_slices(&para.runs, measure)
         } else {
             Vec::new()
         };
-        let runs = cjk_items.into_iter().chain(
+        let direct = grouped.is_empty();
+        let runs = grouped.into_iter().chain(
             para.runs
                 .iter()
-                .filter(|_| !cjk)
+                .filter(|_| direct)
                 .map(|run| (run, run.text.as_str(), None)),
         );
-
         for (run, item_text, group_width) in runs {
+            let indivisible = cjk || group_width.is_some();
             let item_text = if !item_text.is_empty() && initial_bytes > 0 {
                 &item_text[std::mem::take(&mut initial_bytes)..]
             } else {
@@ -794,10 +848,15 @@ fn compose_story_with_breaks(
             } else {
                 Cow::Borrowed(item_text)
             };
-            let tokens = cjk
-                .then_some(rendered.as_ref())
-                .into_iter()
-                .chain(split_story_tokens(if cjk { "" } else { rendered.as_ref() }));
+            let tokens =
+                indivisible
+                    .then_some(rendered.as_ref())
+                    .into_iter()
+                    .chain(split_story_tokens(if indivisible {
+                        ""
+                    } else {
+                        rendered.as_ref()
+                    }));
 
             for mut token in tokens {
                 if !prepare(
@@ -817,8 +876,7 @@ fn compose_story_with_breaks(
                     };
                 }
                 if let Some(gw) = group_width {
-                    if cjk
-                        && token != "\n"
+                    if token != "\n"
                         && line_width > 0.0
                         && line_width + gw > avail_w + 1e-4
                         && (!flush(
@@ -853,7 +911,7 @@ fn compose_story_with_breaks(
                             overset: true,
                         };
                     }
-                    if cjk && token != "\n" && gw > avail_w + 1e-4 {
+                    if token != "\n" && gw > avail_w + 1e-4 {
                         return StoryCompositionResult {
                             lines,
                             consumed,
@@ -889,7 +947,7 @@ fn compose_story_with_breaks(
                 }
 
                 let mut tok_w = measure_run(fonts, token, &run_style);
-                if !cjk && pstyle.hyphenate && token.chars().all(char::is_alphabetic) {
+                if !indivisible && pstyle.hyphenate && token.chars().all(char::is_alphabetic) {
                     while tok_w > avail_w - line_width + 1e-4 {
                         let syllables = hyphenate_language(token, pstyle.language.as_deref());
                         let mut prefix = String::new();
@@ -999,8 +1057,8 @@ fn compose_story_with_breaks(
                         overset: true,
                     };
                 }
-                let tok_ws = token.chars().all(char::is_whitespace);
-                if !cjk
+                let tok_ws = token.chars().all(breakable_space);
+                if !indivisible
                     && line_width > 0.0
                     && (line_width + tok_w > avail_w
                         || planned_breaks
@@ -1040,7 +1098,7 @@ fn compose_story_with_breaks(
                     };
                 }
 
-                let split = !cjk && tok_w > avail_w;
+                let split = !indivisible && !tok_ws && tok_w > avail_w;
                 let parts = (!split)
                     .then_some(token)
                     .into_iter()
@@ -1067,7 +1125,8 @@ fn compose_story_with_breaks(
                     } else {
                         measure_run(fonts, part, &run_style)
                     };
-                    if !cjk
+                    if !indivisible
+                        && !tok_ws
                         && line_width > 0.0
                         && line_width + w > avail_w + 1e-4
                         && (!flush(
@@ -1102,7 +1161,7 @@ fn compose_story_with_breaks(
                             overset: true,
                         };
                     }
-                    if w > avail_w + 1e-4 && !cjk {
+                    if w > avail_w + 1e-4 && !indivisible && !tok_ws {
                         return StoryCompositionResult {
                             lines,
                             consumed,

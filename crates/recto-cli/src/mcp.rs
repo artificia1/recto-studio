@@ -1019,10 +1019,11 @@ fn dispatch_tool(
             let off = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let lim = args.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
             let loaded = workspace.load_project(proj, rev)?;
+            let summary = recto_export::idml_export::idml_handoff(&loaded.source)?;
             let all = idml_handoff_findings(&loaded.source);
             let slice: Vec<_> = all.iter().skip(off).take(lim).cloned().collect();
             json!({
-                "revision": loaded.revision, "total": all.len(), "findings": slice,
+                "revision": loaded.revision, "summary": summary, "total": all.len(), "findings": slice,
                 "nextOffset": (off + slice.len() < all.len()).then_some(off + slice.len()),
             })
         }

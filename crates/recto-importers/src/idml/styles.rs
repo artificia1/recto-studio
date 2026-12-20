@@ -211,3 +211,62 @@ pub(super) fn parse(
     styles.extend(resolved.into_iter().flatten().map(|v| v.style));
     indices
 }
+
+pub(super) fn character_id(raw: &str) -> Option<&str> {
+    let id = raw.strip_prefix("CharacterStyle/").unwrap_or(raw);
+    (!matches!(
+        id,
+        "" | "n" | "$ID/[No character style]" | "[No character style]" | "$ID/NoCharacterStyle"
+    ))
+    .then_some(id)
+}
+
+pub(super) fn face_overrides(node: Node<'_, '_>) -> (Option<bool>, Option<bool>) {
+    let Some(value) = child_prop(node, "FontStyle") else {
+        return (None, None);
+    };
+    let (bold, italic) = face(&value);
+    let inherited = node
+        .children()
+        .filter_map(|child| child.pi())
+        .find(|pi| pi.target == "recto-inherit")
+        .and_then(|pi| pi.value);
+    (
+        (inherited != Some("bold")).then_some(bold),
+        (inherited != Some("italic")).then_some(italic),
+    )
+}
+
+pub(super) fn parse_characters(
+    doc: &Document<'_>,
+    colors: &HashMap<String, String>,
+) -> Vec<recto_core::model::types::CharacterStyle> {
+    let mut seen = HashSet::new();
+    doc.descendants()
+        .filter(|node| node.has_tag_name("CharacterStyle"))
+        .filter_map(|node| {
+            let id = character_id(node.attribute("Self")?)?;
+            if !seen.insert(id) {
+                return None;
+            }
+            let (bold, italic) = face_overrides(node);
+            Some(recto_core::model::types::CharacterStyle {
+                id: id.to_owned(),
+                name: node.attribute("Name").unwrap_or(id).to_owned(),
+                based_on_id: child_prop(node, "BasedOn")
+                    .as_deref()
+                    .and_then(character_id)
+                    .filter(|parent| *parent != id)
+                    .map(str::to_owned),
+                bold,
+                italic,
+                underline: child_prop(node, "Underline").map(|v| v == "true"),
+                font_family: child_prop(node, "AppliedFont"),
+                font_size_pt: number(node, "PointSize").filter(|v| *v > 0.),
+                color: child_prop(node, "FillColor")
+                    .map(|color| resolve_idml_color(Some(&color), number(node, "FillTint"), colors))
+                    .filter(|v| v != "transparent"),
+            })
+        })
+        .collect()
+}

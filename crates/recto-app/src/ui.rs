@@ -110,15 +110,20 @@ struct CanvasTextEdit {
     selection_anchor: Option<egui::text::CCursor>,
 }
 
+// A paragraph separator consumes one story character but has no glyph.
+fn canvas_line_end(line: &recto_layout::story_layout::StoryLine) -> usize {
+    line.end.min(
+        line.start
+            + line
+                .segments
+                .iter()
+                .map(|s| s.text.chars().count())
+                .sum::<usize>(),
+    )
+}
+
 fn canvas_edit_line_x(line: &recto_layout::story_layout::StoryLine, index: usize) -> f32 {
-    let line_chars = line.end.saturating_sub(line.start);
-    let drawn_chars: usize = line
-        .segments
-        .iter()
-        .map(|segment| segment.text.chars().count())
-        .sum();
-    let mut offset = index.saturating_sub(line.start).min(line_chars) as f64 * drawn_chars as f64
-        / line_chars.max(1) as f64;
+    let mut offset = index.min(line.end).saturating_sub(line.start) as f64;
     for segment in &line.segments {
         let count = segment.text.chars().count();
         if count != 0 && offset <= count as f64 {
@@ -172,7 +177,7 @@ fn canvas_edit_hit(
     // Find the insertion boundary nearest the click without walking every
     // character in a long line.
     let mut first = line.start;
-    let mut last = line.end;
+    let mut last = canvas_line_end(line);
     while first < last {
         let mid = first + (last - first) / 2;
         let center = (canvas_edit_line_x(line, mid) + canvas_edit_line_x(line, mid + 1)) * 0.5;
@@ -3834,7 +3839,7 @@ impl StudioApp {
                     });
                     let index = match key {
                         egui::Key::Home => line.start,
-                        egui::Key::End => line.end,
+                        egui::Key::End => canvas_line_end(line),
                         _ => canvas_edit_hit(
                             std::slice::from_ref(next),
                             Pos2::new(
@@ -7378,6 +7383,98 @@ mod tests {
         assert!(app.session.active_spread().unwrap().elements.iter().any(|item| {
             matches!(item, CanvasElement::Text(frame) if frame.id == target && frame.columns == 1)
         }));
+    }
+
+    #[test]
+    fn nonbreaking_groups_keep_styles_and_selection_across_linked_frames() {
+        use recto_core::model::types::{PagePreset, StoryRun};
+        use recto_layout::story_layout::{reflow_story_frames, StoryLayoutOptions};
+        let mut session = StudioSession::default();
+        let dir = tempfile::tempdir().unwrap();
+        for space in ['\u{a0}', '\u{202f}', '\u{2007}'] {
+            session.new_publication("Whitespace", PagePreset::A4, false);
+            session.state.settings.baseline_grid.enabled = false;
+            let body = format!("Before  12{space}kg after  \nDone");
+            let width = session.fonts.measure_text("Before  12", "Times", 11., 0.) + 0.2;
+            let head = session.add_text_frame(15., 15., width, 8., &body).unwrap();
+            let tail = session.add_text_frame(15., 55., 140., 60., "").unwrap();
+            let CanvasElement::Text(frame) = &mut session.state.spreads[0].elements[0] else {
+                panic!()
+            };
+            frame.paragraph_style_id = None;
+            let mut content = recto_core::story::plain_story(&body, None);
+            content.paragraphs[0].runs = vec![
+                StoryRun {
+                    text: "Before  12".into(),
+                    ..Default::default()
+                },
+                StoryRun {
+                    text: format!("{space}kg"),
+                    underline: Some(true),
+                    ..Default::default()
+                },
+                StoryRun {
+                    text: " after  ".into(),
+                    ..Default::default()
+                },
+            ];
+            frame.story_content = Some(content.clone());
+            frame.text_content = Some(content);
+            session.link_empty_text_frame(&head, &tail).unwrap();
+            assert_eq!(session.find_and_replace("after", "later", true), 1);
+            let chains = recto_core::story::text_threads(&session.state.spreads).unwrap();
+            let chain = &chains[0];
+            assert_eq!(chain[0].text, "Before  ");
+            assert!(chain[1].text.starts_with(&format!("12{space}kg later  \n")));
+            let content = chain[0].story_content.as_ref().unwrap();
+            assert_eq!(content.paragraphs[0].runs[1].underline, Some(true));
+            let layout = reflow_story_frames(
+                chain,
+                content,
+                &[],
+                &[],
+                &session.fonts,
+                &StoryLayoutOptions::default(),
+            );
+            let first = &layout[0].lines[0];
+            let next = &layout[1].lines[0];
+            let cursor = |line: &recto_layout::story_layout::StoryLine, i| {
+                let x = canvas_edit_line_x(line, i);
+                let hit = canvas_edit_hit(std::slice::from_ref(line), Pos2::new(x, line.y as f32))
+                    .unwrap();
+                usize::from(hit.index)
+            };
+            assert_eq!(cursor(first, 8), 8);
+            assert_eq!(cursor(next, 0) + layout[1].start, 8);
+            let start = cursor(first, 6);
+            let end = cursor(next, 5) + layout[1].start;
+            let selection = body
+                .chars()
+                .skip(start)
+                .take(end - start)
+                .collect::<String>();
+            assert_eq!(selection, format!("  12{space}kg"));
+            assert_eq!(cursor(next, 13), 13);
+            let pdf = dir.path().join("spaces.pdf");
+            session.export_pdf_path(&pdf, "screen").unwrap();
+            let result = std::process::Command::new("pdftotext")
+                .arg("-raw")
+                .arg(&pdf)
+                .arg("-")
+                .output();
+            let output = match result {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                other => other.unwrap(),
+            };
+            assert!(output.status.success());
+            let text = String::from_utf8(output.stdout).unwrap();
+            let lines: Vec<_> = text
+                .lines()
+                .map(|s| s.split_whitespace().collect::<String>())
+                .filter(|s| !s.is_empty())
+                .collect();
+            assert_eq!(lines, ["Before", "12kglater", "Done"], "{space:?}");
+        }
     }
 
     #[test]
