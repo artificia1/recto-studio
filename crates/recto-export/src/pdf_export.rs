@@ -97,7 +97,10 @@ struct SharedImages {
     by_address: HashMap<*const u8, Arc<ImageXObjectSpec>>,
 }
 
-type PageElements<'a> = (u32, Vec<(&'a CanvasElement, bool)>);
+type PageElements<'a> = (
+    &'a recto_core::model::types::Page,
+    Vec<(&'a CanvasElement, bool)>,
+);
 
 struct StructTag {
     page_idx: usize,
@@ -150,7 +153,17 @@ fn resolve_page_elements<'a>(
         .collect();
 
     if let Some(ref mid) = spread.master_spread_id {
-        if let Some(master) = state.master_spreads.iter().find(|m| &m.id == mid) {
+        let mut chain = Vec::new();
+        let mut next = Some(mid);
+        let mut seen = HashSet::new();
+        while let Some(master) = next
+            .filter(|id| seen.insert(*id))
+            .and_then(|id| state.master_spreads.iter().find(|m| &m.id == id))
+        {
+            chain.push(master);
+            next = master.parent_master_id.as_ref();
+        }
+        for master in chain.into_iter().rev() {
             let detached: HashSet<&str> = spread
                 .detached_master_element_ids
                 .as_deref()
@@ -316,7 +329,8 @@ struct PageRenderEnv<'a> {
     origin_mm: f64,
     media_h_mm: f64,
     page_idx: usize,
-    page_number: u32,
+    page_label: &'a str,
+    trace: Option<&'a mut Vec<PdfFrameLayout>>,
     accessible: bool,
     strict_fonts: bool,
 }
@@ -1241,7 +1255,7 @@ impl<'a> PageRenderEnv<'a> {
             .flat_map(|para| &para.runs)
             .any(|run| run.text.contains("{{page}}") || run.text.contains("{{title}}"));
         if has_dynamic_tokens {
-            let page_num_str = self.page_number.to_string();
+            let page_num_str = self.page_label;
             for run in content
                 .to_mut()
                 .paragraphs
@@ -1249,7 +1263,7 @@ impl<'a> PageRenderEnv<'a> {
                 .flat_map(|para| &mut para.runs)
             {
                 if run.text.contains("{{page}}") {
-                    run.text = run.text.replace("{{page}}", &page_num_str);
+                    run.text = run.text.replace("{{page}}", page_num_str);
                 }
                 if run.text.contains("{{title}}") {
                     run.text = run.text.replace("{{title}}", &self.state.settings.title);
@@ -1300,6 +1314,24 @@ impl<'a> PageRenderEnv<'a> {
             preview
         };
 
+        if !is_master {
+            if let Some(trace) = &mut self.trace {
+                trace.push(PdfFrameLayout {
+                    page_label: self.page_label.to_owned(),
+                    lines: composed
+                        .lines
+                        .iter()
+                        .map(|line| line.segments.iter().map(|s| s.text.as_str()).collect())
+                        .collect(),
+                    overset: composed.overset,
+                    styles: content
+                        .paragraphs
+                        .iter()
+                        .map(|p| p.style_id.clone())
+                        .collect(),
+                });
+            }
+        }
         let default_role = frame
             .paragraph_style_id
             .as_deref()
@@ -1623,6 +1655,36 @@ pub fn export_document_to_pdf_from_spreads(
     options: &PdfExportOptions,
     fonts: &FontManager,
 ) -> Result<PdfExportResult, String> {
+    render_document(state, spreads, options, fonts, None)
+}
+
+/// Optional parity evidence from the actual final, positioned PDF composition.
+/// Normal production exports do not retain an extra copy of a manuscript.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PdfFrameLayout {
+    pub page_label: String,
+    pub lines: Vec<String>,
+    pub overset: bool,
+    pub styles: Vec<Option<String>>,
+}
+
+pub fn export_document_to_pdf_with_layout(
+    state: &ProjectState,
+    options: &PdfExportOptions,
+    fonts: &FontManager,
+) -> Result<(PdfExportResult, Vec<PdfFrameLayout>), String> {
+    let mut frames = Vec::new();
+    let result = render_document(state, &state.spreads, options, fonts, Some(&mut frames))?;
+    Ok((result, frames))
+}
+
+fn render_document(
+    state: &ProjectState,
+    spreads: &[impl std::borrow::Borrow<Spread>],
+    options: &PdfExportOptions,
+    fonts: &FontManager,
+    mut trace: Option<&mut Vec<PdfFrameLayout>>,
+) -> Result<PdfExportResult, String> {
     let is_pdfx1a = options.press_standard.as_deref() == Some("pdfx1a-2003");
     let is_pdfx4 = options.press_standard.as_deref() == Some("pdfx4");
     if let Some(ref std) = options.press_standard {
@@ -1709,7 +1771,7 @@ pub fn export_document_to_pdf_from_spreads(
         };
         for page in &spread.pages {
             let elements = resolve_page_elements(state, spread, page);
-            pages_data.push((page.page_number, elements));
+            pages_data.push((page, elements));
         }
     }
 
@@ -1846,7 +1908,8 @@ pub fn export_document_to_pdf_from_spreads(
         }
     }
 
-    for (p_idx, (page_num, elements)) in pages_data.iter().enumerate() {
+    for (p_idx, (page, elements)) in pages_data.iter().enumerate() {
+        let page_label = recto_core::story::format_page_label(page, page.page_number);
         let mut buf = String::new();
         let mut imgs = Vec::new();
         let wrap_elements: Vec<CanvasElement> = elements
@@ -1871,7 +1934,8 @@ pub fn export_document_to_pdf_from_spreads(
                 origin_mm: inset_mm,
                 media_h_mm,
                 page_idx: p_idx,
-                page_number: *page_num,
+                page_label: &page_label,
+                trace: trace.as_deref_mut(),
                 accessible,
                 strict_fonts,
             };
@@ -1897,7 +1961,7 @@ pub fn export_document_to_pdf_from_spreads(
                     origin_mm: inset_mm,
                     media_h_mm,
                     bleed_mm,
-                    page_num: *page_num,
+                    page_num: page.page_number,
                     title: &state.settings.title,
                     accessible,
                 },
@@ -1923,6 +1987,7 @@ pub fn export_document_to_pdf_from_spreads(
 
     let live_bytes = serialize_complete_pdf(
         state,
+        &pages_data,
         options,
         &colors,
         &pdf_fonts,
@@ -2048,6 +2113,7 @@ pub fn export_document_to_pdf_from_spreads(
 
     let flat_bytes = serialize_complete_pdf(
         state,
+        &pages_data,
         options,
         &colors,
         &pdf_fonts,
@@ -2081,6 +2147,7 @@ pub fn export_document_to_pdf_from_spreads(
 #[allow(clippy::too_many_arguments)]
 fn serialize_complete_pdf(
     state: &ProjectState,
+    pages: &[PageElements<'_>],
     options: &PdfExportOptions,
     colors: &PdfColorContext,
     pdf_fonts: &PdfFontRegistry,
@@ -2199,6 +2266,18 @@ fn serialize_complete_pdf(
     );
 
     let mut catalog_extra = String::new();
+    if pages.iter().any(|(p, _)| p.section.is_some()) {
+        catalog_extra.push_str(" /PageLabels << /Nums [");
+        for (i, (page, _)) in pages.iter().enumerate() {
+            let label = recto_core::story::format_page_label(page, page.page_number);
+            let _ = write!(
+                catalog_extra,
+                "{i} << /P <{}> >> ",
+                format_pdf_text_title(&label)
+            );
+        }
+        catalog_extra.push_str("] >>");
+    }
     if let Some(ref icc) = colors.icc_profile_bytes {
         let prof_id = store.push_stream("/N 4 /Alternate /DeviceCMYK", icc, true);
         let desc = escape_pdf_literal(&colors.icc_description);

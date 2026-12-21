@@ -1,6 +1,7 @@
 use super::*;
 use crate::canvas::{element_layout_editable, looks_like_svg};
 use recto_core::persistence::{fingerprint, Fingerprint};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) const FINGERPRINT: &str = "linkedFileSha256";
 pub(crate) type Key = (u64, (u64, u64));
@@ -27,6 +28,7 @@ impl Filter {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct Link {
     pub spread: usize,
     index: usize,
@@ -118,57 +120,64 @@ impl StudioSession {
     }
 
     pub(crate) fn document_links(&self) -> Vec<Link> {
-        let mut rows = Vec::new();
-        let mut names = HashMap::new();
-        for (spread, sp) in self.state.spreads.iter().enumerate() {
-            for (index, el) in sp.elements.iter().enumerate() {
-                let CanvasElement::Image(img) = el else {
-                    continue;
-                };
-                let embedded = img.src.starts_with("data:") || looks_like_svg(img.src.as_bytes());
-                let path = if embedded {
-                    PathBuf::new()
-                } else {
-                    local_path(&img.src)
-                };
-                let status = if embedded {
-                    Filter::Embedded
-                } else {
-                    status(img, &path)
-                };
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .map(str::to_owned)
-                    .or_else(|| img.name.clone())
-                    .unwrap_or_else(|| img.id.clone());
-                let page = sp
-                    .pages
-                    .iter()
-                    .find(|p| p.id == img.page_id)
-                    .map_or(0, |p| p.page_number);
-                let key = name.to_lowercase();
-                let (first, duplicate) = names.entry(key).or_insert((&img.src, false));
-                *duplicate |= **first != img.src;
-                rows.push(Link {
-                    spread,
-                    index,
-                    id: img.id.clone(),
-                    name,
-                    source: img.src.clone(),
-                    status,
-                    duplicate: false,
-                    location: format!("Sp. {} · p. {page}", spread + 1),
-                    details: details(img, &path, status),
-                    editable: element_layout_editable(el, &self.state.layers),
-                });
-            }
-        }
-        for row in &mut rows {
-            row.duplicate = names[&row.name.to_lowercase()].1;
-        }
-        rows
+        document_links(&self.state)
     }
+}
+fn document_links(state: &ProjectState) -> Vec<Link> {
+    let mut rows = Vec::new();
+    let mut names = HashMap::new();
+    for (spread, sp) in state.spreads.iter().enumerate() {
+        for (index, el) in sp.elements.iter().enumerate() {
+            let CanvasElement::Image(img) = el else {
+                continue;
+            };
+            let embedded = img
+                .src
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                || looks_like_svg(img.src.as_bytes());
+            let path = if embedded {
+                PathBuf::new()
+            } else {
+                local_path(&img.src)
+            };
+            let status = if embedded {
+                Filter::Embedded
+            } else {
+                status(img, &path)
+            };
+            let name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned)
+                .or_else(|| img.name.clone())
+                .unwrap_or_else(|| img.id.clone());
+            let page = sp
+                .pages
+                .iter()
+                .find(|p| p.id == img.page_id)
+                .map_or(0, |p| p.page_number);
+            let key = name.to_lowercase();
+            let (first, duplicate) = names.entry(key).or_insert((&img.src, false));
+            *duplicate |= **first != img.src;
+            rows.push(Link {
+                spread,
+                index,
+                id: img.id.clone(),
+                name,
+                source: img.src.clone(),
+                status,
+                duplicate: false,
+                location: format!("Sp. {} · p. {page}", spread + 1),
+                details: details(img, &path, status),
+                editable: element_layout_editable(el, &state.layers),
+            });
+        }
+    }
+    for row in &mut rows {
+        row.duplicate = names[&row.name.to_lowercase()].1;
+    }
+    rows
 }
 
 #[derive(PartialEq, Eq)]
@@ -196,12 +205,19 @@ impl Preview {
     pub(crate) fn paths(&self) -> impl Iterator<Item = &Path> {
         self.matches.iter().map(|m| m.path.as_path())
     }
-    pub(crate) fn new(key: Key, rows: &[Link], folder: &Path) -> Result<Self, String> {
+    pub(crate) fn new(
+        key: Key,
+        rows: &[Link],
+        folder: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let mut hashes = HashMap::new();
         let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
         let mut dirs = vec![folder.to_owned()];
         // If a directory cannot be read, we cannot prove a match is unique.
         while let Some(dir) = dirs.pop() {
             for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+                check_cancel(cancel)?;
                 let entry = entry.map_err(|e| e.to_string())?;
                 let ty = entry.file_type().map_err(|e| e.to_string())?;
                 if ty.is_dir() {
@@ -226,6 +242,7 @@ impl Preview {
             locked: 0,
         };
         for row in rows.iter().filter(|row| row.status != Filter::Embedded) {
+            check_cancel(cancel)?;
             if row.source.trim().is_empty() {
                 plan.missing += 1;
                 continue;
@@ -243,7 +260,13 @@ impl Preview {
             }
             if let [path] = candidates {
                 let path = path.canonicalize().map_err(|e| e.to_string())?;
-                let hash = fingerprint(&path)?;
+                let hash = if let Some(hash) = hashes.get(&path) {
+                    *hash
+                } else {
+                    let hash = fingerprint(&path)?;
+                    hashes.insert(path.clone(), hash);
+                    hash
+                };
                 if path == local_path(&row.source) && row.status == Filter::External {
                     continue;
                 }
@@ -261,10 +284,13 @@ impl Preview {
         Ok(plan)
     }
 
-    pub(crate) fn apply(self, session: &mut StudioSession) -> Result<(), String> {
-        if session.link_key() != self.key
-            || Self::new(self.key, &session.document_links(), &self.folder)? != self
-        {
+    pub(crate) fn prepare(
+        self,
+        state: &ProjectState,
+        cancel: &AtomicBool,
+    ) -> Result<Staged, String> {
+        check_cancel(cancel)?;
+        if Self::new(self.key, &document_links(state), &self.folder, cancel)? != self {
             return Err("Document or folder changed. Preview the links again.".into());
         }
         if self.matches.is_empty() {
@@ -273,20 +299,45 @@ impl Preview {
         // Stage all reads before changing the first frame.
         let mut staged = Vec::new();
         for m in &self.matches {
+            check_cancel(cancel)?;
             let image = StudioSession::load_image_source_info(&m.path)?;
             if fingerprint(&m.path)? != m.hash {
                 return Err("Replacement changed during relink.".into());
             }
             staged.push(image);
         }
-        for (m, image) in self.matches.iter().zip(staged) {
+        Ok(Staged {
+            plan: self,
+            images: staged,
+        })
+    }
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("Relink canceled.".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) struct Staged {
+    plan: Preview,
+    images: Vec<LoadedImageSource>,
+}
+impl Staged {
+    pub(crate) fn apply(self, session: &mut StudioSession) -> Result<(), String> {
+        if session.link_key()!=self.plan.key || !self.plan.matches.iter().all(|m|{
+            matches!(session.state.spreads.get(m.spread).and_then(|s|s.elements.get(m.index)),Some(CanvasElement::Image(i)) if i.id==m.id)
+        }){return Err("Document changed. Preview links again.".into());}
+        for (m, image) in self.plan.matches.iter().zip(self.images) {
             let CanvasElement::Image(img) = &mut session.state.spreads[m.spread].elements[m.index]
             else {
-                unreachable!("validated image index")
+                unreachable!("validated above")
             };
             image.apply(img);
         }
-        session.commit_mutation(format!("Relinked {} frames.", self.count()));
+        session.commit_mutation(format!("Relinked {} frames.", self.plan.count()));
         Ok(())
     }
 }
@@ -363,7 +414,8 @@ mod tests {
         assert_eq!(rows[2].status, Filter::Modified);
         assert_eq!(rows[3].spread, 1);
         assert_eq!(rows.iter().filter(|r| r.duplicate).count(), 2);
-        let preview = || Preview::new(session.link_key(), &rows, &target).unwrap();
+        let cancel = AtomicBool::new(false);
+        let preview = || Preview::new(session.link_key(), &rows, &target, &cancel).unwrap();
         let plan = preview();
         assert_eq!(
             (plan.count(), plan.ambiguous.len(), plan.missing),
@@ -371,10 +423,13 @@ mod tests {
         );
         let stale = preview();
         std::fs::write(other.join("gone.png"), png).unwrap();
-        assert!(stale.apply(&mut session).is_err());
+        assert!(stale.prepare(&session.state, &cancel).is_err());
         assert_eq!(session.state.spreads, before);
         std::fs::rename(other.join("gone.png"), other.join("unused.png")).unwrap();
-        plan.apply(&mut session).unwrap();
+        plan.prepare(&session.state, &cancel)
+            .unwrap()
+            .apply(&mut session)
+            .unwrap();
         let after = session.state.spreads.clone();
         let updated = session.document_links();
         for (i, row) in updated.iter().enumerate() {

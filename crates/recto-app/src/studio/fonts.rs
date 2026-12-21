@@ -6,7 +6,7 @@ const MAX_FACE: usize = 64 * 1024 * 1024;
 const MAX_BATCH: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
-pub(crate) struct FontBatch {
+pub struct FontBatch {
     faces: Vec<ImportedFont>,
     skipped: Vec<String>,
     decoded: usize,
@@ -20,7 +20,7 @@ struct ImportedFont {
 impl FontBatch {
     // An installed face has an explicit collection index. File imports
     // unpack all the faces, including distinct styles in the same file.
-    pub(crate) fn read(files: Vec<(PathBuf, Option<u32>)>) -> Self {
+    pub fn read(files: Vec<(PathBuf, Option<u32>)>) -> Self {
         let mut batch = Self::default();
         for (path, index) in files {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -158,7 +158,7 @@ fn standalone_face(collection: &CollectionRef<'_>, index: u32) -> Result<Vec<u8>
 }
 
 impl StudioSession {
-    pub(crate) fn add_document_fonts(&mut self, batch: FontBatch) -> Vec<String> {
+    pub fn add_document_fonts(&mut self, batch: FontBatch) -> Vec<String> {
         let mut skipped = batch.skipped;
         let mut imported = Vec::new();
         let manager = Arc::new(self.fonts.snapshot());

@@ -46,6 +46,39 @@ pub fn calculate_tac_percentage(color_str: Option<&str>) -> u32 {
     ((c + m + y + k) * 100.0).round() as u32
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Cause {
+    Overset,
+    Links,
+    Fonts,
+    Geometry,
+    Interchange,
+    Other,
+}
+
+impl Cause {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overset => "Overset text",
+            Self::Links => "Missing / modified links",
+            Self::Fonts => "Fonts",
+            Self::Geometry => "Geometry / bleed / margins",
+            Self::Interchange => "Interchange / IDML",
+            Self::Other => "Other",
+        }
+    }
+    pub fn of(issue: &PreflightIssue) -> Self {
+        match issue.code.as_str() {
+            "OVERSET_TEXT" => Self::Overset,
+            "MISSING_LINK" | "MODIFIED_LINK" => Self::Links,
+            "MISSING_FONT" | "FONT_NOT_EMBEDDED" => Self::Fonts,
+            "INSUFFICIENT_BLEED" | "OUTSIDE_MARGIN" | "INVALID_GEOMETRY" => Self::Geometry,
+            code if code.starts_with("IDML_") => Self::Interchange,
+            _ => Self::Other,
+        }
+    }
+}
+
 pub fn run_editor_preflight(snapshot: &ProjectState) -> Vec<PreflightIssue> {
     snapshot
         .spreads

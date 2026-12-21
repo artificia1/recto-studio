@@ -459,9 +459,16 @@ pub fn record_story_revision(
 pub fn text_threads(
     spreads: &[crate::model::types::Spread],
 ) -> Result<Vec<Vec<&TextElement>>, String> {
+    element_threads(spreads.iter().flat_map(|s| &s.elements))
+}
+
+/// Resolve a separate namespace, such as the parent spreads, without copying its artwork.
+pub fn element_threads<'a>(
+    elements: impl Iterator<Item = &'a CanvasElement>,
+) -> Result<Vec<Vec<&'a TextElement>>, String> {
     let mut index = HashMap::new();
     let mut heads = Vec::new();
-    for element in spreads.iter().flat_map(|s| &s.elements) {
+    for element in elements {
         let CanvasElement::Text(frame) = element else {
             continue;
         };
@@ -542,6 +549,36 @@ pub fn story_frames_from_index<'a>(
         cursor = frame.next_frame_id.as_deref();
     }
     frames
+}
+
+/// Resolve only missing attributes. Keep the stored child sparse so a later
+/// change to a parent still propagates and explicit zeroes remain overrides.
+pub fn resolved_object_style(
+    styles: &[crate::model::types::ObjectStyle],
+    id: &str,
+) -> Option<crate::model::types::ObjectStyle> {
+    let mut resolved = styles.iter().find(|s| s.id == id)?.clone();
+    let mut next = resolved.based_on_id.as_deref();
+    let mut visited = std::collections::HashSet::from([id]);
+    while let Some(parent) = next
+        .filter(|id| visited.insert(*id))
+        .and_then(|id| styles.iter().find(|s| s.id == id))
+    {
+        resolved.background_color = resolved
+            .background_color
+            .or_else(|| parent.background_color.clone());
+        resolved.border_color = resolved
+            .border_color
+            .or_else(|| parent.border_color.clone());
+        resolved.border_width_mm = resolved.border_width_mm.or(parent.border_width_mm);
+        resolved.opacity = resolved.opacity.or(parent.opacity);
+        resolved.stroke_dash = resolved.stroke_dash.or_else(|| parent.stroke_dash.clone());
+        resolved.padding_mm = resolved.padding_mm.or(parent.padding_mm);
+        resolved.shadow = resolved.shadow.or_else(|| parent.shadow.clone());
+        resolved.text_wrap = resolved.text_wrap.or_else(|| parent.text_wrap.clone());
+        next = parent.based_on_id.as_deref();
+    }
+    Some(resolved)
 }
 
 #[cfg(test)]

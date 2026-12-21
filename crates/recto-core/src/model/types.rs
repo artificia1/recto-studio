@@ -296,6 +296,16 @@ pub struct LineStyleRule {
 #[serde(rename_all = "camelCase")]
 pub struct ParagraphStyle {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_line_indent_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_indent_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub right_indent_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_before_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space_after_mm: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub based_on_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub inherited_properties: Option<Vec<String>>,
@@ -359,6 +369,11 @@ pub struct ParagraphStyle {
 impl Default for ParagraphStyle {
     fn default() -> Self {
         ParagraphStyle {
+            first_line_indent_mm: None,
+            left_indent_mm: None,
+            right_indent_mm: None,
+            space_before_mm: None,
+            space_after_mm: None,
             based_on_id: None,
             inherited_properties: None,
             keep_with_next: None,
@@ -1553,9 +1568,15 @@ pub struct FontAsset {
     pub variations: Option<HashMap<String, f64>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectStyle {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub based_on_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stroke_dash: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]

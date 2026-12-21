@@ -72,6 +72,15 @@ impl StudioApp {
     }
 
     pub(crate) fn defer_close_for_save(&mut self) -> bool {
+        // egui-winit echoes ViewportCommand::Close as a fresh close request.
+        // Consume only the confirmed revision. Never mark discarded work saved.
+        if self.discard_close.take() == Some(self.session.link_key())
+            && self.unsaved.is_none()
+            && self.project_save.is_none()
+            && !self.edit_in_progress()
+        {
+            return false;
+        }
         if self.unsaved.is_some() || !self.settle_edits() {
             return true;
         }
@@ -137,7 +146,12 @@ impl StudioApp {
                     save.after = Some(prompt.action);
                 }
             }
-            Choice::Discard => self.continue_document(ctx, prompt.action),
+            Choice::Discard => {
+                if matches!(prompt.action, Action::Close) {
+                    self.discard_close = Some((prompt.document, prompt.revision));
+                }
+                self.continue_document(ctx, prompt.action);
+            }
             Choice::Cancel => {}
         }
     }
@@ -159,11 +173,16 @@ impl StudioApp {
                 self.session.state.settings.title
             ));
             ui.add_space(8.);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Cancel").clicked() {
                     choice = Some(Choice::Cancel);
                 }
-                if ui.button("Discard changes").clicked() {
+                let discard = if matches!(prompt.action, Action::Close) {
+                    "Close without saving"
+                } else {
+                    "Discard changes"
+                };
+                if ui.button(discard).clicked() {
                     choice = Some(Choice::Discard);
                 }
                 if ui.button("Save and continue").clicked() {
@@ -273,5 +292,66 @@ mod tests {
                 .title,
             "Most recent"
         );
+    }
+
+    fn close_request(app: &mut StudioApp, ctx: &egui::Context) -> bool {
+        let mut input = super::super::tests::desktop_input();
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .events
+            .push(egui::ViewportEvent::Close);
+        let mut result = ctx.run_ui(input, |ui| app.render_ui_frame(ui));
+        result.textures_delta.clear();
+        result.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::CancelClose)
+    }
+
+    #[test]
+    fn discard_edited_book_accepts_native_close_without_saving() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("untouched.rectobook");
+        let mut app = StudioApp::new_headless();
+        let ctx = egui::Context::default();
+        let original = serde_json::json!({"version":2,"title":"Original",
+            "chapters":[{"id":"one","name":"chapter.recto","state":app.session.state,"recto":true}]
+        })
+        .to_string();
+        std::fs::write(&path, &original).unwrap();
+        app.session.open_book_archive_path(&path).unwrap();
+        app.session.state.settings.title = "Edited".into();
+        app.session.commit_title_edit();
+        assert!(close_request(&mut app, &ctx));
+        assert!(app.unsaved.is_some());
+        let mut result = ctx.run_ui(super::super::tests::desktop_input(), |ui| {
+            app.resolve_unsaved(ui.ctx(), Choice::Discard)
+        });
+        result.textures_delta.clear();
+        assert!(result.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .contains(&egui::ViewportCommand::Close));
+        // egui-winit turns the Close command into another native close event.
+        assert!(
+            !close_request(&mut app, &ctx),
+            "discard reopened the save prompt"
+        );
+        assert!(app.unsaved.is_none() && app.project_save.is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    }
+
+    #[test]
+    fn discard_close_does_not_cover_a_later_edit() {
+        let ctx = egui::Context::default();
+        let mut app = StudioApp::new_headless();
+        app.session.commit_title_edit();
+        assert!(app.defer_close_for_save());
+        app.resolve_unsaved(&ctx, Choice::Discard);
+        app.session.commit_title_edit();
+        assert!(app.defer_close_for_save());
+        assert!(app.unsaved.is_some());
+        app.resolve_unsaved(&ctx, Choice::Cancel);
+        assert!(app.session.dirty);
     }
 }

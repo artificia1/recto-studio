@@ -1,5 +1,5 @@
-use super::{child_prop, resolve_idml_color};
-use recto_core::model::types::ParagraphStyle;
+use super::{child_prop, resolve_idml_color, PT_TO_MM};
+use recto_core::model::types::{ObjectStyle, ParagraphStyle};
 use roxmltree::{Document, Node};
 use std::collections::{HashMap, HashSet};
 
@@ -58,6 +58,13 @@ struct Cascade {
 impl Cascade {
     fn apply(&mut self, node: Node<'_, '_>, colors: &HashMap<String, String>) {
         let s = &mut self.style;
+        // Leave missing metrics unset. Layout follows based_on_id, so a
+        // subsequent edit to the parent can still change these measurements.
+        s.first_line_indent_mm = mm(node, "FirstLineIndent");
+        s.left_indent_mm = mm(node, "LeftIndent");
+        s.right_indent_mm = mm(node, "RightIndent");
+        s.space_before_mm = mm(node, "SpaceBefore");
+        s.space_after_mm = mm(node, "SpaceAfter");
         if let Some(f) = child_prop(node, "AppliedFont") {
             s.font_family = f;
         }
@@ -115,6 +122,12 @@ pub(super) fn parse(
     colors: &HashMap<String, String>,
     styles: &mut Vec<ParagraphStyle>,
 ) -> HashMap<String, usize> {
+    let native = doc
+        .descendants()
+        .any(|n| n.pi().is_some_and(|pi| pi.target == "recto-style-ids"));
+    if native {
+        styles.clear();
+    }
     let mut ids: HashSet<_> = styles.iter().map(|s| s.id.clone()).collect();
     let mut indices = HashMap::new();
     let mut records = Vec::new();
@@ -125,6 +138,9 @@ pub(super) fn parse(
         let Some(raw) = node.attribute("Self") else {
             continue;
         };
+        if native && raw == "ParagraphStyle/$ID/NormalParagraphStyle" {
+            continue;
+        }
         let sid = key(raw);
         if sid.is_empty() || indices.contains_key(sid) {
             continue;
@@ -147,7 +163,11 @@ pub(super) fn parse(
                 }
             })
             .collect();
-        let mut id = format!("idml-style-{slug}");
+        let mut id = if native {
+            sid.to_owned()
+        } else {
+            format!("idml-style-{slug}")
+        };
         let mut suffix = 2;
         while !ids.insert(id.clone()) {
             id = format!("idml-style-{slug}-{suffix}");
@@ -269,4 +289,96 @@ pub(super) fn parse_characters(
             })
         })
         .collect()
+}
+
+fn mm(node: Node<'_, '_>, name: &str) -> Option<f64> {
+    number(node, name).map(|pt| (pt * PT_TO_MM * 1e8).round() / 1e8)
+}
+
+pub(super) fn metrics(node: Node<'_, '_>, fmt: &mut serde_json::Map<String, serde_json::Value>) {
+    for (name, key) in [
+        ("FirstLineIndent", "firstLineIndentMm"),
+        ("LeftIndent", "leftIndentMm"),
+        ("RightIndent", "rightIndentMm"),
+        ("SpaceBefore", "spaceBeforeMm"),
+        ("SpaceAfter", "spaceAfterMm"),
+    ] {
+        if let Some(value) = mm(node, name) {
+            fmt.insert(key.into(), value.into());
+        }
+    }
+}
+
+fn object_id(raw: &str) -> Option<&str> {
+    let key = raw.strip_prefix("ObjectStyle/").unwrap_or(raw);
+    (!matches!(key, "" | "n" | "kInvalidRef" | "$ID/[None]")).then_some(key)
+}
+
+fn paint(node: Node<'_, '_>, s: &mut ObjectStyle, colors: &HashMap<String, String>) {
+    for (key, tint, slot) in [
+        ("FillColor", "FillTint", &mut s.background_color),
+        ("StrokeColor", "StrokeTint", &mut s.border_color),
+    ] {
+        if let Some(raw) = child_prop(node, key) {
+            *slot = Some(resolve_idml_color(Some(&raw), number(node, tint), colors));
+        }
+    }
+    if let Some(width) = mm(node, "StrokeWeight") {
+        s.border_width_mm = Some(width.max(0.));
+    }
+    if let Some(value) = number(node, "Opacity").or_else(|| {
+        node.descendants()
+            .find(|n| n.has_tag_name("BlendingSetting"))
+            .and_then(|n| number(n, "Opacity"))
+    }) {
+        s.opacity = Some((value / 100.).clamp(0., 1.));
+    }
+    if let Some(kind) = child_prop(node, "StrokeType") {
+        s.stroke_dash = Some(
+            kind.trim_start_matches("StrokeStyle/")
+                .trim_start_matches("$ID/")
+                .to_lowercase(),
+        );
+    }
+    if let Some(padding) = mm(node, "InsetSpacing") {
+        s.padding_mm = Some(padding.max(0.));
+    }
+}
+
+pub(super) fn objects(doc: &Document<'_>, colors: &HashMap<String, String>) -> Vec<ObjectStyle> {
+    let mut seen = HashSet::new();
+    doc.descendants()
+        .filter(|n| n.has_tag_name("ObjectStyle"))
+        .filter_map(|node| {
+            let id = object_id(node.attribute("Self")?)?;
+            if !seen.insert(id) {
+                return None;
+            }
+            let mut s = ObjectStyle {
+                id: id.into(),
+                name: node.attribute("Name").unwrap_or(id).into(),
+                based_on_id: child_prop(node, "BasedOn")
+                    .as_deref()
+                    .and_then(object_id)
+                    .map(str::to_owned),
+                ..Default::default()
+            };
+            paint(node, &mut s, colors);
+            Some(s)
+        })
+        .collect()
+}
+
+pub(super) fn item(
+    node: Node<'_, '_>,
+    styles: &[ObjectStyle],
+    colors: &HashMap<String, String>,
+) -> ObjectStyle {
+    let mut style = child_prop(node, "AppliedObjectStyle")
+        .as_deref()
+        .and_then(object_id)
+        .and_then(|id| recto_core::story::resolved_object_style(styles, id))
+        .unwrap_or_default();
+    paint(node, &mut style, colors);
+    style
 }

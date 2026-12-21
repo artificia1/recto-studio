@@ -1,3 +1,4 @@
+mod styles;
 mod tables;
 pub use tables::table_issue;
 mod assets;
@@ -27,23 +28,26 @@ fn swatch_color_id(color: Option<&str>, swatches: &mut HashMap<String, String>) 
         return "Swatch/None".into();
     }
     if let Some(cmyk) = explicit_cmyk(raw) {
-        let key = format!(
-            "CMYK {:.1} {:.1} {:.1} {:.1}",
-            cmyk[0], cmyk[1], cmyk[2], cmyk[3]
+        // Use round-tripping decimal channels. Rounding to tenths merged
+        // nearby process colors. Normalize negative zero before interning.
+        let values = cmyk
+            .map(|v| if v == 0.0 { "0".into() } else { v.to_string() })
+            .join(" ");
+        let name = format!("Recto CMYK {values}");
+        let id = format!(
+            "Color/Recto_CMYK_{}",
+            values.replace(' ', "_").replace('.', "p")
         );
-        let name = format!("Recto {key}");
-        let id = format!("Color/{name}");
         swatches.entry(id.clone()).or_insert_with(|| {
             format!(
-                r#"<Color Self="{id}" Name="{name}" Model="Process" Space="CMYK" ColorValue="{:.1} {:.1} {:.1} {:.1}"/>"#,
-                cmyk[0], cmyk[1], cmyk[2], cmyk[3]
+                r#"<Color Self="{id}" Name="{name}" Model="Process" Space="CMYK" ColorValue="{values}"/>"#
             )
         });
         return id;
     }
     if let Some([r, g, b]) = rgb_color(raw) {
         let name = format!("Recto RGB {r} {g} {b}");
-        let id = format!("Color/{name}");
+        let id = format!("Color/Recto_RGB_{r}_{g}_{b}");
         swatches.entry(id.clone()).or_insert_with(|| {
             format!(
                 r#"<Color Self="{id}" Name="{name}" Model="Process" Space="RGB" ColorValue="{r} {g} {b}"/>"#
@@ -107,6 +111,10 @@ fn source(frame: &TextElement) -> std::borrow::Cow<'_, StoryContent> {
 #[serde(rename_all = "camelCase")]
 pub struct IdmlHandoff {
     pub stories: usize,
+    pub parent_stories: usize,
+    pub parent_spreads: usize,
+    pub object_styles: usize,
+    pub review: Vec<String>,
     pub threaded_stories: usize,
     pub text_frames: usize,
     pub character_styles: usize,
@@ -116,6 +124,92 @@ pub struct IdmlHandoff {
     pub tables: usize,
     pub skipped_tables: usize,
     pub overset_heads: Vec<String>,
+}
+
+fn parent_threads(state: &ProjectState) -> Result<Vec<Vec<&TextElement>>, String> {
+    recto_core::story::element_threads(state.master_spreads.iter().flat_map(|m| &m.elements))
+}
+
+pub fn idml_style_review(state: &ProjectState) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut used = std::collections::HashSet::new();
+    for el in state
+        .spreads
+        .iter()
+        .flat_map(|s| s.elements.iter())
+        .chain(state.master_spreads.iter().flat_map(|m| m.elements.iter()))
+    {
+        let mut id = match el {
+            CanvasElement::Text(t) => &t.object_style_id,
+            CanvasElement::Image(t) => &t.object_style_id,
+            CanvasElement::Shape(t) => &t.object_style_id,
+            CanvasElement::Path(t) => &t.object_style_id,
+            CanvasElement::Table(t) => &t.object_style_id,
+        }
+        .as_deref();
+        while let Some(key) = id.filter(|key| used.insert(*key)) {
+            let Some(style) = state.object_styles.iter().flatten().find(|s| s.id == key) else {
+                warnings.push(format!("Unresolved object style {key}"));
+                break;
+            };
+            id = style.based_on_id.as_deref();
+        }
+    }
+    for style in state.object_styles.iter().flatten() {
+        if used.contains(style.id.as_str()) && (style.shadow.is_some() || style.text_wrap.is_some())
+        {
+            warnings.push(format!(
+                "Object style {} · review shadow and text wrap in InDesign",
+                style.name
+            ));
+        }
+    }
+    for sp in &state.spreads {
+        if sp
+            .detached_master_element_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+        {
+            warnings.push(format!(
+                "Spread {} · detached parent items require manual review",
+                sp.id
+            ));
+        }
+    }
+    warnings
+}
+
+pub fn idml_review(state: &ProjectState) -> Vec<String> {
+    let mut warnings = idml_style_review(state);
+    for el in state
+        .spreads
+        .iter()
+        .flat_map(|s| s.elements.iter())
+        .chain(state.master_spreads.iter().flat_map(|m| m.elements.iter()))
+    {
+        match el {
+            CanvasElement::Table(t) => {
+                if let Some(reason) = table_issue(t) {
+                    warnings.push(format!("Table {} omitted · {reason}", t.id));
+                }
+            }
+            CanvasElement::Shape(t)
+                if t.fill_gradient.is_some()
+                    || t.decoration.is_some()
+                    || t.spot_color.is_some() =>
+            {
+                warnings.push(format!(
+                    "{} · verify gradients, decorations and spot inks",
+                    t.id
+                ))
+            }
+            CanvasElement::Path(t) if t.fill_gradient.is_some() || t.decoration.is_some() => {
+                warnings.push(format!("{} · complex path fill simplified", t.id))
+            }
+            _ => {}
+        }
+    }
+    warnings
 }
 
 /// Counts refer to the package. Overflow is a Recto composition estimate,
@@ -130,16 +224,34 @@ pub fn idml_handoff(state: &ProjectState) -> Result<IdmlHandoff, String> {
     let characters = state.character_styles.as_deref().unwrap_or_default();
     let mut report = IdmlHandoff {
         character_styles: characters.len(),
+        parent_spreads: state.master_spreads.len(),
+        parent_stories: parent_threads(state)?.len(),
+        object_styles: state.object_styles.as_ref().map_or(0, Vec::len),
+        review: idml_review(state),
         ..Default::default()
     };
-    for el in state.spreads.iter().flat_map(|s| &s.elements) {
+    let items = state
+        .spreads
+        .iter()
+        .flat_map(|s| &s.elements)
+        .map(|el| (false, el));
+    let parents = state
+        .master_spreads
+        .iter()
+        .flat_map(|m| &m.elements)
+        .map(|el| (true, el));
+    for (is_master, el) in items.chain(parents) {
         if let CanvasElement::Table(t) = el {
             if table_issue(t).is_some() {
                 report.skipped_tables += 1;
             } else {
                 report.tables += 1;
-                report.stories += 1;
-                report.text_frames += 1;
+                if is_master {
+                    report.parent_stories += 1;
+                } else {
+                    report.stories += 1;
+                    report.text_frames += 1;
+                }
             }
         }
         if let CanvasElement::Image(img) = el {
@@ -299,6 +411,7 @@ fn story_xml(
         // Do not bake inherited values into every range. A later change
         // to the named style should still affect the imported story.
         let _ = write!(xml, r#"<ParagraphStyleRange AppliedParagraphStyle="{sid}""#);
+        styles::range_metrics(&mut xml, para);
         if direct("alignment") {
             let _ = write!(xml, r#" Justification="{align}""#);
         }
@@ -424,9 +537,21 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     let mut swatches = HashMap::new();
     let mut style_xml = String::new();
     let mut style_ids = HashMap::new();
-    for (idx, st) in state.paragraph_styles.iter().enumerate() {
-        let sid = format!("ParagraphStyle/RectoStyle{}", idx + 1);
-        style_ids.insert(st.id.as_str(), sid.clone());
+    for st in &state.paragraph_styles {
+        let sid = format!("ParagraphStyle/{}", escape_xml(&st.id));
+        if st.id.is_empty() || style_ids.insert(st.id.as_str(), sid.clone()).is_some() {
+            return Err(format!(
+                "Missing or duplicate paragraph style ID: {}",
+                st.id
+            ));
+        }
+        let metrics = styles::paragraph_metrics(st);
+        let parent = st.based_on_id.as_deref().map_or_else(String::new, |id| {
+            format!(
+                r#"<BasedOn type="object">ParagraphStyle/{}</BasedOn>"#,
+                escape_xml(id)
+            )
+        });
         let fc = swatch_color_id(Some(&st.color), &mut swatches);
         let lead = st.font_size_pt * st.line_height;
         let tracking = st.letter_spacing_pt * 1000. / st.font_size_pt.max(0.01);
@@ -435,7 +560,7 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         let snap = grid_alignment(grid.enabled && st.snap_to_baseline);
         let _ = writeln!(
             style_xml,
-            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" Leading="{lead}" FillColor="{fc}" Tracking="{tracking}" FontStyle="{name}" Justification="{align}" GridAlignment="{snap}"><Properties><AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
+            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" Leading="{lead}" FillColor="{fc}" Tracking="{tracking}" FontStyle="{name}" Justification="{align}" GridAlignment="{snap}"{metrics}><Properties>{parent}<AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
             escape_xml(&st.name),
             st.font_size_pt,
             escape_xml(&st.font_family)
@@ -443,9 +568,12 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     }
 
     let characters = character_xml(state, &mut swatches)?;
+    let objects = styles::objects(state, &mut swatches)?;
     let styles = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Styles xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
+  <?recto-style-ids?>
+  <RootObjectStyleGroup Self="RootObjectStyleGroup">{objects}</RootObjectStyleGroup>
   <RootParagraphStyleGroup Self="RootParagraphStyleGroup">
     <ParagraphStyle Self="ParagraphStyle/$ID/NormalParagraphStyle" Name="$ID/NormalParagraphStyle" PointSize="10"/>
 {style_xml}  </RootParagraphStyleGroup>
@@ -459,58 +587,117 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     let mut story_refs = String::new();
     let mut spread_refs = String::new();
     let mut story_by_frame = HashMap::new();
-    for (idx, chain) in text_threads(&state.spreads)?.into_iter().enumerate() {
-        let story_id = format!("Story_u{}", idx + 1);
-        let story_path = format!("Stories/{story_id}.xml");
-        let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
-        let xml = story_xml(chain[0], &story_id, state, &style_ids, &mut swatches);
-        files.push((story_path, xml.into_bytes()));
-        for frame in chain {
-            story_by_frame.insert(frame.id.as_str(), story_id.clone());
+    // Independent namespaces keep a repeated parent from claiming a document story.
+    for (prefix, threads) in [
+        ("u", text_threads(&state.spreads)?),
+        ("parent", parent_threads(state)?),
+    ] {
+        for (idx, chain) in threads.into_iter().enumerate() {
+            let story_id = format!("Story_{prefix}{}", idx + 1);
+            let story_path = format!("Stories/{story_id}.xml");
+            let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
+            let xml = story_xml(chain[0], &story_id, state, &style_ids, &mut swatches);
+            files.push((story_path, xml.into_bytes()));
+            for frame in chain {
+                if story_by_frame
+                    .insert(frame.id.as_str(), story_id.clone())
+                    .is_some()
+                {
+                    return Err(format!(
+                        "Repeated text frame across parent and document: {}",
+                        frame.id
+                    ));
+                }
+            }
         }
     }
 
-    for (s_idx, spread) in state.spreads.iter().enumerate() {
-        let spread_id = format!("Spread_s{}", s_idx + 1);
-        let spread_path = format!("Spreads/{spread_id}.xml");
-        let _ = writeln!(spread_refs, r#"  <idPkg:Spread src="{spread_path}"/>"#);
-
+    let mut master_refs = String::new();
+    let documents = state
+        .spreads
+        .iter()
+        .map(|s| (&s.pages, s.elements.as_slice(), &s.master_spread_id, None));
+    let parents = state.master_spreads.iter().map(|m| {
+        (
+            &m.pages,
+            m.elements.as_slice(),
+            &m.parent_master_id,
+            Some(m),
+        )
+    });
+    for (s_idx, (pages, elements, parent, master)) in documents.chain(parents).enumerate() {
+        let (kind, spread_id, spread_path, meta) = if let Some(m) = master {
+            let path = format!(
+                "MasterSpreads/MasterSpread_{}.xml",
+                s_idx + 1 - state.spreads.len()
+            );
+            let _ = writeln!(master_refs, r#"  <idPkg:MasterSpread src="{path}"/>"#);
+            (
+                "MasterSpread",
+                escape_xml(&m.id),
+                path,
+                format!(
+                    r#" BaseName="{}" NamePrefix="{}""#,
+                    escape_xml(&m.name),
+                    escape_xml(&m.prefix)
+                ),
+            )
+        } else {
+            let id = format!("Spread_s{}", s_idx + 1);
+            let path = format!("Spreads/{id}.xml");
+            let _ = writeln!(spread_refs, r#"  <idPkg:Spread src="{path}"/>"#);
+            ("Spread", id, path, String::new())
+        };
+        let applied = escape_xml(parent.as_deref().unwrap_or("n"));
         let mut page_xml = String::new();
-        for (p_idx, page) in spread.pages.iter().enumerate() {
+        for (p_idx, page) in pages.iter().enumerate() {
             let x_off = p_idx as f64 * pw;
             let _ = writeln!(
                 page_xml,
-                r#"    <Page Self="{}" GeometricBounds="0 {x_off:.2} {ph:.2} {:.2}" ItemTransform="1 0 0 1 0 0"/>"#,
+                r#"    <Page Self="{}" AppliedMaster="{applied}" GeometricBounds="0 {x_off:.8} {ph:.8} {:.8}" ItemTransform="1 0 0 1 0 0"/>"#,
                 escape_xml(&page.id),
                 x_off + pw
             );
         }
 
         let mut items_xml = String::new();
-        for el in &spread.elements {
-            let page = spread
-                .pages
+        for el in elements {
+            let page = pages
                 .iter()
                 .position(|page| page.id == el.page_id())
                 .unwrap_or(0);
             let x = el.x() * MM_TO_PT + page as f64 * pw;
+            let mut appearance = styles::item(el, state, &mut swatches);
+            let (layer, locked, nonprinting) = match el {
+                CanvasElement::Text(t) => (&t.layer_id, t.locked, t.nonprinting),
+                CanvasElement::Shape(t) => (&t.layer_id, t.locked, t.nonprinting),
+                CanvasElement::Path(t) => (&t.layer_id, t.locked, t.nonprinting),
+                CanvasElement::Image(t) => (&t.layer_id, t.locked, t.nonprinting),
+                CanvasElement::Table(t) => (&t.layer_id, t.locked, t.nonprinting),
+            };
+            let _ = write!(
+                appearance,
+                r#" ItemLayer="{}" Locked="{locked}" Nonprinting="{}""#,
+                escape_xml(layer.as_deref().unwrap_or(&state.active_layer_id)),
+                nonprinting.unwrap_or(false)
+            );
             match el {
                 CanvasElement::Text(t) => {
                     let story_id = &story_by_frame[t.id.as_str()];
                     let previous = escape_xml(t.prev_frame_id.as_deref().unwrap_or("n"));
                     let next = escape_xml(t.next_frame_id.as_deref().unwrap_or("n"));
+                    let cols = t.columns;
+                    let gutter = t.column_gutter_mm * MM_TO_PT;
                     let y = t.y * MM_TO_PT;
                     let w = t.width * MM_TO_PT;
                     let h = t.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <TextFrame Self="{}" ParentStory="{story_id}" PreviousTextFrame="{previous}" NextTextFrame="{next}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
+                        r#"    <TextFrame Self="{}" ParentStory="{story_id}"{appearance} TextColumnCount="{cols}" TextColumnGutter="{gutter}" PreviousTextFrame="{previous}" NextTextFrame="{next}" ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
                         escape_xml(&t.id)
                     );
                 }
                 CanvasElement::Shape(s) => {
-                    let fc = swatch_color_id(Some(&s.fill_color), &mut swatches);
-                    let sc = swatch_color_id(Some(&s.stroke_color), &mut swatches);
                     let tag = if s.shape_kind == "ellipse" {
                         "Oval"
                     } else {
@@ -519,15 +706,21 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let y = s.y * MM_TO_PT;
                     let w = s.width * MM_TO_PT;
                     let h = s.height * MM_TO_PT;
+                    if s.shape_kind == "line" {
+                        let _ = writeln!(
+                            items_xml,
+                            r#"    <GraphicLine Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><?recto-line?><Properties><PathGeometry><GeometryPathType PathOpen="true"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></GraphicLine>"#,
+                            escape_xml(&s.id)
+                        );
+                        continue;
+                    }
                     let _ = writeln!(
                         items_xml,
-                        r#"    <{tag} Self="{}" FillColor="{fc}" StrokeColor="{sc}" StrokeWeight="{:.2}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.2} 0" LeftDirection="{w:.2} 0" RightDirection="{w:.2} 0"/><PathPointType Anchor="{w:.2} {h:.2}" LeftDirection="{w:.2} {h:.2}" RightDirection="{w:.2} {h:.2}"/><PathPointType Anchor="0 {h:.2}" LeftDirection="0 {h:.2}" RightDirection="0 {h:.2}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></{tag}>"#,
-                        escape_xml(&s.id),
-                        s.stroke_width_mm * MM_TO_PT
+                        r#"    <{tag} Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></{tag}>"#,
+                        escape_xml(&s.id)
                     );
                 }
                 CanvasElement::Path(p) => {
-                    let fc = swatch_color_id(Some(&p.fill_color), &mut swatches);
                     let y = p.y * MM_TO_PT;
                     let mut pts = String::new();
                     for n in &p.nodes {
@@ -535,12 +728,12 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                         let ny = n.y * MM_TO_PT;
                         let _ = write!(
                             pts,
-                            r#"<PathPointType Anchor="{nx:.2} {ny:.2}" LeftDirection="{nx:.2} {ny:.2}" RightDirection="{nx:.2} {ny:.2}"/>"#
+                            r#"<PathPointType Anchor="{nx:.8} {ny:.8}" LeftDirection="{nx:.8} {ny:.8}" RightDirection="{nx:.8} {ny:.8}"/>"#
                         );
                     }
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Polygon Self="{}" FillColor="{fc}" ItemTransform="1 0 0 1 {x:.2} {y:.2}"><Properties><PathGeometry><GeometryPathType PathOpen="{}"><PathPointArray>{pts}</PathPointArray></GeometryPathType></PathGeometry></Properties></Polygon>"#,
+                        r#"    <Polygon Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="{}"><PathPointArray>{pts}</PathPointArray></GeometryPathType></PathGeometry></Properties></Polygon>"#,
                         escape_xml(&p.id),
                         !p.closed
                     );
@@ -548,17 +741,12 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                 CanvasElement::Image(img) => {
                     let image = assets.xml(img, &mut files);
                     let name = escape_xml(img.name.as_deref().unwrap_or_default());
-                    let layer =
-                        escape_xml(img.layer_id.as_deref().unwrap_or(&state.active_layer_id));
-                    let nonprinting = img.nonprinting.unwrap_or(false);
-                    let border = swatch_color_id(Some(&img.border_color), &mut swatches);
-                    let weight = img.border_width_mm * MM_TO_PT;
                     let y = img.y * MM_TO_PT;
                     let w = img.width * MM_TO_PT;
                     let h = img.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Rectangle Self="{}" ContentType="GraphicType" Name="{name}" ItemLayer="{layer}" Nonprinting="{nonprinting}" StrokeColor="{border}" StrokeWeight="{weight:.6}" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.6} 0" LeftDirection="{w:.6} 0" RightDirection="{w:.6} 0"/><PathPointType Anchor="{w:.6} {h:.6}" LeftDirection="{w:.6} {h:.6}" RightDirection="{w:.6} {h:.6}"/><PathPointType Anchor="0 {h:.6}" LeftDirection="0 {h:.6}" RightDirection="0 {h:.6}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{image}</Rectangle>"#,
+                        r#"    <Rectangle Self="{}" ContentType="GraphicType" Name="{name}"{appearance} ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.6} 0" LeftDirection="{w:.6} 0" RightDirection="{w:.6} 0"/><PathPointType Anchor="{w:.6} {h:.6}" LeftDirection="{w:.6} {h:.6}" RightDirection="{w:.6} {h:.6}"/><PathPointType Anchor="0 {h:.6}" LeftDirection="0 {h:.6}" RightDirection="0 {h:.6}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{image}</Rectangle>"#,
                         escape_xml(&img.id)
                     );
                 }
@@ -572,12 +760,10 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let _ = writeln!(story_refs, r#"  <idPkg:Story src="{path}"/>"#);
                     files.push((path, tables::xml(t, &id, &mut swatches).into_bytes()));
                     let frame = escape_xml(&t.id);
-                    let layer = escape_xml(t.layer_id.as_deref().unwrap_or(&state.active_layer_id));
                     let (y, w, h) = (t.y * MM_TO_PT, t.width * MM_TO_PT, t.height * MM_TO_PT);
                     let _ = writeln!(
                         items_xml,
-                        r#"    <TextFrame Self="{frame}" ParentStory="{id}" ItemLayer="{layer}" PreviousTextFrame="n" NextTextFrame="n" Nonprinting="{}" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0"/><PathPointType Anchor="{w} 0"/><PathPointType Anchor="{w} {h}"/><PathPointType Anchor="0 {h}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
-                        t.nonprinting.unwrap_or(false)
+                        r#"    <TextFrame Self="{frame}" ParentStory="{id}"{appearance} PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0"/><PathPointType Anchor="{w} 0"/><PathPointType Anchor="{w} {h}"/><PathPointType Anchor="0 {h}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#
                     );
                 }
             }
@@ -585,10 +771,10 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
 
         let spread_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<idPkg:Spread xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
-  <Spread Self="{spread_id}">
-{page_xml}{items_xml}  </Spread>
-</idPkg:Spread>"#
+<idPkg:{kind} xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
+  <{kind} Self="{spread_id}"{meta} AppliedMaster="{applied}">
+{page_xml}{items_xml}  </{kind}>
+</idPkg:{kind}>"#
         );
         files.push((spread_path, spread_xml.into_bytes()));
     }
@@ -619,13 +805,14 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         );
     }
 
+    let sections = styles::sections(state);
     let designmap = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Document xmlns:idPkg="{IDML_NS}" DOMVersion="8.0" Name="{}" ActiveLayer="{}">
   <idPkg:Graphic src="Resources/Graphic.xml"/>
   <idPkg:Styles src="Resources/Styles.xml"/>
   <idPkg:Preferences src="Resources/Preferences.xml"/>
-{layer_xml}{story_refs}{spread_refs}</Document>"#,
+{layer_xml}{sections}{story_refs}{master_refs}{spread_refs}</Document>"#,
         escape_xml(&state.settings.title),
         escape_xml(&state.active_layer_id)
     );
@@ -698,4 +885,35 @@ pub fn export_idml_validation_kit_bytes(state: &ProjectState) -> Result<Vec<u8>,
         zip.finish().map_err(|e| e.to_string())?;
     }
     Ok(cursor.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swatch_ids_are_safe_distinct_and_canonical() {
+        let mut definitions = HashMap::new();
+        for (color, id) in [
+            ("#ff0000", "RGB_255_0_0"),
+            ("#011700", "RGB_1_23_0"),
+            ("#0c0300", "RGB_12_3_0"),
+            ("cmyk(1,23,0,0)", "CMYK_1_23_0_0"),
+            ("cmyk(12,3,0,0)", "CMYK_12_3_0_0"),
+            ("cmyk(10.01,20,0,100)", "CMYK_10p01_20_0_100"),
+            ("cmyk(10.02,20,0,100)", "CMYK_10p02_20_0_100"),
+        ] {
+            let actual = swatch_color_id(Some(color), &mut definitions);
+            assert_eq!(actual, format!("Color/Recto_{id}"));
+            assert!(definitions[&actual].contains(&format!(r#"Self="{actual}""#)));
+        }
+        for alias in ["red", "rgb(255,0,0)", "CMYK(10.010%,20,-0,100)"] {
+            swatch_color_id(Some(alias), &mut definitions);
+        }
+        assert_eq!(definitions.len(), 7);
+        let swatch = &definitions["Color/Recto_CMYK_10p01_20_0_100"];
+        assert!(swatch.contains(r#"Name="Recto CMYK 10.01 20 0 100""#));
+        assert!(swatch.contains(r#"ColorValue="10.01 20 0 100""#));
+        assert!(definitions["Color/Recto_RGB_255_0_0"].contains(r#"Name="Recto RGB 255 0 0""#));
+    }
 }

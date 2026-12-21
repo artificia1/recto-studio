@@ -323,6 +323,13 @@ impl CollaborativeDocument {
         Ok(())
     }
 
+    /// New connections have independent Yrs clocks. Compare the actual shared
+    /// values, excluding local view state and derived text slices. A difference
+    /// cannot safely be classified as newer or older without a common history.
+    pub fn matches_publication(&self, local: &ProjectState) -> Result<bool, String> {
+        Ok(self.to_project_value() == Self::new(local)?.to_project_value())
+    }
+
     pub fn state_vector(&self) -> Vec<u8> {
         self.doc.transact().state_vector().encode_v1()
     }
@@ -480,6 +487,17 @@ mod tests {
     use super::*;
     use crate::model::defaults::initial_editorial_state;
     use crate::model::types::CanvasElement;
+
+    #[test]
+    fn reconnect_compares_shared_content_across_independent_clocks() {
+        let mut state = initial_editorial_state();
+        let remote = CollaborativeDocument::new(&state).unwrap();
+        let peer = CollaborativeDocument::from_update(&remote.encode_full_state()).unwrap();
+        state.zoom += 0.25;
+        assert!(peer.matches_publication(&state).unwrap());
+        state.settings.title.push_str(" · offline");
+        assert!(!peer.matches_publication(&state).unwrap());
+    }
 
     #[test]
     fn concurrent_geometry_and_manuscript_edits_converge() {

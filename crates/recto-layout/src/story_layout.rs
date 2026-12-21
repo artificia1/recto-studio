@@ -93,6 +93,11 @@ pub struct StoryCompositionResult {
 
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedParagraphStyle {
+    pub first_line_indent_mm: f64,
+    pub left_indent_mm: f64,
+    pub right_indent_mm: f64,
+    pub space_before_mm: f64,
+    pub space_after_mm: f64,
     pub font_family: Option<String>,
     pub font_size_pt: Option<f64>,
     pub line_height: Option<f64>,
@@ -119,6 +124,34 @@ pub fn resolve_paragraph_style(
     let mut res = ResolvedParagraphStyle::default();
     if let Some(sid) = para.style_id.as_deref() {
         if let Some(st) = styles.iter().find(|s| s.id == sid) {
+            // Walk only inherited measurements. Zero is a local override.
+            let mut current = Some(st);
+            let mut measures = [None; 5];
+            for _ in 0..styles.len() {
+                let Some(style) = current else {
+                    break;
+                };
+                for (slot, value) in measures.iter_mut().zip([
+                    style.first_line_indent_mm,
+                    style.left_indent_mm,
+                    style.right_indent_mm,
+                    style.space_before_mm,
+                    style.space_after_mm,
+                ]) {
+                    *slot = slot.or(value);
+                }
+                current = style
+                    .based_on_id
+                    .as_ref()
+                    .and_then(|id| styles.iter().find(|s| s.id == *id));
+            }
+            [
+                res.first_line_indent_mm,
+                res.left_indent_mm,
+                res.right_indent_mm,
+                res.space_before_mm,
+                res.space_after_mm,
+            ] = measures.map(|v| v.unwrap_or_default());
             res.font_family = Some(st.font_family.clone());
             res.font_size_pt = Some(st.font_size_pt);
             res.line_height = Some(st.line_height);
@@ -139,6 +172,17 @@ pub fn resolve_paragraph_style(
         }
     }
     if let Some(fmt) = para.formatting.as_ref().and_then(|v| v.as_object()) {
+        for (key, slot) in [
+            ("firstLineIndentMm", &mut res.first_line_indent_mm),
+            ("leftIndentMm", &mut res.left_indent_mm),
+            ("rightIndentMm", &mut res.right_indent_mm),
+            ("spaceBeforeMm", &mut res.space_before_mm),
+            ("spaceAfterMm", &mut res.space_after_mm),
+        ] {
+            if let Some(v) = fmt.get(key).and_then(|v| v.as_f64()) {
+                *slot = v;
+            }
+        }
         if let Some(v) = fmt.get("fontFamily").and_then(|x| x.as_str()) {
             res.font_family = Some(v.to_string());
         }
@@ -478,6 +522,10 @@ fn compose_story_with_breaks(
             mx.max(resolve_run_style(frame, &pstyle, r, characters).font_size_pt)
         });
         let para_height = max_pt * PT_TO_MM * leading;
+        let paragraph_start = offset;
+        if y > padding {
+            y += pstyle.space_before_mm.max(0.);
+        }
 
         let mut segments: Vec<StorySegment> = Vec::new();
         let mut line_width = 0.0_f64;
@@ -531,15 +579,26 @@ fn compose_story_with_breaks(
                 if *column >= cols || *y + line_h > bottom + 1e-4 {
                     return false;
                 }
+                let left = pstyle.left_indent_mm
+                    + if line_start == paragraph_start {
+                        pstyle.first_line_indent_mm
+                    } else {
+                        0.
+                    };
+                let usable = width - left - pstyle.right_indent_mm;
+                if usable <= 0. {
+                    return false;
+                }
                 if wrap_obstacles.is_empty() {
-                    *inset = drop_cap
-                        .get()
-                        .filter(|&(cap_column, cap_bottom, _)| {
-                            cap_column == *column && *y < cap_bottom - 1e-4
-                        })
-                        .map_or(0.0, |(_, _, inset)| inset);
-                    *avail_w = width - *inset;
-                    if width > 1.0 {
+                    *inset = left
+                        + drop_cap
+                            .get()
+                            .filter(|&(cap_column, cap_bottom, _)| {
+                                cap_column == *column && *y < cap_bottom - 1e-4
+                            })
+                            .map_or(0.0, |(_, _, inset)| inset);
+                    *avail_w = width - *inset - pstyle.right_indent_mm;
+                    if *avail_w > 1.0 {
                         return true;
                     }
                     // Match the obstacle path's advancement for an unusably narrow column.
@@ -547,8 +606,13 @@ fn compose_story_with_breaks(
                     continue;
                 }
                 let col_left = frame.x + padding + (*column as f64) * (width + gutter);
-                let space =
-                    available_text_interval(&wrap_obstacles, col_left, width, frame.y + *y, line_h);
+                let space = available_text_interval(
+                    &wrap_obstacles,
+                    col_left + left,
+                    usable,
+                    frame.y + *y,
+                    line_h,
+                );
                 *inset = space.left - col_left;
                 *avail_w = space.width;
                 if *avail_w > 1.0 {
@@ -715,7 +779,6 @@ fn compose_story_with_breaks(
             true
         };
 
-        let paragraph_start = offset;
         let mut initial_bytes = 0;
         let cap_lines = para
             .formatting
@@ -1214,6 +1277,7 @@ fn compose_story_with_breaks(
                 y = y.max(cap_bottom);
             }
         }
+        y += pstyle.space_after_mm.max(0.);
     }
 
     StoryCompositionResult {
@@ -1601,6 +1665,8 @@ fn clip_paragraph(
             .get_or_insert_with(|| serde_json::json!({}));
         if let Some(properties) = formatting.as_object_mut() {
             properties.insert("dropCapLines".into(), 0.into());
+            properties.insert("firstLineIndentMm".into(), 0.into());
+            properties.insert("spaceBeforeMm".into(), 0.into());
         }
     }
     let mut run_start = offset;
@@ -2695,6 +2761,63 @@ mod tests {
             }
         }
         plan.recomposed
+    }
+
+    #[test]
+    fn inherited_paragraph_measurements_apply_once_and_allow_zero_overrides() {
+        let mut story =
+            recto_core::story::plain_story("First line\nSecond line\nThird line", Some("child"));
+        story.paragraphs[1].formatting =
+            Some(serde_json::json!({"firstLineIndentMm":0,"spaceBeforeMm":0}));
+        let styles = [
+            ParagraphStyle {
+                id: "base".into(),
+                left_indent_mm: Some(6.),
+                right_indent_mm: Some(8.),
+                first_line_indent_mm: Some(-2.),
+                space_before_mm: Some(3.),
+                space_after_mm: Some(4.),
+                ..Default::default()
+            },
+            ParagraphStyle {
+                id: "child".into(),
+                based_on_id: Some("base".into()),
+                ..Default::default()
+            },
+        ];
+        let frame = TextElement {
+            width: 95.,
+            height: 90.,
+            padding_mm: 0.,
+            ..Default::default()
+        };
+        let layout = layout_story_paragraphs(
+            &story.paragraphs,
+            &frame,
+            &styles,
+            &[],
+            &FontManager::new(),
+            0.,
+            &StoryLayoutOptions::default(),
+        );
+        let [a, b, c] = layout.lines.as_slice() else {
+            panic!("expected three lines")
+        };
+        assert_eq!(a.segments[0].x, 4.);
+        assert_eq!(a.y, 0.); // Before spacing is suppressed at the column top.
+        assert!((c.y - b.bottom() - 7.).abs() < 1e-6);
+        assert_eq!(b.segments[0].x, 6.);
+        assert!((b.y - a.bottom() - 4.).abs() < 1e-6);
+        let continuation = StoryParagraphIndex::new(&story).slice(2, 9);
+        let resumed = resolve_paragraph_style(&continuation[0], &styles);
+        assert_eq!(
+            (
+                resumed.first_line_indent_mm,
+                resumed.space_before_mm,
+                resumed.right_indent_mm
+            ),
+            (0., 0., 8.)
+        );
     }
 
     #[test]

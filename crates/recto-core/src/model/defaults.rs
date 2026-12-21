@@ -250,6 +250,9 @@ pub fn default_master_spreads() -> Vec<MasterSpread> {
 pub fn default_object_styles() -> Vec<ObjectStyle> {
     vec![
         ObjectStyle {
+            based_on_id: None,
+            opacity: None,
+            stroke_dash: None,
             id: "obj-none".into(),
             name: "[None]".into(),
             background_color: Some("transparent".into()),
@@ -260,6 +263,9 @@ pub fn default_object_styles() -> Vec<ObjectStyle> {
             text_wrap: None,
         },
         ObjectStyle {
+            based_on_id: None,
+            opacity: None,
+            stroke_dash: None,
             id: "obj-callout".into(),
             name: "Callout Box".into(),
             background_color: Some("#f4f4f5".into()),
@@ -278,6 +284,9 @@ pub fn default_object_styles() -> Vec<ObjectStyle> {
             }),
         },
         ObjectStyle {
+            based_on_id: None,
+            opacity: None,
+            stroke_dash: None,
             id: "obj-sidebar".into(),
             name: "Sidebar Frame".into(),
             background_color: Some("#fafafa".into()),
@@ -291,6 +300,9 @@ pub fn default_object_styles() -> Vec<ObjectStyle> {
             }),
         },
         ObjectStyle {
+            based_on_id: None,
+            opacity: None,
+            stroke_dash: None,
             id: "obj-pullquote".into(),
             name: "Pull Quote Frame".into(),
             background_color: Some("transparent".into()),
