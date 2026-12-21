@@ -28,6 +28,35 @@ fn wait(app: &mut StudioApp, ctx: &egui::Context, done: impl Fn(&StudioApp) -> b
 }
 
 #[test]
+fn failed_host_start_clears_invitation_without_disclosing_it() {
+    let ctx = egui::Context::default();
+    let mut app = StudioApp::new_headless();
+    app.collaboration_trusted = true;
+
+    // A synchronous startup error must leave the Join field empty.
+    let previous = invitation().unwrap();
+    app.collaboration_code = previous.clone();
+    app.collaboration_address = "invalid".into();
+    app.start_collaboration(&ctx, false);
+    assert!(app.collaboration.is_none());
+    assert!(app.collaboration_code.is_empty());
+    assert!(!app.collaboration_status.contains(&previous));
+    assert!(!app.session.status_message.contains(&previous));
+
+    // Binding fails in the worker after the host has generated its real key.
+    let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
+    app.collaboration_address = occupied.local_addr().unwrap().to_string();
+    app.start_collaboration(&ctx, false);
+    let generated = app.collaboration_code.clone();
+    assert!(generated.len() == 64 && generated != previous);
+    wait(&mut app, &ctx, |app| app.collaboration.is_none());
+    assert!(app.collaboration_code.is_empty());
+    assert!(app.collaboration_status.contains("Disconnected"));
+    assert!(!app.collaboration_status.contains(&generated));
+    assert!(!app.session.status_message.contains(&generated));
+}
+
+#[test]
 fn lost_connection_and_stale_reconnect_preserve_the_local_copy() {
     let ctx = egui::Context::default();
     let mut app = StudioApp::new_headless();

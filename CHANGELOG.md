@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Encrypted `RECTO-LIVE-3` LAN collaboration with Noise `NNpsk0`, fresh 64-hex invitation keys and pure-Rust `snow 0.10.3`. Both editors need matching builds.
 - Approved book proofs stored in `.rectobook` archives, with page matching across repagination, preflight and spine change review, and annotated PDF comment import.
 - Filtered book proof review and downloadable reports with PDF checksums and comments that need manual placement.
 - Independent checks for EPUB layouts and IDML containers, plus machine-readable InDesign round-trip and press fixture reports.

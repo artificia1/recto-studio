@@ -2986,6 +2986,9 @@ impl StudioApp {
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
+            if !joining && self.collaboration.is_none() {
+                self.collaboration_code.clear();
+            }
             self.collaboration_status = error;
         }
     }
