@@ -2,6 +2,7 @@ name: Publish native release
 
 on:
   push:
+    branches: [release/v1.7.0-rc.1]
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
 
@@ -9,6 +10,9 @@ permissions:
   contents: read
 
 jobs:
+  checks:
+    uses: ./.github/workflows/deploy.yml
+
   windows:
     uses: ./.github/workflows/windows-release.yml
 
@@ -16,7 +20,7 @@ jobs:
     uses: ./.github/workflows/linux-artifacts.yml
 
   publish:
-    needs: [windows, linux]
+    needs: [checks, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -36,18 +40,29 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          version=${RELEASE_TAG#v}
-          grep -Fxq "version = \"$version\"" Cargo.toml
-          awk -v section="## [$version]" '
-            /^## / { if (found) exit; if (index($0, section) == 1) found = 1; next }
-            found { print }
-          ' CHANGELOG.md > release-notes.md
-          grep -q '[^[:space:]]' release-notes.md
-          (
-            cd release-artifacts
-            sha256sum Recto-Studio-Windows-x64-portable.zip Recto-Studio-Linux-x64.tar.gz > SHA256SUMS.txt
-          )
-          gh release create "$RELEASE_TAG" --verify-tag \
-            --title "Recto Studio $version — Rust Edition" --notes-file release-notes.md \
-            release-artifacts/Recto-Studio-Windows-x64-portable.zip \
-            release-artifacts/Recto-Studio-Linux-x64.tar.gz release-artifacts/SHA256SUMS.txt
+          cd release-artifacts
+          files=(Recto-Studio-Windows-x64{.exe,-Setup.exe,-portable.zip} Recto-Studio-Linux-x64{.deb,.AppImage,.tar.gz})
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            tag=${RELEASE_TAG#release/}
+            grep -Fxq "version = \"${tag#v}\"" ../Cargo.toml
+            cat > notes.txt <<'NOTES'
+          Recto Studio 1.7 release candidate adds encrypted LAN collaboration, chapter comparison, IDML improvements, safer closing of unsaved books and preflight report attachments.
+
+          Windows x64 users can run Setup for Start menu and desktop shortcuts, launch the standalone EXE or extract the portable ZIP with the CLI.
+          Debian and Ubuntu x64 users can install the DEB from their software center. Other Linux users can mark the AppImage executable and launch it, or extract the tarball.
+
+          These preview builds are unsigned. Verify downloads against SHA256SUMS.txt and back up projects. Windows graphics, cross-machine collaboration and licensed InDesign review are pending. Live sessions require matching builds and a trusted LAN. Share the invitation key privately.
+          NOTES
+            gh release create "$tag" --target "$GITHUB_SHA" --prerelease --latest=false --title "Recto Studio ${tag#v}" --notes-file notes.txt "${files[@]}" SHA256SUMS.txt
+          else
+            version=${RELEASE_TAG#v}
+            grep -Fxq "version = \"$version\"" ../Cargo.toml
+            awk -v section="## [$version]" '
+              /^## / { if (found) exit; if (index($0, section) == 1) found = 1; next }
+              found { print }
+            ' ../CHANGELOG.md > notes.txt
+            grep -q '[^[:space:]]' notes.txt
+            gh release create "$RELEASE_TAG" --verify-tag --title "Recto Studio $version — Rust Edition" --notes-file notes.txt "${files[@]}" SHA256SUMS.txt
+          fi

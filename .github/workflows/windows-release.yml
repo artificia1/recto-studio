@@ -30,7 +30,19 @@ jobs:
           Copy-Item target\release\recto.exe "release-artifacts\portable\recto.exe"
           Copy-Item LICENSE release-artifacts\portable\LICENSE.txt
           Compress-Archive -Path release-artifacts\portable\* -DestinationPath "release-artifacts\Recto-Studio-Windows-x64-portable.zip"
+          Copy-Item target\release\recto-app.exe release-artifacts\Recto-Studio-Windows-x64.exe
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value
+          $compiler = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          & $compiler "/DVersion=$version" scripts\windows.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+          $dest = Join-Path $env:RUNNER_TEMP 'RectoInstall'
+          $setup = Start-Process .\release-artifacts\Recto-Studio-Windows-x64-Setup.exe -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$dest`"" -Wait -PassThru
+          if ($setup.ExitCode -ne 0) { throw "Installation failed" }
+          if ((Get-FileHash "$dest\Recto Studio.exe").Hash -ne (Get-FileHash target\release\recto-app.exe).Hash) { throw "Installed binary mismatch" }
+          & "$dest\recto.exe" --version
       - uses: actions/upload-artifact@v4
         with:
           name: recto-windows-x64
-          path: release-artifacts/*.zip
+          path: |
+            release-artifacts/*.zip
+            release-artifacts/*.exe
