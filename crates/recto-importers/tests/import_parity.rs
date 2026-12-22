@@ -452,6 +452,9 @@ fn idml_facing_artwork_and_skipped_table_handoff() {
     let report: serde_json::Value =
         serde_json::from_reader(kit.by_name("handoff.json").unwrap()).unwrap();
     assert_eq!(report["skippedTables"], 1);
+    assert!(report["review"].as_array().unwrap().iter().any(|v| v
+        .as_str()
+        .is_some_and(|s| s.contains("Table table omitted"))));
 }
 
 #[test]
@@ -585,5 +588,131 @@ fn idml_table_story_is_exclusive_and_bounds_checked() {
             ("Spreads/Spread_1.xml", spread),
         ]);
         assert!(parse_idml_package(&bytes).unwrap_err().contains(reason));
+    }
+}
+
+#[test]
+fn idml_parent_chains_object_overrides_and_point_measurements() {
+    use recto_export::idml_export::{export_document_to_idml_bytes, idml_handoff};
+    use std::io::{Cursor, Read};
+    let package=build_zip(&[
+        ("designmap.xml",br#"<Document xmlns:idPkg="http://ns.adobe.com/AdobeInDesign/idml/1.0/packaging">
+        <idPkg:MasterSpread src="MasterSpreads/Base.xml"/><idPkg:MasterSpread src="MasterSpreads/Child.xml"/>
+        <idPkg:Spread src="Spreads/Spread_1.xml"/><idPkg:Spread src="Spreads/Spread_2.xml"/><idPkg:Spread src="Spreads/Spread_3.xml"/></Document>"#),
+        ("Resources/Styles.xml",br#"<Styles><RootObjectStyleGroup>
+        <ObjectStyle Self="ObjectStyle/Child" Name="Child" BasedOn="ObjectStyle/Base" StrokeWeight="1.8"/>
+        <ObjectStyle Self="ObjectStyle/Base" Name="Base" FillColor="Color/Paper" StrokeColor="Color/Black" StrokeWeight="3.6" Opacity="80" StrokeType="StrokeStyle/Dashed"/>
+        </RootObjectStyleGroup><ParagraphStyle Self="ParagraphStyle/Body" Name="Body" FirstLineIndent="-7.2" LeftIndent="14.4" RightIndent="3.6" SpaceBefore="7.2" SpaceAfter="18"/></Styles>"#),
+        ("Stories/Story_1.xml",br#"<Story Self="s"><ParagraphStyleRange AppliedParagraphStyle="ParagraphStyle/Body" FirstLineIndent="0" LeftIndent="3.6" RightIndent="7.2" SpaceBefore="18" SpaceAfter="36"><CharacterStyleRange><Content>Body text</Content></CharacterStyleRange></ParagraphStyleRange></Story>"#),
+        ("Stories/Story_P.xml",br#"<Story Self="p"><ParagraphStyleRange><CharacterStyleRange><Content>Parent only</Content></CharacterStyleRange></ParagraphStyleRange></Story>"#),
+        ("MasterSpreads/Base.xml",br#"<MasterSpread Self="A" BaseName="Parent" NamePrefix="A"><Page Self="pa"/><TextFrame Self="header" ParentStory="p" NextTextFrame="footer" GeometricBounds="10 20 40 230"/><TextFrame Self="footer" PreviousTextFrame="header" ParentStory="p" GeometricBounds="70 20 120 230"/></MasterSpread>"#),
+        ("MasterSpreads/Child.xml",br#"<MasterSpread Self="B" AppliedMaster="A"><Page Self="pb"/><Rectangle Self="rule" Locked="true" Nonprinting="true" GeometricBounds="36 72 37 144" AppliedObjectStyle="ObjectStyle/Child"/></MasterSpread>"#),
+        ("Spreads/Spread_1.xml",br#"<Spread Self="one" AppliedMaster="B"><Page Self="p1"/><TextFrame Self="body" AppliedObjectStyle="ObjectStyle/Child" StrokeWeight="0" ParentStory="s" GeometricBounds="40 72 420 440"/></Spread>"#),
+        ("Spreads/Spread_2.xml",br#"<Spread Self="two"><Page Self="p2" AppliedMaster="A"/><Rectangle Self="box" AppliedObjectStyle="ObjectStyle/Child" FillColor="Color/Black" GeometricBounds="20 30 120 200"/></Spread>"#),
+        ("Spreads/Spread_3.xml",br#"<Spread Self="three"><Page Self="p3"/></Spread>"#),
+    ]);
+    let mut state = parse_idml_package(&package).unwrap();
+    for pass in 0..=1 {
+        assert_eq!(state.master_spreads.len(), 2);
+        assert_eq!(
+            state.master_spreads[1].parent_master_id.as_deref(),
+            Some("A")
+        );
+        assert_eq!(
+            state
+                .spreads
+                .iter()
+                .map(|s| s.master_spread_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("B"), Some("A"), None]
+        );
+        let CanvasElement::Text(footer) = &state.master_spreads[0].elements[1] else {
+            panic!()
+        };
+        assert!(
+            footer.prev_frame_id.is_some()
+                && footer.story_start.is_some()
+                && footer.raw_story_text.is_none()
+        );
+        let CanvasElement::Shape(rule) = &state.master_spreads[1].elements[0] else {
+            panic!()
+        };
+        assert!((rule.x - 25.4).abs() < 1e-5 && (rule.height - 25.4 / 72.).abs() < 1e-5);
+        assert_eq!(rule.object_style_id.as_deref(), Some("Child"));
+        assert_eq!(rule.fill_color, "#ffffff");
+        assert_eq!(rule.stroke_color, "#000000");
+        assert_eq!(rule.stroke_width_mm, 0.635);
+        assert!(rule.locked && rule.nonprinting == Some(true));
+        assert_eq!(rule.opacity, 0.8);
+        assert_eq!(rule.stroke_dash, "dashed");
+        let CanvasElement::Shape(rect) = &state.spreads[1].elements[0] else {
+            panic!()
+        };
+        assert_eq!(rect.fill_color, "#000000");
+        let CanvasElement::Text(t) = &state.spreads[0].elements[0] else {
+            panic!()
+        };
+        assert_eq!(t.object_style_id.as_deref(), Some("Child"));
+        assert_eq!(t.border_width_mm, 0.);
+        let style = state
+            .paragraph_styles
+            .iter()
+            .find(|s| s.name == "Body")
+            .unwrap();
+        assert_eq!(
+            [
+                style.first_line_indent_mm,
+                style.left_indent_mm,
+                style.right_indent_mm,
+                style.space_before_mm,
+                style.space_after_mm
+            ],
+            [Some(-2.54), Some(5.08), Some(1.27), Some(2.54), Some(6.35)]
+        );
+        let props = t.story_content.as_ref().unwrap().paragraphs[0]
+            .formatting
+            .as_ref()
+            .unwrap();
+        for (k, v) in [
+            ("firstLineIndentMm", 0.),
+            ("leftIndentMm", 1.27),
+            ("rightIndentMm", 2.54),
+            ("spaceBeforeMm", 6.35),
+            ("spaceAfterMm", 12.7),
+        ] {
+            assert_eq!(props[k].as_f64(), Some(v));
+        }
+        let report = idml_handoff(&state).unwrap();
+        assert_eq!(
+            (report.stories, report.parent_stories, report.parent_spreads),
+            (1, 1, 2)
+        );
+        if pass == 0 {
+            let bytes = export_document_to_idml_bytes(&state).unwrap();
+            let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            let mut xml = |path: &str| {
+                let mut s = String::new();
+                zip.by_name(path).unwrap().read_to_string(&mut s).unwrap();
+                s
+            };
+            assert_eq!(
+                xml("designmap.xml").matches("idPkg:MasterSpread").count(),
+                2
+            );
+            let styles = xml("Resources/Styles.xml");
+            assert!(
+                styles.contains("RootObjectStyleGroup")
+                    && styles.contains(">ObjectStyle/Base</BasedOn>")
+            );
+            let parent = xml("MasterSpreads/MasterSpread_2.xml");
+            assert!(
+                parent.contains("AppliedMaster=\"A\"")
+                    && !parent.contains("FillColor=")
+                    && !parent.contains("StrokeWeight=")
+            );
+            let first = xml("Spreads/Spread_s1.xml");
+            assert!(first.contains("StrokeWeight=\"0\"") && !first.contains("FillColor="));
+            state = parse_idml_package(&bytes).unwrap();
+        }
     }
 }

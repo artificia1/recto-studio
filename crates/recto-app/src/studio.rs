@@ -1,8 +1,9 @@
+pub(crate) mod book;
 mod find;
 mod fonts;
 pub(crate) mod links;
 pub(crate) use find::{Replacements, Resume, SearchResults};
-pub(crate) use fonts::FontBatch;
+pub use fonts::FontBatch;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use arboard::Clipboard;
 use recto_core::appearance::{Appearance, PasteboardTone, Theme};
 use recto_core::book::{
-    assemble_book, calculate_cover_spine_metrics, read_book_archive_value, BindingType,
+    assemble_chapters, calculate_cover_spine_metrics, read_book_archive_value, BindingType,
     CoverSpineConfig, PaperStockPreset, RectoBook,
 };
 use recto_core::collab::CollaborativeDocument;
@@ -203,6 +204,7 @@ pub enum ModalDialog {
 
 #[derive(Clone)]
 pub(crate) struct StudioSnapshot {
+    book: Option<Arc<RectoBook>>,
     label: Arc<str>,
     metadata: Arc<ProjectState>,
     spreads: Vec<Arc<Spread>>,
@@ -211,12 +213,13 @@ pub(crate) struct StudioSnapshot {
 pub(crate) struct PreparedPublication {
     state: ProjectState,
     initial_snapshot: StudioSnapshot,
+    book_notices: Vec<String>,
     next_id: u64,
     preflight_issues: Vec<PreflightIssue>,
     preflight_errors: usize,
     fonts: Option<PreparedFonts>,
     composed_head: Option<String>,
-    book: Option<RectoBook>,
+    book: Option<Arc<RectoBook>>,
 }
 
 pub(crate) enum InterchangeFormat {
@@ -487,6 +490,7 @@ impl PreparedPublication {
         Self {
             state,
             initial_snapshot,
+            book_notices: Vec::new(),
             next_id,
             preflight_issues,
             preflight_errors,
@@ -686,6 +690,7 @@ fn prepare_editor_fonts(
 }
 
 pub(crate) enum PublicationExport {
+    Book,
     Pdf(PdfExportOptions),
     SpreadPng {
         dpi: f64,
@@ -704,6 +709,7 @@ pub(crate) enum PublicationExport {
 impl PublicationExport {
     pub(crate) fn label(&self) -> &'static str {
         match self {
+            Self::Book => "book archive",
             Self::Pdf(_) => "PDF",
             Self::SpreadPng { .. } => "spread PNG",
             Self::Epub { .. } => "EPUB",
@@ -723,6 +729,11 @@ impl StudioSnapshot {
         fonts: &FontManager,
     ) -> Result<String, String> {
         let label = export.label();
+        if matches!(export, PublicationExport::Book) {
+            let manifest = self.book.clone().ok_or("Open a book first.")?;
+            book::save(&self.into_project(), &manifest, path)?;
+            return Ok(format!("Saved book copy to {}.", path.display()));
+        }
         if matches!(export, PublicationExport::PrintPackage) {
             let state = self.into_project();
             persist_file_with(path, None, |file| {
@@ -776,7 +787,8 @@ impl StudioSnapshot {
                     PublicationExport::IdmlValidationKit => {
                         export_idml_validation_kit_bytes(&state)?
                     }
-                    PublicationExport::Pdf(_)
+                    PublicationExport::Book
+                    | PublicationExport::Pdf(_)
                     | PublicationExport::SpreadPng { .. }
                     | PublicationExport::PrintPackage => unreachable!("handled before conversion"),
                 };
@@ -848,6 +860,7 @@ impl StudioSnapshot {
             .collect();
         state.spreads = spreads;
         Self {
+            book: previous.and_then(|s| s.book.clone()),
             label: Arc::from("Initial state"),
             metadata,
             spreads: spreads_in_history,
@@ -1059,7 +1072,8 @@ pub struct StudioSession {
     pub dataset_records: Vec<BTreeMap<String, String>>,
     pub dataset_row: usize,
     pub xliff_target_lang: String,
-    pub book_manifest: Option<RectoBook>,
+    pub(crate) book_notices: Vec<String>,
+    pub book_manifest: Option<Arc<RectoBook>>,
     pub imposition_sig: u32,
     pub imposition_mode: u32,
     pub imposition_plan: Option<ImpositionPlan>,
@@ -1150,6 +1164,7 @@ impl StudioSession {
             dataset_records: Vec::new(),
             dataset_row: 0,
             xliff_target_lang: "fr-FR".into(),
+            book_notices: Vec::new(),
             book_manifest: None,
             imposition_sig: 8,
             imposition_mode: 2,
@@ -1525,6 +1540,7 @@ impl StudioSession {
         let mut snapshot =
             StudioSnapshot::capture(&mut self.state, self.history.current(), edited_spread);
         snapshot.label = Arc::from(message.as_str());
+        snapshot.book = self.book_manifest.clone();
         self.history.push(snapshot);
         self.status_message = message;
     }
@@ -2024,6 +2040,7 @@ impl StudioSession {
                     .position(|target| target.id == active.id)
             }
         });
+        self.book_manifest = snapshot.book.clone();
         let changed = snapshot.restore(&mut self.state);
         let preserve_layout = !composition_changed
             && current_spread == Some(current_index)
@@ -2101,6 +2118,7 @@ impl StudioSession {
     ) {
         self.document_generation += 1;
         self.state = publication.state;
+        self.book_notices = publication.book_notices;
         self.book_manifest = publication.book;
         self.next_id_seq = self.next_id_seq.max(publication.next_id);
         if let Some(fonts) = publication.fonts {
@@ -3883,11 +3901,16 @@ impl StudioSession {
             references: archive.references,
             chapters: metas,
         };
-        let assembled = assemble_book(&mut book, &map)?;
+        let mut conflicts = Vec::new();
+        let mut assembled = assemble_chapters(&mut book, &map, None, &mut conflicts)?;
+        book::insert_blanks(&mut assembled);
+        assembled.active_spread_index = 0;
         drop(map);
         let count = book.chapters.len();
         let mut publication = PreparedPublication::new(assembled);
-        publication.book = Some(book);
+        publication.book = Some(Arc::new(book));
+        publication.initial_snapshot.book = publication.book.clone();
+        publication.book_notices = conflicts;
         Ok((publication, count))
     }
 

@@ -6,15 +6,14 @@ use std::collections::{HashMap, HashSet};
 use std::io::{Cursor, Read};
 use zip::ZipArchive;
 
-use recto_core::model::defaults::{
-    default_master_spreads, default_paragraph_styles, initial_editorial_state,
-};
+use recto_core::model::defaults::{default_paragraph_styles, initial_editorial_state};
 use recto_core::model::types::{
     default_layers, page_preset_dimension, BezierNode, CanvasElement, GradientStop, ImageElement,
     Layer, MasterSpread, Page, PagePreset, Point, ProjectState, ShapeElement, Spread, StoryContent,
     StoryParagraph, StoryRun, TextElement, VectorPathElement,
 };
 use recto_core::story::story_text;
+use recto_layout::fonts::FontManager;
 
 use crate::indd::is_indd_buffer;
 
@@ -47,6 +46,10 @@ impl ElementIds {
         self.frames.insert(raw.to_owned(), id.clone());
         id
     }
+}
+
+fn precise(mm: f64) -> f64 {
+    (mm * 1e6).round() / 1e6
 }
 
 fn round1(v: f64) -> f64 {
@@ -382,6 +385,15 @@ fn is_dark_color(hex: &str) -> bool {
 }
 
 pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
+    parse_idml_package_with_fonts(bytes, None)
+}
+
+/// Use supplied faces for initial thread composition when the sender provides
+/// fonts separately from the IDML. Otherwise resolve system faces lazily.
+pub fn parse_idml_package_with_fonts(
+    bytes: &[u8],
+    supplied: Option<&FontManager>,
+) -> Result<ProjectState, String> {
     if is_indd_buffer(bytes) {
         return Err(
             "This is a native INDD file, not an IDML package. Export IDML from InDesign first."
@@ -604,10 +616,37 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     let mut story_order: Vec<String> = Vec::new();
     let mut spread_order: Vec<String> = Vec::new();
     let mut active_layer_attr: Option<String> = None;
+    let mut master_files = Vec::<String>::new();
+    let mut sections = HashMap::new();
+    let mut title = None;
 
     if let Some(dm_bytes) = files.get("designmap.xml") {
         if let Ok(dm_xml) = std::str::from_utf8(dm_bytes) {
             if let Ok(dm) = Document::parse(dm_xml) {
+                title = dm.root_element().attribute("Name").map(str::to_owned);
+                for node in dm.descendants().filter(|n| n.has_tag_name("Section")) {
+                    if let Some(page) = node.attribute("PageStart") {
+                        let numbering = match node.attribute("PageNumberStyle") {
+                            Some("LowerRoman") => "lower-roman",
+                            Some("UpperRoman") => "upper-roman",
+                            Some("LowerLetters") => "lower-alpha",
+                            Some("UpperLetters") => "upper-alpha",
+                            _ => "arabic",
+                        };
+                        sections.insert(
+                            page.to_owned(),
+                            recto_core::model::types::SectionSettings {
+                                title: node.attribute("Marker").unwrap_or_default().into(),
+                                prefix: node.attribute("SectionPrefix").unwrap_or_default().into(),
+                                start_number: node
+                                    .attribute("PageNumberStart")
+                                    .and_then(|s| s.parse().ok())
+                                    .unwrap_or(1),
+                                numbering: numbering.into(),
+                            },
+                        );
+                    }
+                }
                 active_layer_attr = dm
                     .root_element()
                     .attribute("ActiveLayer")
@@ -654,6 +693,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 for node in dm.descendants().filter(Node::is_element) {
                     if let Some(src) = node.attribute("src") {
                         match node.tag_name().name() {
+                            "MasterSpread" => master_files.push(src.into()),
                             "Spread" => spread_order.push(src.into()),
                             "Story" => story_order.push(src.into()),
                             _ => {}
@@ -677,7 +717,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
     // 3. Paragraph styles
     let mut parsed_styles = default_paragraph_styles();
-    let (style_refs, character_styles) = files
+    let (style_refs, character_styles, object_styles) = files
         .get("Resources/Styles.xml")
         .and_then(|b| std::str::from_utf8(b).ok())
         .and_then(|xml| Document::parse(xml).ok())
@@ -685,6 +725,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             (
                 styles::parse(&doc, &colors, &mut parsed_styles),
                 styles::parse_characters(&doc, &colors),
+                styles::objects(&doc, &colors),
             )
         })
         .unwrap_or_default();
@@ -767,6 +808,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             let first = paragraphs.is_empty();
             let before = paragraphs.len();
             let mut formatting = serde_json::Map::new();
+            styles::metrics(pr, &mut formatting);
             let para_size = styles::number(pr, "PointSize").filter(|v| *v > 0.);
             if let Some(pt) = para_size {
                 formatting.insert("fontSizePt".into(), pt.into());
@@ -961,13 +1003,16 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     }
 
     // 5. Spreads + MasterSpreads
-    let mut master_files: Vec<String> = files
-        .keys()
-        .filter(|k| k.starts_with("MasterSpreads/MasterSpread_") && k.ends_with(".xml"))
-        .cloned()
-        .collect();
-    master_files.sort();
+    if master_files.is_empty() {
+        master_files = files
+            .keys()
+            .filter(|k| k.starts_with("MasterSpreads/MasterSpread_") && k.ends_with(".xml"))
+            .cloned()
+            .collect();
+        master_files.sort();
+    }
     let mut ids = ElementIds::default();
+    let doc_count = spread_order.len();
     let mut ordered_files = spread_order;
     ordered_files.extend(master_files);
 
@@ -986,11 +1031,17 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         let Ok(doc) = Document::parse(xml) else {
             continue;
         };
-        let is_master = s_file.starts_with("MasterSpreads/");
+        let is_master = s_idx >= doc_count;
         let parsed_pages = parse_spread_pages(
             doc.root_element(),
             if is_master { 1 } else { global_page },
-            facing_pages,
+            facing_pages
+                || (is_master
+                    && doc
+                        .descendants()
+                        .filter(|n| n.has_tag_name("Page"))
+                        .nth(1)
+                        .is_some()),
             page_w_mm,
             page_h_mm,
         );
@@ -1008,7 +1059,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 id: p.id.clone(),
                 page_number: p.page_number,
                 side: p.side.clone(),
-                section: None,
+                section: if is_master {
+                    None
+                } else {
+                    sections.remove(&p.id)
+                },
             })
             .collect();
 
@@ -1020,8 +1075,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 .unwrap_or(&parsed_pages[0]);
             (
                 p,
-                round1((sx - p.spread_left) * PT_TO_MM),
-                round1(sy * PT_TO_MM),
+                precise((sx - p.spread_left) * PT_TO_MM),
+                precise(sy * PT_TO_MM),
             )
         };
 
@@ -1035,6 +1090,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         {
             let (sx, sy, w_pt, h_pt) = parse_element_bounds(tf);
             let (tpage, lx, ly) = find_target(sx, sy, w_pt);
+            let paint = styles::item(tf, &object_styles, &colors);
             if let Some(slot) = tf
                 .attribute("ParentStory")
                 .and_then(|id| table_stories.get_mut(id))
@@ -1054,11 +1110,14 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         .unwrap_or_else(|| format!("idml-table-{s_idx}-{tf_idx}")),
                 );
                 t.page_id = tpage.id.clone();
+                t.object_style_id = (!paint.id.is_empty()).then_some(paint.id);
+                t.opacity = paint.opacity.unwrap_or(1.);
                 t.layer_id = Some(
                     tf.attribute("ItemLayer")
                         .and_then(|l| layer_ids.get(l).cloned())
                         .unwrap_or_else(|| default_layer_id.clone()),
                 );
+                t.locked = tf.attribute("Locked") == Some("true");
                 t.nonprinting = tf.attribute("Nonprinting").map(|v| v == "true");
                 t.x = (sx - tpage.spread_left) * PT_TO_MM;
                 t.y = sy * PT_TO_MM;
@@ -1071,29 +1130,9 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             let story = tf
                 .attribute("ParentStory")
                 .and_then(|sid| stories_map.get(sid));
-            let bg = tf
-                .attribute("FillColor")
-                .map(|fc| {
-                    resolve_idml_color(
-                        Some(fc),
-                        tf.attribute("FillTint").and_then(|s| s.parse().ok()),
-                        &colors,
-                    )
-                })
+            let bg = paint
+                .background_color
                 .unwrap_or_else(|| "transparent".into());
-            let sw = tf
-                .attribute("StrokeWeight")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let sc = if sw > 0.0 {
-                resolve_idml_color(
-                    tf.attribute("StrokeColor"),
-                    tf.attribute("StrokeTint").and_then(|s| s.parse().ok()),
-                    &colors,
-                )
-            } else {
-                "transparent".into()
-            };
             let mut text_color = story
                 .and_then(|s| s.color.clone())
                 .unwrap_or_else(|| "#1a1a1a".into());
@@ -1107,10 +1146,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 Some(id) => ids.frame(id),
                 None => ids.unique(format!("idml-text-{s_idx}-{tf_idx}")),
             };
-            if !is_master {
-                if let Some(parent) = tf.attribute("ParentStory") {
-                    parents.insert(el_id.clone(), parent.to_owned());
-                }
+            if let Some(parent) = tf.attribute("ParentStory") {
+                parents.insert(el_id.clone(), parent.to_owned());
             }
             let next_frame_id = tf
                 .attribute("NextTextFrame")
@@ -1122,7 +1159,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 .map(|s| ids.frame(s));
 
             // Keep exactly one complete copy until every spread has been parsed.
-            let owner = story.filter(|_| is_master || prev_frame_id.is_none());
+            let owner = story.filter(|_| prev_frame_id.is_none());
             let cols = tf
                 .attribute("TextColumnCount")
                 .and_then(|s| s.parse::<u32>().ok())
@@ -1131,7 +1168,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             let gutter_mm = tf
                 .attribute("TextColumnGutter")
                 .and_then(|s| s.parse::<f64>().ok())
-                .map(|g| (g * PT_TO_MM).round())
+                .map(|g| precise(g * PT_TO_MM))
                 .unwrap_or(4.0);
             let layer_id = tf
                 .attribute("ItemLayer")
@@ -1143,8 +1180,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,
-                width: round1(w_pt * PT_TO_MM).max(5.0),
-                height: round1(h_pt * PT_TO_MM).max(5.0),
+                width: precise(w_pt * PT_TO_MM),
+                height: precise(h_pt * PT_TO_MM),
                 z_index: (10 + tf_idx) as i32,
                 locked: tf.attribute("Locked") == Some("true"),
                 layer_id: Some(layer_id),
@@ -1166,12 +1203,11 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 columns: cols,
                 column_gutter_mm: gutter_mm,
                 background_color: bg,
-                border_color: sc.clone(),
-                border_width_mm: if sc != "transparent" {
-                    round1(sw * PT_TO_MM)
-                } else {
-                    0.0
-                },
+                object_style_id: (!paint.id.is_empty()).then_some(paint.id),
+                opacity: paint.opacity.unwrap_or(1.),
+                padding_mm: paint.padding_mm.unwrap_or_default(),
+                border_color: paint.border_color.unwrap_or_else(|| "transparent".into()),
+                border_width_mm: paint.border_width_mm.unwrap_or_default(),
                 paragraph_style_id: story.and_then(|s| s.style_id.clone()),
                 next_frame_id,
                 prev_frame_id,
@@ -1179,26 +1215,20 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
             }));
         }
 
+        let native_line = |node: Node<'_, '_>| {
+            node.has_tag_name("GraphicLine")
+                && node
+                    .children()
+                    .any(|n| n.pi().is_some_and(|pi| pi.target == "recto-line"))
+        };
         for (r_idx, rect) in doc
             .descendants()
-            .filter(|n| n.is_element() && n.tag_name().name() == "Rectangle")
+            .filter(|n| n.has_tag_name("Rectangle") || native_line(*n))
             .enumerate()
         {
             let (sx, sy, w_pt, h_pt) = parse_element_bounds(rect);
             let (tpage, lx, ly) = find_target(sx, sy, w_pt);
-            let sw = rect
-                .attribute("StrokeWeight")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let sc = if sw > 0.0 {
-                resolve_idml_color(
-                    rect.attribute("StrokeColor"),
-                    rect.attribute("StrokeTint").and_then(|s| s.parse().ok()),
-                    &colors,
-                )
-            } else {
-                "transparent".into()
-            };
+            let paint = styles::item(rect, &object_styles, &colors);
             let is_img = rect.attribute("ContentType") == Some("GraphicType")
                 || rect
                     .descendants()
@@ -1239,39 +1269,23 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                         .filter(|name| !name.is_empty())
                         .map(str::to_owned)
                         .or(base_name),
+                    locked: rect.attribute("Locked") == Some("true"),
                     nonprinting: rect.attribute("Nonprinting").map(|v| v == "true"),
                     x: (sx - tpage.spread_left) * PT_TO_MM,
                     y: sy * PT_TO_MM,
                     width: w_pt * PT_TO_MM,
                     height: h_pt * PT_TO_MM,
-                    opacity: 1.0,
+                    opacity: paint.opacity.unwrap_or(1.),
+                    object_style_id: (!paint.id.is_empty()).then_some(paint.id),
                     z_index: (5 + r_idx) as i32,
                     layer_id: Some(layer_id),
                     src: img_src.into(),
                     fit_mode: "fill".into(),
-                    border_color: if sc == "transparent" {
-                        "#111111".into()
-                    } else {
-                        sc.clone()
-                    },
-                    border_width_mm: if sc != "transparent" {
-                        sw * PT_TO_MM
-                    } else {
-                        0.0
-                    },
+                    border_color: paint.border_color.unwrap_or_else(|| "#111111".into()),
+                    border_width_mm: paint.border_width_mm.unwrap_or_default(),
                     ..Default::default()
                 }));
             } else {
-                let fc = rect
-                    .attribute("FillColor")
-                    .map(|c| {
-                        resolve_idml_color(
-                            Some(c),
-                            rect.attribute("FillTint").and_then(|s| s.parse().ok()),
-                            &colors,
-                        )
-                    })
-                    .unwrap_or_else(|| "transparent".into());
                 elements.push(CanvasElement::from(ShapeElement {
                     id: ids.unique(
                         rect.attribute("Self")
@@ -1281,20 +1295,27 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                     page_id: tpage.id.clone(),
                     x: lx,
                     y: ly,
-                    width: round1(w_pt * PT_TO_MM).max(5.0),
-                    height: round1(h_pt * PT_TO_MM).max(5.0),
-                    opacity: 1.0,
+                    width: precise(w_pt * PT_TO_MM),
+                    height: precise(h_pt * PT_TO_MM),
+                    opacity: paint.opacity.unwrap_or(1.),
+                    object_style_id: (!paint.id.is_empty()).then_some(paint.id),
                     z_index: (4 + r_idx) as i32,
                     layer_id: Some(layer_id),
-                    shape_kind: "rectangle".into(),
-                    fill_color: fc,
-                    stroke_color: sc.clone(),
-                    stroke_width_mm: if sc != "transparent" {
-                        round1(sw * PT_TO_MM)
+                    shape_kind: if native_line(rect) {
+                        "line"
                     } else {
-                        0.0
-                    },
-                    stroke_dash: "solid".into(),
+                        "rectangle"
+                    }
+                    .into(),
+
+                    locked: rect.attribute("Locked") == Some("true"),
+                    nonprinting: rect.attribute("Nonprinting").map(|v| v == "true"),
+                    fill_color: paint
+                        .background_color
+                        .unwrap_or_else(|| "transparent".into()),
+                    stroke_color: paint.border_color.unwrap_or_else(|| "transparent".into()),
+                    stroke_width_mm: paint.border_width_mm.unwrap_or_default(),
+                    stroke_dash: paint.stroke_dash.unwrap_or_else(|| "solid".into()),
                     ..Default::default()
                 }));
             }
@@ -1307,29 +1328,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
         {
             let (sx, sy, w_pt, h_pt) = parse_element_bounds(oval);
             let (tpage, lx, ly) = find_target(sx, sy, w_pt);
-            let fc = oval
-                .attribute("FillColor")
-                .map(|c| {
-                    resolve_idml_color(
-                        Some(c),
-                        oval.attribute("FillTint").and_then(|s| s.parse().ok()),
-                        &colors,
-                    )
-                })
-                .unwrap_or_else(|| "transparent".into());
-            let sw = oval
-                .attribute("StrokeWeight")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let sc = if sw > 0.0 {
-                resolve_idml_color(
-                    oval.attribute("StrokeColor"),
-                    oval.attribute("StrokeTint").and_then(|s| s.parse().ok()),
-                    &colors,
-                )
-            } else {
-                "transparent".into()
-            };
+            let paint = styles::item(oval, &object_styles, &colors);
             elements.push(CanvasElement::from(ShapeElement {
                 id: ids.unique(
                     oval.attribute("Self")
@@ -1339,26 +1338,34 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 page_id: tpage.id.clone(),
                 x: lx,
                 y: ly,
-                width: round1(w_pt * PT_TO_MM).max(5.0),
-                height: round1(h_pt * PT_TO_MM).max(5.0),
-                opacity: 1.0,
+                width: precise(w_pt * PT_TO_MM),
+                height: precise(h_pt * PT_TO_MM),
+                opacity: paint.opacity.unwrap_or(1.),
+                object_style_id: (!paint.id.is_empty()).then_some(paint.id),
                 z_index: (4 + o_idx) as i32,
                 shape_kind: "ellipse".into(),
-                fill_color: fc,
-                stroke_color: sc.clone(),
-                stroke_width_mm: if sc != "transparent" {
-                    round1(sw * PT_TO_MM)
-                } else {
-                    0.0
-                },
-                stroke_dash: "solid".into(),
+                layer_id: oval
+                    .attribute("ItemLayer")
+                    .and_then(|l| layer_ids.get(l).cloned()),
+                locked: oval.attribute("Locked") == Some("true"),
+                nonprinting: oval.attribute("Nonprinting").map(|v| v == "true"),
+                fill_color: paint
+                    .background_color
+                    .unwrap_or_else(|| "transparent".into()),
+                stroke_color: paint.border_color.unwrap_or_else(|| "transparent".into()),
+                stroke_width_mm: paint.border_width_mm.unwrap_or_default(),
+                stroke_dash: paint.stroke_dash.unwrap_or_else(|| "solid".into()),
                 ..Default::default()
             }));
         }
 
         for (p_idx, item) in doc
             .descendants()
-            .filter(|n| n.is_element() && matches!(n.tag_name().name(), "Polygon" | "GraphicLine"))
+            .filter(|n| {
+                n.is_element()
+                    && matches!(n.tag_name().name(), "Polygon" | "GraphicLine")
+                    && !native_line(*n)
+            })
             .enumerate()
         {
             if item
@@ -1432,25 +1439,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 .collect();
             let closed = item.tag_name().name() == "Polygon"
                 && contour.attribute("PathOpen") != Some("true");
-            let fc = if closed {
-                resolve_idml_color(
-                    item.attribute("FillColor"),
-                    item.attribute("FillTint").and_then(|s| s.parse().ok()),
-                    &colors,
-                )
-            } else {
-                "transparent".into()
-            };
-            let sw = item
-                .attribute("StrokeWeight")
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let sc = resolve_idml_color(
-                item.attribute("StrokeColor"),
-                item.attribute("StrokeTint").and_then(|s| s.parse().ok()),
-                &colors,
-            );
-
+            let paint = styles::item(item, &object_styles, &colors);
             elements.push(CanvasElement::from(VectorPathElement {
                 id: ids.unique(
                     item.attribute("Self")
@@ -1462,20 +1451,45 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
                 y: ly,
                 width: w_pt * PT_TO_MM,
                 height: h_pt * PT_TO_MM,
-                opacity: 1.0,
+                opacity: paint.opacity.unwrap_or(1.),
+                object_style_id: (!paint.id.is_empty()).then_some(paint.id),
                 z_index: (4 + p_idx) as i32,
+                layer_id: item
+                    .attribute("ItemLayer")
+                    .and_then(|l| layer_ids.get(l).cloned()),
+                locked: item.attribute("Locked") == Some("true"),
+                nonprinting: item.attribute("Nonprinting").map(|v| v == "true"),
                 nodes,
                 closed,
-                fill_color: fc,
-                stroke_color: sc,
-                stroke_width_mm: (sw * PT_TO_MM).max(0.0),
-                stroke_dash: "solid".into(),
+                fill_color: paint
+                    .background_color
+                    .unwrap_or_else(|| "transparent".into()),
+                stroke_color: paint.border_color.unwrap_or_else(|| "transparent".into()),
+                stroke_width_mm: paint.border_width_mm.unwrap_or_default(),
+                stroke_dash: paint.stroke_dash.unwrap_or_else(|| "solid".into()),
                 stroke_cap: "butt".into(),
                 stroke_join: "miter".into(),
                 ..Default::default()
             }));
         }
 
+        // Parsing is grouped by type. Restore XML item order before assigning stacking order.
+        let order: HashMap<_, _> = doc
+            .descendants()
+            .enumerate()
+            .filter_map(|(i, n)| n.attribute("Self").map(|id| (id, i)))
+            .collect();
+        elements.sort_by_key(|e| order.get(e.id()).copied().unwrap_or(usize::MAX));
+        for (index, element) in elements.iter_mut().enumerate() {
+            let z = match element {
+                CanvasElement::Text(t) => &mut t.z_index,
+                CanvasElement::Shape(t) => &mut t.z_index,
+                CanvasElement::Image(t) => &mut t.z_index,
+                CanvasElement::Table(t) => &mut t.z_index,
+                CanvasElement::Path(t) => &mut t.z_index,
+            };
+            *z = index as i32 + 1;
+        }
         let spread_node = doc
             .descendants()
             .find(|n| {
@@ -1487,7 +1501,13 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
 
         let applied_master = spread_node
             .attribute("AppliedMaster")
-            .filter(|&id| id != "n" && id != "kInvalidRef")
+            .or_else(|| {
+                spread_node
+                    .children()
+                    .find(|n| n.has_tag_name("Page"))
+                    .and_then(|n| n.attribute("AppliedMaster"))
+            })
+            .filter(|&id| !matches!(id, "n" | "kInvalidRef" | "None" | "$ID/[None]" | ""))
             .map(str::to_string);
 
         if is_master {
@@ -1534,7 +1554,7 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     }
 
     let mut project = initial_editorial_state();
-    project.settings.title = "Imported InDesign Project".into();
+    project.settings.title = title.unwrap_or_else(|| "Imported InDesign Project".into());
     project.settings.preset = [
         PagePreset::A4,
         PagePreset::UsLetter,
@@ -1576,11 +1596,8 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.spreads = spreads;
     project.paragraph_styles = parsed_styles;
     project.character_styles = Some(character_styles);
-    project.master_spreads = if master_spreads.is_empty() {
-        default_master_spreads()
-    } else {
-        master_spreads
-    };
+    project.master_spreads = master_spreads;
+    project.object_styles = Some(object_styles);
     project.active_layer_id = active_layer_attr
         .and_then(|a| layer_ids.get(&a).cloned())
         .unwrap_or_else(|| layers[0].id.clone());
@@ -1589,18 +1606,25 @@ pub fn parse_idml_package(bytes: &[u8]) -> Result<ProjectState, String> {
     project.selected_element_id = None;
     project.selected_element_ids.clear();
 
-    distribute_threads(&mut project, &parents)?;
+    distribute_threads(&mut project, &parents, supplied)?;
     Ok(project)
 }
 
 fn distribute_threads(
     project: &mut ProjectState,
     parents: &HashMap<String, String>,
+    supplied: Option<&FontManager>,
 ) -> Result<(), String> {
-    use recto_layout::{fonts::FontManager, story_layout::StoryParagraphIndex};
+    use recto_layout::story_layout::StoryParagraphIndex;
     let mut slices = HashMap::new();
     let mut fonts = None;
-    for chain in recto_core::story::text_threads(&project.spreads)? {
+    let parent_threads = recto_core::story::element_threads(
+        project.master_spreads.iter().flat_map(|m| &m.elements),
+    )?;
+    for chain in recto_core::story::text_threads(&project.spreads)?
+        .into_iter()
+        .chain(parent_threads)
+    {
         if chain.len() == 1 {
             continue;
         }
@@ -1627,7 +1651,7 @@ fn distribute_threads(
             &chain,
             &project.paragraph_styles,
             project.character_styles.as_deref().unwrap_or_default(),
-            fonts.get_or_insert_with(FontManager::with_system_fonts),
+            supplied.unwrap_or_else(|| fonts.get_or_insert_with(FontManager::with_system_fonts)),
             Some(&project.settings.baseline_grid),
         );
         for (frame, range) in chain.into_iter().zip(plan.ranges) {
@@ -1641,8 +1665,18 @@ fn distribute_threads(
     if slices.is_empty() {
         return Ok(());
     }
-    for spread in &mut project.spreads {
-        for element in &mut spread.elements {
+    for items in project
+        .spreads
+        .iter_mut()
+        .map(|s| s.elements.as_mut_slice())
+        .chain(
+            project
+                .master_spreads
+                .iter_mut()
+                .map(|m| m.elements.as_mut_slice()),
+        )
+    {
+        for element in items {
             let CanvasElement::Text(frame) = element else {
                 continue;
             };

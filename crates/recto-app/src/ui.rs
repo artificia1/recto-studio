@@ -1,3 +1,6 @@
+use crate::collaboration::Revision;
+#[cfg(test)]
+mod collaboration_tests;
 mod find;
 mod fonts;
 mod footer;
@@ -9,6 +12,7 @@ mod links;
 mod navigation;
 mod new_publication;
 mod overview;
+mod preflight;
 mod unsaved;
 
 use egui::{
@@ -509,12 +513,15 @@ pub struct StudioApp {
     collaboration_address: String,
     collaboration_code: String,
     collaboration_status: String,
-    collaboration_revision: u64,
+    collaboration_revision: Option<Revision>,
+    collaboration_serial: u64,
+    collaboration_protected_document: Option<u64>,
     collaboration_document: u64,
-    collaboration_accept: Option<(u64, u64, crate::studio::StudioSnapshot)>,
+    collaboration_accept: Option<(u64, Revision, crate::studio::StudioSnapshot)>,
     collaboration_joining: bool,
     collaboration_trusted: bool,
-    collaboration_pending: Option<(u64, u64, PreparedPublication, bool)>,
+    collaboration_pending: Option<(Revision, u64, PreparedPublication, bool)>,
+    checks: preflight::Checklist,
     preflight_frame_filter: Option<(u64, usize, String)>,
     reveal_frame: Option<(u64, usize, String)>,
     reveal_overview_spread: bool,
@@ -523,6 +530,7 @@ pub struct StudioApp {
     title_edited: bool,
     discard_for_new: bool,
     unsaved: Option<unsaved::Prompt>,
+    discard_close: Option<crate::studio::links::Key>,
     project_load: Option<ProjectLoad>,
     text_fit: Option<PendingTextFit>,
     font_import: Option<PendingFontImport>,
@@ -539,6 +547,8 @@ pub struct StudioApp {
     overview_previews: OverviewPreviews,
     properties_target: Option<egui::Id>,
     pages_position: Option<(u64, usize)>,
+    chapter_scan: Option<navigation::ChapterScan>,
+    book_refresh: Option<crate::studio::book::Refresh>,
     outline: navigation::Outline,
     #[cfg(any(target_os = "windows", test))]
     frame_timings: Vec<(&'static str, std::time::Duration)>,
@@ -591,12 +601,15 @@ impl StudioApp {
             collaboration_address: "127.0.0.1:45782".into(),
             collaboration_code: String::new(),
             collaboration_status: "Disconnected".into(),
-            collaboration_revision: 0,
+            collaboration_revision: None,
+            collaboration_serial: 0,
+            collaboration_protected_document: None,
             collaboration_document: 0,
             collaboration_accept: None,
             collaboration_joining: false,
             collaboration_trusted: false,
             collaboration_pending: None,
+            checks: Default::default(),
             preflight_frame_filter: None,
             reveal_frame: None,
             reveal_overview_spread: false,
@@ -605,6 +618,7 @@ impl StudioApp {
             title_edited: false,
             discard_for_new: false,
             unsaved: None,
+            discard_close: None,
             project_load: None,
             text_fit: None,
             font_import: None,
@@ -621,6 +635,8 @@ impl StudioApp {
             overview_previews: OverviewPreviews::default(),
             properties_target: None,
             pages_position: None,
+            chapter_scan: None,
+            book_refresh: None,
             outline: navigation::Outline::default(),
             #[cfg(any(target_os = "windows", test))]
             frame_timings: Vec::new(),
@@ -1192,92 +1208,6 @@ impl StudioApp {
                     }
                 });
             });
-    }
-
-    fn ui_preflight_tab(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Preflight");
-        if self
-            .preflight_frame_filter
-            .as_ref()
-            .is_some_and(|(document, spread, _)| {
-                *document != self.session.document_generation
-                    || *spread != self.session.state.active_spread_index
-            })
-        {
-            self.preflight_frame_filter = None;
-        }
-        if self.preflight_frame_filter.is_some() {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Selected frame");
-                if ui.button("Show all findings").clicked() {
-                    self.preflight_frame_filter = None;
-                }
-            });
-        }
-        let filtered;
-        let issues = self.session.preflight_issues();
-        let focused_issues = if let Some((_, _, id)) = &self.preflight_frame_filter {
-            filtered = self
-                .session
-                .selected_spread_preflight()
-                .iter()
-                .filter(|issue| issue.element_id.as_deref() == Some(id))
-                .collect::<Vec<_>>();
-            Some(filtered.as_slice())
-        } else {
-            None
-        };
-        let rows = focused_issues.map_or(issues.len(), |items| items.len());
-        if rows == 0 {
-            ui.label("No issues found.");
-            return;
-        }
-        ui.weak(format!("{rows} findings"));
-        ui.add_space(6.0);
-        let mut open = None;
-        let row_height = 43.0;
-        egui::ScrollArea::vertical()
-            .id_salt(("preflight_findings", &self.preflight_frame_filter))
-            .max_height(ui.available_height().min(ui.clip_rect().height()))
-            .show_rows(ui, row_height, rows, |ui, rows| {
-                for row in rows {
-                    let issue = focused_issues.map_or_else(|| &issues[row], |items| items[row]);
-                    let severity = if issue.severity == "error" {
-                        "Error"
-                    } else {
-                        "Warning"
-                    };
-                    let label = format!(
-                        "{severity} · {}",
-                        issue.code.replace('_', " ").to_ascii_lowercase()
-                    );
-                    let location = issue.page_number.map_or_else(
-                        || format!("Spread {}", issue.spread_index + 1),
-                        |page| format!("Page {page}"),
-                    );
-                    let button = egui::Button::new(egui::RichText::new(label).strong()).truncate();
-                    ui.vertical(|ui| {
-                        ui.set_min_height(row_height);
-                        ui.horizontal(|ui| {
-                            ui.weak(location);
-                            let go = ui.add(button).on_hover_text(&issue.message).clicked();
-                            if go {
-                                open = Some((issue.spread_index, issue.element_id.clone()));
-                            }
-                        });
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(&issue.message).size(11.0))
-                                .truncate(),
-                        )
-                        .on_hover_text(&issue.message);
-                    })
-                    .response
-                    .on_hover_text(&issue.message);
-                }
-            });
-        if let Some((spread, element)) = open {
-            self.reveal_on_canvas(spread, element);
-        }
     }
 
     fn render_properties_inspector(
@@ -2892,7 +2822,9 @@ impl StudioApp {
 
     fn ui_collaboration(&mut self, ui: &mut egui::Ui) {
         ui.heading("Live collaboration");
-        ui.weak("Work on the same publication with another editor.");
+        ui.strong("Encrypted LAN · RECTO-LIVE-3");
+        ui.weak("Noise NNpsk0 protects edits from eavesdropping and tampering by people without the key. Anyone with the key can join. There is no individual identity check.");
+        ui.weak("Use matching builds on a trusted LAN. Reconnect manually after a disconnect.");
         ui.add_space(8.0);
         let connected = self.collaboration.is_some();
         Frame::new()
@@ -2921,43 +2853,49 @@ impl StudioApp {
                 }
             });
         ui.add_space(7.0);
-        ui.add_enabled_ui(!connected, |ui| {
+        if !connected {
             ui.label("Local network address");
-            ui.add(egui::TextEdit::singleline(&mut self.collaboration_address).desired_width(f32::INFINITY));
-            ui.weak("Host: enter your computer's private IPv4 address and port. Join: enter the host's address and invitation code.");
-            ui.label("Invitation code");
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.collaboration_code)
-                    .password(true).desired_width((ui.available_width() - 78.0).max(60.0)));
-                if ui.button("Generate").clicked() {
-                    match crate::collaboration::random_id() {
-                        Ok(code) => self.collaboration_code = code,
-                        Err(error) => self.collaboration_status = error,
-                    }
-                }
-            });
-            ui.weak("Direct LAN connection for two trusted editors. Traffic is unencrypted. Use a private network or encrypted VPN.");
-            ui.checkbox(&mut self.collaboration_trusted, "I trust this network and editor");
+            ui.add(
+                egui::TextEdit::singleline(&mut self.collaboration_address)
+                    .desired_width(f32::INFINITY),
+            );
+            ui.weak("Host on your private IPv4 address and port. Hosting creates a fresh key. Share it privately with one editor.");
+            ui.label("Join with the host’s address and key");
+            egui::TextEdit::singleline(&mut self.collaboration_code)
+                .hint_text("64 hexadecimal characters")
+                .password(true)
+                .desired_width(f32::INFINITY)
+                .show(ui)
+                .state
+                .clear_undoer();
+            ui.checkbox(
+                &mut self.collaboration_trusted,
+                "I trust this network and editor",
+            );
             ui.add_enabled_ui(self.collaboration_trusted, |ui| {
                 ui.horizontal(|ui| {
                     if ui.button("Host publication").clicked() {
                         self.start_collaboration(ui.ctx(), false);
                     }
-                    if ui.button("Join").on_hover_text("Open a shared copy in this editor").clicked() {
-                        if self.session.dirty {
-                            self.collaboration_status = "Save the current publication before joining.".into();
-                        } else {
-                            self.start_collaboration(ui.ctx(), true);
-                        }
+                    if ui
+                        .button("Join")
+                        .on_hover_text("Open a shared copy in this editor")
+                        .clicked()
+                    {
+                        self.start_collaboration(ui.ctx(), true);
                     }
                 });
             });
-        });
-        if !self.collaboration_code.is_empty() && ui.button("Copy invitation code").clicked() {
-            ui.ctx().copy_text(self.collaboration_code.clone());
+        } else if !self.collaboration_code.is_empty() {
+            ui.label(&self.collaboration_address);
+            if ui.button("Copy invitation key").clicked() {
+                ui.ctx().copy_text(self.collaboration_code.clone());
+            }
+            ui.weak("Send the 64-character hex key privately, then clear your clipboard history.");
         }
         ui.add_space(8.0);
         Self::property_group(ui, "Offline exchange", false, |ui| {
+            ui.weak("Offline snapshots are unencrypted. Keep them private.");
             if ui.button("Export CRDT snapshot").clicked() {
                 match self.session.collaboration_snapshot() {
                     Ok(bytes) if bytes.len() <= 1024 * 1024 => {
@@ -2980,38 +2918,61 @@ impl StudioApp {
     }
 
     fn start_collaboration(&mut self, ctx: &egui::Context, joining: bool) {
-        use crate::collaboration::{random_id, trusted_address, LiveSession, SessionMode};
+        use crate::collaboration::{
+            editor_id, invitation, parse_invitation, trusted_address, LiveSession, SessionMode,
+        };
         let result = (|| {
+            if !self.collaboration_trusted || self.collaboration.is_some() {
+                return Err("Disconnect and confirm you trust the network and editor.".into());
+            }
+            if self.unsaved.is_some()
+                || self.project_load.is_some()
+                || self.project_save.is_some()
+                || !self.settle_edits()
+            {
+                return Err("Finish the current edit or file operation before sharing.".into());
+            }
+            if joining && self.session.dirty {
+                return Err(
+                    "Save the current publication before joining. Local changes kept.".into(),
+                );
+            }
             let address = trusted_address(&self.collaboration_address)?;
-            if self.collaboration_code.is_empty() && !joining {
-                self.collaboration_code = random_id()?;
+            if !joining {
+                self.collaboration_code = invitation()?;
             }
-            let token = self.collaboration_code.trim().to_owned();
-            if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-                return Err("Enter a 32-character invitation code.".into());
-            }
-            let id = random_id()?;
+            let key = parse_invitation(&self.collaboration_code)?;
+            let id = editor_id()?;
             let snapshot = self.session.snapshot_for_editor_save();
             let mode = if joining {
-                SessionMode::Join { address, token }
+                SessionMode::Join {
+                    address,
+                    key,
+                    protect_local: self.collaboration_protected_document
+                        == Some(self.session.document_generation),
+                }
             } else {
                 SessionMode::Host {
                     address,
-                    token,
+                    key,
                     snapshot: snapshot.clone(),
                 }
             };
             let live = LiveSession::start(
                 mode,
                 snapshot,
-                self.session.canvas_revision,
+                self.session.document_revision(),
                 self.session.fonts.clone(),
                 self.session.system_fonts.clone(),
                 ctx.clone(),
             )?;
+            if joining {
+                self.collaboration_code.clear();
+            }
             self.session.collaboration_id_prefix = Some(id);
             self.collaboration = Some(live);
-            self.collaboration_revision = self.session.canvas_revision;
+            self.collaboration_revision = Some(self.session.document_revision());
+            self.collaboration_serial = 0;
             self.collaboration_document = self.session.document_generation;
             self.collaboration_accept = None;
             self.collaboration_pending = None;
@@ -3025,17 +2986,29 @@ impl StudioApp {
             Ok::<(), String>(())
         })();
         if let Err(error) = result {
+            if !joining && self.collaboration.is_none() {
+                self.collaboration_code.clear();
+            }
             self.collaboration_status = error;
         }
     }
 
     fn disconnect_collaboration(&mut self, status: &str) {
+        self.collaboration_code.clear();
         self.collaboration = None;
         self.collaboration_pending = None;
         self.collaboration_accept = None;
         self.collaboration_joining = false;
         self.session.collaboration_id_prefix = None;
         self.collaboration_status = status.to_owned();
+    }
+
+    fn collaboration_failed(&mut self, reason: &str) {
+        let status = format!(
+            "Disconnected. {reason} Local edits kept. Save a copy before reconnecting manually."
+        );
+        self.disconnect_collaboration(&status);
+        self.session.status_message = status;
     }
 
     fn update_collaboration(&mut self, ctx: &egui::Context) {
@@ -3047,62 +3020,78 @@ impl StudioApp {
             self.disconnect_collaboration("Disconnected when the publication changed.");
             return;
         }
-        while let Some(event) = self
-            .collaboration
-            .as_ref()
-            .and_then(|live| live.events.try_recv().ok())
-        {
-            match event {
-                Event::Listening => self.collaboration_status = "Waiting for an editor…".into(),
-                Event::Connected => self.collaboration_status = "Connected · 2 editors".into(),
-                Event::Publication {
-                    revision,
-                    serial,
-                    publication,
-                    joining,
-                } => {
-                    self.collaboration_pending = Some((revision, serial, publication, joining));
-                }
-                Event::Error(error) => {
-                    self.disconnect_collaboration(&error);
+        while let Some(live) = &self.collaboration {
+            use std::sync::mpsc::TryRecvError;
+            match live.events.try_recv() {
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.collaboration_failed("The session worker stopped.");
                     return;
                 }
+                Ok(event) => match event {
+                    Event::Listening => self.collaboration_status = "Waiting for an editor…".into(),
+                    Event::Connected => {
+                        self.collaboration_code.clear();
+                        if !self.collaboration_joining {
+                            self.collaboration_protected_document =
+                                Some(self.collaboration_document);
+                        }
+                        self.collaboration_status = "Connected · 2 editors".into();
+                    }
+                    Event::Publication {
+                        revision,
+                        serial,
+                        publication,
+                        joining,
+                    } => {
+                        if serial <= self.collaboration_serial
+                            || joining != self.collaboration_joining
+                        {
+                            self.collaboration_failed("Stale publication received.");
+                            return;
+                        }
+                        self.collaboration_serial = serial;
+                        self.collaboration_pending = Some((revision, serial, publication, joining));
+                    }
+                    Event::Error(error) => {
+                        self.collaboration_failed(&error);
+                        return;
+                    }
+                },
             }
         }
-        if self.drag_move.is_some()
-            || self.drag_resize.is_some()
-            || self.pending_control_edit.is_some()
-            || self.canvas_text_edit.is_some()
-            || self.linked_edit.is_some()
-            || self.title_edited
+        if self.edit_in_progress()
             || self.project_load.is_some()
+            || self.project_save.is_some()
+            || self.unsaved.is_some()
         {
             return;
         }
-        if self.collaboration_joining && self.session.canvas_revision != self.collaboration_revision
+        if self.collaboration_joining
+            && (self.session.dirty
+                || Some(self.session.document_revision()) != self.collaboration_revision)
         {
-            self.disconnect_collaboration(
-                "Join canceled because the local publication was edited.",
-            );
+            self.collaboration_failed("Join canceled because the local publication was edited.");
             return;
         }
         if let Some((revision, serial, publication, joining)) = self.collaboration_pending.take() {
-            if revision == self.session.canvas_revision {
+            if revision == self.session.document_revision() {
                 self.session.apply_shared_publication(publication, joining);
                 self.collaboration_document = self.session.document_generation;
+                self.collaboration_protected_document = Some(self.collaboration_document);
                 self.collaboration_accept = Some((
                     serial,
-                    self.session.canvas_revision,
+                    self.session.document_revision(),
                     self.session.snapshot_for_editor_save(),
                 ));
                 self.collaboration_joining = false;
             } else {
                 // Publish the current committed state first. The worker merges
                 // against the replica that this editor actually observed.
-                self.collaboration_revision = 0;
+                self.collaboration_revision = None;
             }
         }
-        if self.collaboration_revision != self.session.canvas_revision
+        if self.collaboration_revision != Some(self.session.document_revision())
             || self.collaboration_accept.is_some()
         {
             let (accepted, revision, snapshot) =
@@ -3111,7 +3100,7 @@ impl StudioApp {
                 } else {
                     (
                         None,
-                        self.session.canvas_revision,
+                        self.session.document_revision(),
                         self.session.snapshot_for_editor_save(),
                     )
                 };
@@ -3122,14 +3111,14 @@ impl StudioApp {
             };
             match self.collaboration.as_ref().unwrap().publish(command) {
                 Ok(true) => {
-                    self.collaboration_revision = revision;
+                    self.collaboration_revision = Some(revision);
                     self.collaboration_accept = None;
-                    if revision != self.session.canvas_revision {
+                    if revision != self.session.document_revision() {
                         ctx.request_repaint();
                     }
                 }
                 Ok(false) => ctx.request_repaint_after(std::time::Duration::from_millis(30)),
-                Err(error) => self.disconnect_collaboration(&error),
+                Err(error) => self.collaboration_failed(&error),
             }
         }
     }
@@ -4014,6 +4003,8 @@ impl StudioApp {
             })
         });
         self.session.select_single(selected);
+        self.outline.selected = None;
+        self.outline.page_target = None;
         self.reveal_frame = element.map(|id| (self.session.document_generation, spread, id));
     }
 
@@ -4345,7 +4336,7 @@ impl StudioApp {
                     }
                 }
 
-                let spread = self.session.active_spread().expect("active spread");
+                let spread = &self.session.state.spreads[self.session.state.active_spread_index];
                 let (geom, px_per_mm, mut origin) = spread_transform(
                     rect,
                     &self.session.state,
@@ -4353,6 +4344,23 @@ impl StudioApp {
                     self.session.zoom,
                     self.session.pan_px,
                 );
+                if let Some((key, index, id)) = self.outline.page_target.take() {
+                    if key == self.session.link_key()
+                        && index == self.session.state.active_spread_index
+                    {
+                        let x = page_offset_mm(spread, page_width_mm, &id) + page_width_mm * 0.5;
+                        let y = self.session.state.settings.height_mm * 0.5;
+                        let center = origin
+                            + Vec2::new(
+                                (geom.pasteboard_margin_mm + x) as f32,
+                                (geom.pasteboard_margin_mm + y) as f32,
+                            ) * px_per_mm;
+                        let delta = content_rect.center() - center;
+                        self.session.pan_px[0] += delta.x;
+                        self.session.pan_px[1] += delta.y;
+                        origin += delta;
+                    }
+                }
                 if let Some((document, index, id)) = self.reveal_frame.take() {
                     if document == self.session.document_generation
                         && index == self.session.state.active_spread_index
@@ -4811,6 +4819,7 @@ impl StudioApp {
                     },
                 );
 
+                self.paint_outline(&painter.with_clip_rect(content_rect), &mm_to_pos, px_per_mm);
                 self.paint_search(&painter.with_clip_rect(content_rect), &mm_to_pos, px_per_mm);
                 self.render_canvas_text_edit(ui, &mm_to_pos, px_per_mm);
 
@@ -5310,6 +5319,10 @@ impl StudioApp {
         let destination = path.clone();
         let redraw = ctx.clone();
         let export_label = export.as_ref().map(PublicationExport::label);
+        if let Some(label) = export_label {
+            self.checks
+                .output(self.session.link_key(), label, "Pending");
+        }
         let export = export.map(|options| (options, self.session.fonts.snapshot()));
         match std::thread::Builder::new()
             .name("recto-document-writer".into())
@@ -5345,6 +5358,9 @@ impl StudioApp {
                 });
             }
             Err(error) => {
+                if let Some(label) = export_label {
+                    self.checks.output(self.session.link_key(), label, "Failed");
+                }
                 self.session.status_message = format!("Unable to start document writer: {error}")
             }
         }
@@ -5362,6 +5378,20 @@ impl StudioApp {
             }
         };
         let save = self.project_save.take().expect("checked pending save");
+        if let Some(label) = save.export_label {
+            let key = (save.document, save.revision);
+            if self.session.link_key() == key {
+                self.checks.output(
+                    key,
+                    label,
+                    if result.is_ok() {
+                        "File created"
+                    } else {
+                        "Failed"
+                    },
+                );
+            }
+        }
         match result {
             Ok(WriteOutcome::Exported(message)) => {
                 self.session.status_message = message;
@@ -5576,16 +5606,22 @@ impl StudioApp {
         };
         #[cfg(not(any(target_os = "windows", test)))]
         let log_section = |_: &str| {};
-        if ctx.input(|input| input.viewport().close_requested()) && self.defer_close_for_save() {
+        if ctx.input(|input| input.viewport().close_requested()) {
+            if !self.defer_close_for_save() {
+                // An accepted close must not process queued edits or worker results.
+                return;
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.finish_project_save(&ctx);
+        self.finish_link_scan();
         self.finish_linked_edit();
         self.finish_search(&ctx);
         self.finish_project_load();
         self.finish_text_fit();
         self.finish_font_import();
         self.update_collaboration(&ctx);
+        self.finish_chapter_scan();
         log_section("worker results");
         self.sync_theme_and_fonts(&ctx);
         log_section("theme and font sync");

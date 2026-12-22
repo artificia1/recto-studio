@@ -19,21 +19,17 @@ jobs:
       - name: Install Linux graphics dev packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libgl1-mesa-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libgl1-mesa-dev squashfs-tools
       - name: Verify and build pure-Rust binaries
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets -- -D warnings
           cargo test --workspace --locked
           cargo build --release -p recto-app -p recto-cli --locked
-      - name: Package Linux tarball
-        run: |
-          mkdir -p release-artifacts/Recto-Studio-Linux-x64
-          cp target/release/recto-app release-artifacts/Recto-Studio-Linux-x64/recto-app
-          cp target/release/recto release-artifacts/Recto-Studio-Linux-x64/recto
-          cp LICENSE release-artifacts/Recto-Studio-Linux-x64/
-          tar -C release-artifacts -czf release-artifacts/Recto-Studio-Linux-x64.tar.gz Recto-Studio-Linux-x64
+      - name: Package Linux desktop, AppImage and portable archive
+        run: bash scripts/package-linux.sh
       - uses: actions/upload-artifact@v4
         with:
           name: recto-linux-x64
-          path: release-artifacts/*.tar.gz
+          if-no-files-found: error
+          path: release-artifacts/*

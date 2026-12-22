@@ -53,16 +53,13 @@ pub fn validate_project_value(
         })?;
 
     // Check title, widthMm, heightMm
-    let title = settings_val
+    settings_val
         .get("title")
         .and_then(Value::as_str)
         .ok_or_else(|| ProjectValidationError {
             path: "Project.settings.title".into(),
             problem: "expected text".into(),
         })?;
-    if title.is_empty() {
-        // empty title allowed if text
-    }
 
     let width_mm = settings_val
         .get("widthMm")

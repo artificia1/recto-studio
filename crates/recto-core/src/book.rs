@@ -196,10 +196,23 @@ pub fn calculate_cover_spine_metrics(config: &CoverSpineConfig) -> CoverSpineMet
     }
 }
 
+mod merge;
+
 /// Assembles multiple chapter snapshots into one continuous publication book with rectified page numbers and synced master styles.
 pub fn assemble_book(
     book: &mut RectoBook,
     chapters: &HashMap<String, ProjectState>,
+) -> Result<ProjectState, String> {
+    assemble_chapters(book, chapters, None, &mut Vec::new())
+}
+
+/// During refresh, reserve every retained chapter's identities first. In particular
+/// a newly inserted frame in chapter one cannot rename anything in chapter two.
+pub fn assemble_chapters(
+    book: &mut RectoBook,
+    chapters: &HashMap<String, ProjectState>,
+    refresh: Option<(&ProjectState, &str)>,
+    conflicts: &mut Vec<String>,
 ) -> Result<ProjectState, String> {
     if book.chapters.is_empty() {
         return Err("A book requires at least one chapter.".into());
@@ -208,7 +221,8 @@ pub fn assemble_book(
         .get(&book.style_source_chapter_id)
         .or_else(|| chapters.get(&book.chapters[0].id))
         .ok_or("Missing style source chapter.")?;
-    let mut assembled = style_src.clone();
+    let mut assembled = refresh.map_or(style_src, |(base, _)| base).clone();
+    assembled.cross_references = None;
     assembled.settings.title = book.title.clone();
     assembled.spreads.clear();
 
@@ -216,6 +230,32 @@ pub fn assemble_book(
     let mut page_ids = HashSet::new();
     let mut spread_ids = HashSet::new();
     let mut story_ids = HashSet::new();
+    let mut paragraph_ids = HashSet::new();
+    let mut reference_ids = HashSet::new();
+    if let Some((_, target)) = refresh {
+        for chapter in book.chapters.iter().filter(|c| c.id != target) {
+            let id = &chapter.id;
+            let state = chapters
+                .get(id)
+                .ok_or_else(|| format!("Missing chapter snapshot {id}"))?;
+            for sp in &state.spreads {
+                spread_ids.insert(sp.id.clone());
+                page_ids.extend(sp.pages.iter().map(|p| p.id.clone()));
+                for element in &sp.elements {
+                    frame_ids.insert(element.id().to_owned());
+                    if let Some(story) = story_id(element) {
+                        story_ids.insert(story.to_owned());
+                    }
+                    paragraph_ids.extend(paragraphs(element).map(str::to_owned));
+                }
+            }
+            for r in state.cross_references.iter().flatten() {
+                if !reference_ids.insert(r.id.clone()) {
+                    return Err(format!("Duplicate reference in chapter {id}"));
+                }
+            }
+        }
+    }
     let mut page_num = 1u32;
     for chapter in &mut book.chapters {
         let ch_state = chapters
@@ -230,30 +270,57 @@ pub fn assemble_book(
         // forward into a later spread, including one copied from a template.
         let mut ids = ChapterIds::default();
         let mut local = HashSet::new();
-        let mut stories = HashSet::new();
-        for spread in &ch_state.spreads {
-            for element in &spread.elements {
-                if !local.insert(element.id()) {
-                    return Err(format!(
-                        "Ambiguous frame ID in chapter {}: {}",
-                        chapter.id,
-                        element.id()
-                    ));
-                }
-                if let Some(new) = unique_id(&mut frame_ids, element.id(), &chapter.id) {
-                    ids.frames.insert(element.id().to_owned(), new);
-                }
-                let story = match element {
-                    CanvasElement::Text(t) => t.story_id.as_deref(),
-                    CanvasElement::Table(t) => t.table_story_id.as_deref(),
-                    _ => None,
-                };
-                if let Some(id) = story.filter(|id| stories.insert(*id)) {
-                    if let Some(new) = unique_id(&mut story_ids, id, &chapter.id) {
-                        ids.stories.insert(id.to_owned(), new);
+        let retained = refresh.is_some_and(|(_, target)| target != chapter.id);
+        if !retained {
+            if refresh.is_some() || !std::ptr::eq(ch_state, style_src) {
+                ids.merge_metadata(&mut assembled, ch_state, &chapter.id, conflicts)?;
+            }
+            let mut stories = HashSet::new();
+            let mut paragraphs_seen = HashSet::new();
+            for spread in &ch_state.spreads {
+                for element in &spread.elements {
+                    if !local.insert(element.id()) {
+                        return Err(format!(
+                            "Ambiguous frame ID in chapter {}: {}",
+                            chapter.id,
+                            element.id()
+                        ));
+                    }
+                    if let Some(new) = unique_id(&mut frame_ids, element.id(), &chapter.id) {
+                        ids.frames.insert(element.id().into(), new);
+                    }
+                    if let Some(id) = story_id(element).filter(|id| stories.insert(*id)) {
+                        if let Some(new) = unique_id(&mut story_ids, id, &chapter.id) {
+                            ids.stories.insert(id.into(), new);
+                        }
+                    }
+                    for id in paragraphs(element).filter(|id| paragraphs_seen.insert(*id)) {
+                        if let Some(new) = unique_id(&mut paragraph_ids, id, &chapter.id) {
+                            ids.paragraphs.insert(id.into(), new);
+                        }
                     }
                 }
             }
+            for element in ch_state.spreads.iter().flat_map(|s| s.elements.iter()) {
+                check_links(element, &local)?;
+            }
+        }
+        for mut r in ch_state.cross_references.iter().flatten().cloned() {
+            if !retained {
+                if !local.contains(r.target_element_id.as_str()) {
+                    conflicts.push(format!(
+                        "{} · skipped unresolved reference {}",
+                        chapter.id, r.id
+                    ));
+                    continue;
+                }
+                remap(&mut r.target_element_id, &ids.frames);
+                if let Some(new) = unique_id(&mut reference_ids, &r.id, &chapter.id) {
+                    conflicts.push(format!("Reference {} imported as {new}", r.id));
+                    r.id = new;
+                }
+            }
+            assembled.cross_references.get_or_insert_default().push(r);
         }
         for reference in book
             .references
@@ -261,15 +328,22 @@ pub fn assemble_book(
             .filter(|r| r.chapter_id == chapter.id)
         {
             remap(&mut reference.element_id, &ids.frames);
+            remap_option(&mut reference.paragraph_id, &ids.paragraphs);
         }
         for mut sp in ch_state.spreads.iter().cloned() {
             sp.spread_index = assembled.spreads.len() as i32;
-            if let Some(new) = unique_id(&mut spread_ids, &sp.id, &chapter.id) {
+            if let Some(new) = (!retained)
+                .then(|| unique_id(&mut spread_ids, &sp.id, &chapter.id))
+                .flatten()
+            {
                 sp.id = new;
             }
             let mut pages = HashMap::new();
             for page in &mut sp.pages {
-                if let Some(new) = unique_id(&mut page_ids, &page.id, &chapter.id) {
+                if let Some(new) = (!retained)
+                    .then(|| unique_id(&mut page_ids, &page.id, &chapter.id))
+                    .flatten()
+                {
                     pages.insert(std::mem::replace(&mut page.id, new.clone()), new);
                 }
                 page.page_number = page_num;
@@ -277,7 +351,7 @@ pub fn assemble_book(
                 ch_pages += 1;
             }
             // Mutable iteration detaches shared artwork and story arrays.
-            if !pages.is_empty() || !ids.frames.is_empty() || !ids.stories.is_empty() {
+            if !pages.is_empty() || ids != ChapterIds::default() {
                 for frame in &mut sp.elements {
                     if let Some(new) = pages.get(frame.page_id()) {
                         frame.set_page_id(new.clone());
@@ -286,6 +360,9 @@ pub fn assemble_book(
                 }
             }
             assembled.spreads.push(sp);
+        }
+        if ch_pages == 0 {
+            return Err(format!("Empty chapter {}", chapter.id));
         }
         chapter.page_count = ch_pages;
     }
@@ -310,8 +387,72 @@ fn remap(id: &mut String, map: &HashMap<String, String>) {
     }
 }
 
-#[derive(Default)]
+fn story_id(element: &CanvasElement) -> Option<&str> {
+    match element {
+        CanvasElement::Text(t) => t.story_id.as_deref(),
+        CanvasElement::Table(t) => t.table_story_id.as_deref(),
+        _ => None,
+    }
+}
+fn paragraphs(element: &CanvasElement) -> impl Iterator<Item = &str> {
+    let content = match element {
+        CanvasElement::Text(t) => [t.story_content.as_ref(), t.text_content.as_ref()],
+        _ => [None, None],
+    };
+    content
+        .into_iter()
+        .flatten()
+        .flat_map(|c| c.paragraphs.iter())
+        .filter_map(|p| p.id.as_deref())
+}
+fn check_links(element: &CanvasElement, local: &HashSet<&str>) -> Result<(), String> {
+    let check = |id: &str| {
+        if local.contains(id) {
+            Ok(())
+        } else {
+            Err(format!(
+                "Frame {} links outside its chapter to {id}",
+                element.id()
+            ))
+        }
+    };
+    let anchor = match element {
+        CanvasElement::Text(t) => {
+            for id in [&t.prev_frame_id, &t.next_frame_id, &t.caption_for_id]
+                .into_iter()
+                .flatten()
+            {
+                check(id)?;
+            }
+            &t.anchor
+        }
+        CanvasElement::Table(t) => {
+            for id in [&t.prev_frame_id, &t.next_frame_id].into_iter().flatten() {
+                check(id)?;
+            }
+            &t.anchor
+        }
+        CanvasElement::Shape(s) => &s.anchor,
+        CanvasElement::Path(p) => &p.anchor,
+        CanvasElement::Image(i) => &i.anchor,
+    };
+    if let Some(a) = anchor {
+        check(&a.parent_text_id)?;
+    }
+    Ok(())
+}
+fn remap_option(id: &mut Option<String>, map: &HashMap<String, String>) {
+    if let Some(id) = id {
+        remap(id, map);
+    }
+}
+
+#[derive(Default, PartialEq)]
 struct ChapterIds {
+    paragraphs: HashMap<String, String>,
+    paragraph_styles: HashMap<String, String>,
+    character_styles: HashMap<String, String>,
+    object_styles: HashMap<String, String>,
     frames: HashMap<String, String>,
     stories: HashMap<String, String>,
 }
@@ -321,6 +462,17 @@ impl ChapterIds {
         if let Some(new) = self.frames.get(element.id()) {
             set_id(element, new.clone());
         }
+        let object = match element {
+            CanvasElement::Text(t) => {
+                remap_option(&mut t.paragraph_style_id, &self.paragraph_styles);
+                &mut t.object_style_id
+            }
+            CanvasElement::Image(t) => &mut t.object_style_id,
+            CanvasElement::Table(t) => &mut t.object_style_id,
+            CanvasElement::Shape(t) => &mut t.object_style_id,
+            CanvasElement::Path(t) => &mut t.object_style_id,
+        };
+        remap_option(object, &self.object_styles);
         let anchor = match element {
             CanvasElement::Text(t) => {
                 for id in [
@@ -341,9 +493,13 @@ impl ChapterIds {
                     .flatten()
                 {
                     for paragraph in &mut content.paragraphs {
+                        remap_option(&mut paragraph.id, &self.paragraphs);
+                        remap_option(&mut paragraph.style_id, &self.paragraph_styles);
                         for run in &mut paragraph.runs {
+                            remap_option(&mut run.character_style_id, &self.character_styles);
                             if let Some(reference) = &mut run.reference {
                                 remap(&mut reference.target_element_id, &self.frames);
+                                remap_option(&mut reference.target_paragraph_id, &self.paragraphs);
                             }
                         }
                     }

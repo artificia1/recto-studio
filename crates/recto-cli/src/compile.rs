@@ -609,7 +609,10 @@ pub fn compile_publication(
 }
 
 pub fn idml_handoff_findings(state: &ProjectState) -> Vec<Value> {
-    let mut out = Vec::new();
+    let mut out: Vec<_> = recto_export::idml_export::idml_style_review(state)
+        .into_iter()
+        .map(|message| json!({"severity":"review","message":message}))
+        .collect();
     for (si, sp) in state.spreads.iter().enumerate() {
         for el in &sp.elements {
             match el {

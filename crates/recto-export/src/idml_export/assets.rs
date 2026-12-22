@@ -13,7 +13,10 @@ pub fn image_source(src: &str) -> ImageSource<'_> {
     if src.trim().is_empty() {
         return ImageSource::Invalid("Missing image source");
     }
-    if !src.starts_with("data:") {
+    if !src
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+    {
         return ImageSource::External(src);
     }
     match embedded(src) {
@@ -85,6 +88,16 @@ impl Assets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uppercase_data_png_is_embedded() {
+        let png = include_bytes!("../../../../public/logo-192.png");
+        let uri = format!(
+            "DATA:image/png;base64,{}",
+            recto_layout::fonts::encode_base64(png)
+        );
+        assert!(matches!(image_source(&uri),ImageSource::Embedded(bytes,"png") if bytes==png));
+    }
 
     #[test]
     fn embedded_artwork_recognizes_bytes_without_transcoding() {

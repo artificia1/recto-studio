@@ -681,3 +681,205 @@ fn idml_table_roundtrip_retains_merged_grid_on_right_page() {
         assert_eq!(t.footer_fill_color, original.footer_fill_color);
     }
 }
+
+#[test]
+fn idml_priority_three_manuscript_through_pdf() {
+    use recto_app::studio::FontBatch;
+    use recto_core::{
+        model::types::{CanvasElement, MasterSpread, ParagraphStyle, SectionSettings},
+        story::{format_page_label, plain_story, story_text, text_threads},
+    };
+    use recto_export::{
+        idml_export::idml_handoff, pdf_export::export_document_to_pdf_with_layout, PdfExportOptions,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let mut studio = StudioSession::default();
+    studio.new_publication("Production proof", PagePreset::A4, false);
+    let font = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../recto-export/tests/fixtures/fonts/OpenSans-Regular.ttf");
+    let fixture = std::fs::read(&font).unwrap();
+    let skipped = studio.add_document_fonts(FontBatch::read(vec![(font, None)]));
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let family = studio.state.embedded_fonts.as_ref().unwrap()[0]
+        .family
+        .clone();
+    let mut second = studio.state.spreads[0].clone();
+    second.id = "spread-2".into();
+    second.spread_index = 1;
+    second.pages[0].id = "page-2".into();
+    second.pages[0].page_number = 2;
+    let mut third = second.clone();
+    third.id = "spread-3".into();
+    third.spread_index = 2;
+    third.pages[0].id = "page-3".into();
+    third.pages[0].page_number = 3;
+    studio.state.spreads.extend([second, third]);
+    let mut parent_page = studio.state.spreads[0].pages[0].clone();
+    parent_page.id = "parent-page".into();
+    studio.state.master_spreads.push(MasterSpread {
+        id: "second".into(),
+        prefix: "B".into(),
+        name: "Part B".into(),
+        pages: vec![parent_page],
+        elements: vec![],
+        parent_master_id: Some("master-a".into()),
+    });
+    studio.state.spreads[0].master_spread_id = Some("master-a".into());
+    studio.state.spreads[1].master_spread_id = Some("second".into());
+    for (i, sp) in studio.state.spreads.iter_mut().enumerate() {
+        sp.pages[0].section = Some(SectionSettings {
+            title: format!("Part {i}"),
+            start_number: 1,
+            numbering: if i == 0 { "lower-roman" } else { "arabic" }.into(),
+            prefix: if i == 2 { "B-" } else { "" }.into(),
+        });
+    }
+    studio.state.paragraph_styles.push(ParagraphStyle {
+        id: "body-proof".into(),
+        name: "Body proof".into(),
+        font_family: family.clone(),
+        font_size_pt: 11.,
+        line_height: 1.25,
+        first_line_indent_mm: Some(2.),
+        left_indent_mm: Some(3.),
+        right_indent_mm: Some(5.),
+        space_before_mm: Some(1.),
+        space_after_mm: Some(2.),
+        snap_to_baseline: false,
+        ..Default::default()
+    });
+    let text = format!(
+        "Café\u{00a0}12 kg — début\n{}Fin",
+        "Édition 42 and résumé. ".repeat(48)
+    );
+    let head = studio.add_text_frame(20., 20., 82., 36., &text).unwrap();
+    let CanvasElement::Text(t) = &mut studio.state.spreads[0].elements[0] else {
+        panic!()
+    };
+    let mut story = plain_story(&text, Some("body-proof"));
+    story.paragraphs[0].formatting =
+        Some(serde_json::json!({"firstLineIndentMm":0.,"spaceAfterMm":3.}));
+    t.story_content = Some(story.clone());
+    t.text_content = Some(story);
+    t.paragraph_style_id = Some("body-proof".into());
+    studio.state.active_spread_index = 1;
+    let tail = studio.add_text_frame(20., 20., 82., 30., "").unwrap();
+    studio.link_empty_text_frame(&head, &tail).unwrap();
+    studio.state.active_spread_index = 2;
+    studio
+        .add_shape_element("rect", 20., 20., 70., 30., "#f4f4f5")
+        .unwrap();
+    let CanvasElement::Shape(shape) = &mut studio.state.spreads[2].elements[0] else {
+        panic!()
+    };
+    shape.object_style_id = Some("obj-callout".into());
+    shape.stroke_color = "#e4e4e7".into();
+    shape.stroke_width_mm = 0.5;
+    studio.add_table_element(20., 70., 3, 2).unwrap();
+    let CanvasElement::Table(table) = &mut studio.state.spreads[2].elements[1] else {
+        panic!()
+    };
+    table.cells[1][1].text = "Résumé\u{00a0}42".into();
+    studio.commit_mutation("Proof");
+    let report = idml_handoff(&studio.state).unwrap();
+    assert!(report.review.iter().any(|m| m.contains("shadow")));
+    let capture = |s: &StudioSession| {
+        let state = &s.state;
+        assert_eq!(
+            state
+                .paragraph_styles
+                .iter()
+                .find(|style| style.id == "body-proof")
+                .unwrap()
+                .font_family,
+            family
+        );
+        assert_eq!(
+            s.fonts.get_font(&family).unwrap().sfnt_bytes.as_slice(),
+            fixture.as_slice()
+        );
+        assert_eq!(
+            state
+                .spreads
+                .iter()
+                .map(|s| s.master_spread_id.as_deref())
+                .collect::<Vec<_>>(),
+            [Some("master-a"), Some("second"), None]
+        );
+        assert_eq!(
+            state.master_spreads[1].parent_master_id.as_deref(),
+            Some("master-a")
+        );
+        assert!(
+            matches!(&state.master_spreads[0].elements[0],CanvasElement::Shape(s) if s.shape_kind=="line" && s.locked && (s.height-1.).abs()<1e-6)
+        );
+        let threads = text_threads(&state.spreads).unwrap();
+        assert_eq!(threads.len(), 1);
+        let chain = &threads[0];
+        assert_eq!(chain.len(), 2);
+        assert_eq!(story_text(chain[0].story_content.as_ref().unwrap()), text);
+        assert_eq!(chain[0].story_end, chain[1].story_start);
+        assert!(chain[1].text.ends_with("Fin"));
+        let labels: Vec<_> = state
+            .spreads
+            .iter()
+            .flat_map(|s| &s.pages)
+            .map(|p| format_page_label(p, p.page_number))
+            .collect();
+        assert_eq!(labels, ["i", "1", "B-1"]);
+        let third = &state.spreads[2].elements;
+        assert!(third.iter().any(|el|matches!(el,CanvasElement::Shape(shape) if shape.object_style_id.as_deref()==Some("obj-callout")&&shape.stroke_width_mm==0.5)));
+        assert!(third.iter().any(
+            |el| matches!(el,CanvasElement::Table(t) if t.cells[1][1].text=="Résumé\u{00a0}42")
+        ));
+        let (pdf, trace) =
+            export_document_to_pdf_with_layout(state, &PdfExportOptions::default(), &s.fonts)
+                .unwrap();
+        assert_eq!(pdf.page_count, 3);
+        let catalog = String::from_utf8_lossy(&pdf.bytes);
+        assert!(catalog.contains("/PageLabels"));
+        for label in &labels {
+            assert!(catalog.contains(&format!(
+                "/P <{}>",
+                recto_export::pdf_fonts::format_pdf_text_title(label)
+            )));
+        }
+        assert_eq!(trace.len(), 2);
+        assert_eq!([trace[0].overset, trace[1].overset], [false, true]);
+        assert_eq!(
+            [trace[0].page_label.as_str(), trace[1].page_label.as_str()],
+            ["i", "1"]
+        );
+        let a = "Édition 42 and résumé. Édition 42 and ";
+        let b = "résumé. Édition 42 and résumé. Édition ";
+        let c = "42 and résumé. Édition 42 and résumé. ";
+        assert_eq!(trace[0].lines, ["Café\u{00a0}12 kg — début", a, b, c, a, b]);
+        assert_eq!(trace[1].lines, [c, a, b, c, a, b]);
+        assert_eq!(chain[0].story_end, Some(211));
+        assert!(trace.iter().all(|frame| frame.lines.len() >= 2
+            && !frame.styles.is_empty()
+            && frame
+                .styles
+                .iter()
+                .all(|id| id.as_deref() == Some("body-proof"))));
+        (trace, labels, chain[0].story_end)
+    };
+    let expected = capture(&studio);
+    let path = tmp.path().join("mixed.idml");
+    studio.export_idml_path(&path).unwrap();
+    // IDML references faces by name. Supply the same checked-in bytes before
+    // the importer splits the story, then carry them into the native archive.
+    let mut imported = recto_importers::idml::parse_idml_package_with_fonts(
+        &std::fs::read(&path).unwrap(),
+        Some(&studio.fonts),
+    )
+    .unwrap();
+    imported.embedded_fonts = studio.state.embedded_fonts.clone();
+    studio.replace_state(imported, None, "Imported manuscript");
+    assert_eq!(capture(&studio), expected);
+    let saved = tmp.path().join("mixed.recto");
+    studio.save_project_path(&saved).unwrap();
+    studio.open_project_path(&saved).unwrap();
+    assert_eq!(capture(&studio), expected);
+    println!("IDML exit record {expected:?}");
+}

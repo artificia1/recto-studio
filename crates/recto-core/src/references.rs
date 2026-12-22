@@ -396,6 +396,7 @@ pub fn reading_order_key(el: &CanvasElement) -> (f64, f64, f64, i32) {
 
 #[derive(Debug, Clone)]
 pub struct ReadingEntry<'a> {
+    pub spread_index: usize,
     pub element: &'a CanvasElement,
     pub page: u32,
     pub page_id: String,
@@ -418,7 +419,7 @@ pub fn reading_entries(state: &ProjectState) -> Vec<ReadingEntry<'_>> {
         .map(|c| c.id.as_str())
         .collect();
     let mut entries = Vec::new();
-    for spread in &state.spreads {
+    for (spread_index, spread) in state.spreads.iter().enumerate() {
         let mut by_page: HashMap<&str, Vec<&CanvasElement>> = HashMap::new();
         for el in &spread.elements {
             let (nonprint, opacity) = match el {
@@ -442,6 +443,7 @@ pub fn reading_entries(state: &ProjectState) -> Vec<ReadingEntry<'_>> {
                 });
                 for (rank, element) in list.into_iter().enumerate() {
                     entries.push(ReadingEntry {
+                        spread_index,
                         element,
                         page: page.page_number,
                         page_id: page.id.clone(),
@@ -457,6 +459,10 @@ pub fn reading_entries(state: &ProjectState) -> Vec<ReadingEntry<'_>> {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationHeading {
+    pub spread_index: usize,
+    pub paragraph_index: usize,
+    /// Frame-local Unicode scalar range, excluding paragraph separators.
+    pub range: std::ops::Range<usize>,
     pub element_id: String,
     pub paragraph_id: Option<String>,
     pub title: String,
@@ -487,45 +493,59 @@ pub fn publication_headings(state: &ProjectState) -> Vec<PublicationHeading> {
             continue;
         };
         let frame_style = t.paragraph_style_id.as_deref();
-        let mut push = |level, paragraph_id: Option<&String>, title: &str| {
-            let title = title.trim();
-            if !title.is_empty() {
-                headings.push(PublicationHeading {
-                    element_id: t.id.clone(),
-                    paragraph_id: paragraph_id.cloned(),
-                    title: title.to_owned(),
-                    level,
-                    page_number: entry.page,
-                    page_id: entry.page_id.clone(),
-                });
-            }
-        };
+        let mut offset = 0;
+        let mut push =
+            |level, paragraph_index, paragraph_id: Option<&String>, title: &str, offset: usize| {
+                let start = offset + title.chars().take_while(|c| c.is_whitespace()).count();
+                let title = title.trim();
+                if !title.is_empty() {
+                    headings.push(PublicationHeading {
+                        spread_index: entry.spread_index,
+                        paragraph_index,
+                        range: start..start + title.chars().count(),
+                        element_id: t.id.clone(),
+                        paragraph_id: paragraph_id.cloned(),
+                        title: title.to_owned(),
+                        level,
+                        page_number: entry.page,
+                        page_id: entry.page_id.clone(),
+                    });
+                }
+            };
         // A thread head stores the entire manuscript, including later pages.
         // Index its composed slice when available so downstream headings
         // point to their own frame. Borrow paragraphs instead of cloning them.
-        let content = if t.next_frame_id.is_some() {
-            t.text_content.as_ref().or(t.story_content.as_ref())
+        let linked = t.next_frame_id.is_some() || t.prev_frame_id.is_some();
+        let content = if linked {
+            t.text_content.as_ref()
         } else {
             t.story_content.as_ref().or(t.text_content.as_ref())
         };
         if let Some(content) = content {
-            for para in &content.paragraphs {
+            for (index, para) in content.paragraphs.iter().enumerate() {
                 let level = level_for(para.style_id.as_deref().or(frame_style));
                 if level > 0 {
                     let title: String = para.runs.iter().map(|r| r.text.as_str()).collect();
-                    push(level, para.id.as_ref(), &title);
+                    push(level, index, para.id.as_ref(), &title, offset);
                 }
+                offset += para
+                    .runs
+                    .iter()
+                    .map(|r| r.text.chars().count())
+                    .sum::<usize>()
+                    + 1;
             }
         } else {
             let level = level_for(frame_style);
             if level > 0 {
-                for line in t
-                    .raw_story_text
-                    .as_deref()
-                    .unwrap_or(&t.text)
-                    .split(['\r', '\n'])
-                {
-                    push(level, None, line);
+                let text = if linked {
+                    &t.text
+                } else {
+                    t.raw_story_text.as_deref().unwrap_or(&t.text)
+                };
+                for (index, line) in text.split(['\r', '\n']).enumerate() {
+                    push(level, index, None, line, offset);
+                    offset += line.chars().count() + 1;
                 }
             }
         }
@@ -891,6 +911,8 @@ mod tests {
         assert_eq!(headings[0].page_number, 1);
         assert_eq!(headings[1].page_number, 2);
         assert_eq!(headings[1].element_id, "tail");
+        assert_eq!(headings[1].spread_index, 1);
+        assert_eq!(headings[1].range, 0..12);
         assert_eq!(headings[1].level, 2);
         assert_eq!(headings[2].title, "First");
         assert_eq!(headings[3].title, "Last");

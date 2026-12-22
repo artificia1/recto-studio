@@ -429,7 +429,7 @@ struct ArchiveManifest {
     sha256: String,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -509,11 +509,8 @@ impl<W: Write> Write for ProjectEntryWriter<W> {
     }
 }
 
-/// Writes a version 1 editable archive to a new, empty seekable destination.
-pub fn write_project_archive(
-    source: &ProjectState,
-    output: impl Write + Seek,
-) -> Result<u64, String> {
+/// Apply the same embedded artwork rules to editable projects and book chapters.
+pub fn portable_snapshot(source: &ProjectState) -> Result<ProjectState, String> {
     let mut state = source.clone();
     for spread in &mut state.spreads {
         let changes = archive_image_changes(&spread.elements)?;
@@ -526,6 +523,15 @@ pub fn write_project_archive(
         apply_archive_image_changes(&mut master.elements, changes);
     }
 
+    Ok(state)
+}
+
+/// Writes a version 1 editable archive to a new, empty seekable destination.
+pub fn write_project_archive(
+    source: &ProjectState,
+    output: impl Write + Seek,
+) -> Result<u64, String> {
+    let state = portable_snapshot(source)?;
     let mut writer = ZipWriter::new(output);
     let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
     writer
