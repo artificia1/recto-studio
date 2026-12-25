@@ -4,9 +4,9 @@
 
 Download the package for your platform from [GitHub Releases](https://github.com/artificia1/recto-studio/releases/latest).
 
-- On **Windows x64**, extract the portable ZIP and open **Recto Studio.exe**. Windows uses the native Direct3D renderer.
-- On **Linux x64**, extract the tarball and launch `recto-app` from the extracted folder. The app uses the system graphics stack.
-- Both packages include the standalone `recto` CLI. The editor runs without a browser engine or Node.js.
+- On **Windows x64**, run the Setup EXE for Start menu and desktop shortcuts, launch the standalone EXE directly or extract the portable ZIP and open **Recto Studio.exe**. Windows uses Direct3D.
+- On **Linux x64**, install the DEB on Debian or Ubuntu, mark the AppImage executable and launch it, or extract the tarball and run `recto-app`.
+- The Windows installer, portable ZIP, Linux DEB and tarball include the `recto` CLI. The standalone Windows EXE is the editor only. Compare the file’s SHA-256 digest with its entry in `SHA256SUMS.txt` before opening it.
 
 Update the portable edition by extracting the new package into a separate folder. Open your existing `.recto` documents from the new app. The previous web-based installer’s update instructions apply to that edition.
 

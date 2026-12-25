@@ -9,8 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0] - 2026-12-22
+
 ### Added
-- Encrypted `RECTO-LIVE-3` LAN collaboration with Noise `NNpsk0`, fresh 64-hex invitation keys and pure-Rust `snow 0.10.3`. Both editors need matching builds.
+- Encrypted two-editor LAN sessions use `RECTO-LIVE-3` with `Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s` through pure-Rust `snow 0.10.3`. Install the exact same build on both machines and share a fresh 64-hex invitation key privately. Older protocols are refused. Loopback and RFC1918 IPv4 are supported. Tailscale/CGNAT (`100.64.0.0/10`) remains blocked.
+- Book chapter refresh now compares the replacement and preflight findings in the background. Cancel the comparison or apply the reviewed chapter with one-step undo.
+- IDML handoff preserves threaded stories and named character styles, packages embedded artwork, handles supported tables and sanitizes RGB and CMYK swatch IDs.
+- The Links panel previews folder relinking, flags ambiguous filenames and applies a batch in one undo step.
+- The Find/Change canvas overlay highlights matches across linked frames. Precision Outline navigation in **Document outline** (Ctrl+G) finds headings and page labels, including headings inside collapsed sections.
+- The Preflight checklist attaches external validator reports and verifies the exported PDF or IDML against its SHA-256 digest. Document changes invalidate the evidence.
+- Windows x64 now includes a per-user installer and standalone EXE alongside the portable ZIP. Linux x64 adds a DEB and AppImage alongside the tarball.
 - Approved book proofs stored in `.rectobook` archives, with page matching across repagination, preflight and spine change review, and annotated PDF comment import.
 - Filtered book proof review and downloadable reports with PDF checksums and comments that need manual placement.
 - Independent checks for EPUB layouts and IDML containers, plus machine-readable InDesign round-trip and press fixture reports.
@@ -54,6 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Undoable template insertion/replacement, trim-aware layouts and spread ordering safeguards.
 
 ### Fixed
+- Closing an edited book without saving no longer reopens the save prompt. Failed host starts clear the invitation field.
 - Preserve valid rule IDs on imported IDML text so the resulting Recto projects reopen.
 - Table edits from continuation pages now update canonical cells and shared table styling, with whole-thread lock checks.
 - Block PDF export when content-sized table rows cannot fit or a continuation is hidden from publication.
@@ -70,6 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Template insertion no longer bypasses document history or reuses page identifiers.
 - Reference insertion rejects split Unicode characters and partial note/reference markers.
 - Navigating to an object centers it in the canvas instead of leaving it off screen.
+
+### Known limitations & verification notes
+
+- Native visual round-trip review in licensed Adobe InDesign is pending. Automated IDML checks cannot confirm identical page breaks, fonts or artwork.
+- The current packaging workflows produce unsigned binaries. Signing requires configured certificates and a separate signing step. Check downloads against `SHA256SUMS.txt`.
+- Collaboration is limited to two editors on a trusted LAN. The shared key grants access without per-user identity checks. Reconnect manually after a disconnect. Offline CRDT snapshots remain unencrypted.
 
 ## [1.6.2] - 2026-12-14
 
