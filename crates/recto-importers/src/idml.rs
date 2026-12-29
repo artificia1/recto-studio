@@ -236,6 +236,9 @@ struct PageSpreadBox {
     page_number: u32,
     spread_left: f64,
     spread_right: f64,
+    /// Top edge of the page in spread coordinates. InDesign puts the vertical
+    /// origin of a spread at the middle of its pages, so this is usually negative.
+    spread_top: f64,
     width_mm: f64,
     height_mm: f64,
     side: String,
@@ -263,7 +266,7 @@ fn parse_spread_pages(
         } else {
             id
         };
-        let [a, _b, _c, d, tx, _ty] = parse_transform(p.attribute("ItemTransform"));
+        let [a, _b, _c, d, tx, ty] = parse_transform(p.attribute("ItemTransform"));
         let gb: Vec<f64> = p
             .attribute("GeometricBounds")
             .unwrap_or("0 0 841.89 595.28")
@@ -277,7 +280,7 @@ fn parse_spread_pages(
         };
         let l = (a * x1 + tx).min(a * x2 + tx);
         let r = (a * x1 + tx).max(a * x2 + tx);
-        let _h_pt = (d * (y2 - y1)).abs().max(10.0);
+        let top = (d * y1 + ty).min(d * y2 + ty);
         let side = if facing_pages {
             if page_nodes.len() == 1 {
                 if p_num.is_multiple_of(2) {
@@ -298,6 +301,7 @@ fn parse_spread_pages(
             page_number: p_num,
             spread_left: l,
             spread_right: r,
+            spread_top: top,
             width_mm: round1((x2 - x1).abs().max(default_w_pt.min(10.0)) * PT_TO_MM),
             height_mm: round1((y2 - y1).abs().max(default_h_pt.min(10.0)) * PT_TO_MM),
             side: side.into(),
@@ -309,6 +313,7 @@ fn parse_spread_pages(
             page_number: start_page,
             spread_left: 0.0,
             spread_right: default_w_pt,
+            spread_top: 0.0,
             width_mm: default_w_mm,
             height_mm: default_h_mm,
             side: if facing_pages { "right" } else { "single" }.into(),
@@ -1076,7 +1081,7 @@ pub fn parse_idml_package_with_fonts(
             (
                 p,
                 precise((sx - p.spread_left) * PT_TO_MM),
-                precise(sy * PT_TO_MM),
+                precise((sy - p.spread_top) * PT_TO_MM),
             )
         };
 
@@ -1120,7 +1125,7 @@ pub fn parse_idml_package_with_fonts(
                 t.locked = tf.attribute("Locked") == Some("true");
                 t.nonprinting = tf.attribute("Nonprinting").map(|v| v == "true");
                 t.x = (sx - tpage.spread_left) * PT_TO_MM;
-                t.y = sy * PT_TO_MM;
+                t.y = (sy - tpage.spread_top) * PT_TO_MM;
                 t.width = w_pt * PT_TO_MM;
                 t.height = h_pt * PT_TO_MM;
                 t.z_index = (10 + tf_idx) as i32;
@@ -1272,7 +1277,7 @@ pub fn parse_idml_package_with_fonts(
                     locked: rect.attribute("Locked") == Some("true"),
                     nonprinting: rect.attribute("Nonprinting").map(|v| v == "true"),
                     x: (sx - tpage.spread_left) * PT_TO_MM,
-                    y: sy * PT_TO_MM,
+                    y: (sy - tpage.spread_top) * PT_TO_MM,
                     width: w_pt * PT_TO_MM,
                     height: h_pt * PT_TO_MM,
                     opacity: paint.opacity.unwrap_or(1.),
