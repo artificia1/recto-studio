@@ -219,16 +219,8 @@ fn image_alpha_contour_paths(img: &ImageElement) -> Vec<Vec<Point>> {
     let Some(contour) = img.alpha_contour.as_ref().filter(|c| !c.is_empty()) else {
         return vec![rectangle(0.0, 0.0, img.width, img.height)];
     };
-    let orig_w_mm = img
-        .original_width
-        .unwrap_or_else(|| img.width * 96.0 / 25.4)
-        * 25.4
-        / 96.0;
-    let orig_h_mm = img
-        .original_height
-        .unwrap_or_else(|| img.height * 96.0 / 25.4)
-        * 25.4
-        / 96.0;
+    let orig_w_mm = img.original_width.unwrap_or(img.width * 96.0 / 25.4) * 25.4 / 96.0;
+    let orig_h_mm = img.original_height.unwrap_or(img.height * 96.0 / 25.4) * 25.4 / 96.0;
     let fit = calculate_image_fitting(
         [0.0, 0.0, img.width, img.height],
         [orig_w_mm, orig_h_mm],
