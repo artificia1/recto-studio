@@ -571,9 +571,17 @@ pub fn parse_idml_package_with_fonts(
                             .map(|v| v * PT_TO_MM);
                         relative_to_margin = matches!(
                             child_prop(node, "BaselineGridRelativeOption").as_deref(),
-                            Some("TopOfMargin" | "TopOfPageMargin")
+                            Some(
+                                "TopOfMargin"
+                                    | "TopOfPageMargin"
+                                    | "TopOfMarginOfBaselineGridRelativeOption"
+                            )
                         );
-                        grid_shown = child_prop(node, "BaselineShown").as_deref() == Some("true");
+                        // InDesign writes `BaselineGridShown`.
+                        grid_shown = child_prop(node, "BaselineGridShown")
+                            .or_else(|| child_prop(node, "BaselineShown"))
+                            .as_deref()
+                            == Some("true");
                     }
                     if node.tag_name().name() == "MarginPreference" {
                         if let Some(v) = node.attribute("Top").and_then(|s| s.parse::<f64>().ok()) {
@@ -626,7 +634,7 @@ pub fn parse_idml_package_with_fonts(
                 title = dm.root_element().attribute("Name").map(str::to_owned);
                 for node in dm.descendants().filter(|n| n.has_tag_name("Section")) {
                     if let Some(page) = node.attribute("PageStart") {
-                        let numbering = match node.attribute("PageNumberStyle") {
+                        let numbering = match child_prop(node, "PageNumberStyle").as_deref() {
                             Some("LowerRoman") => "lower-roman",
                             Some("UpperRoman") => "upper-roman",
                             Some("LowerLetters") => "lower-alpha",
@@ -1160,13 +1168,20 @@ pub fn parse_idml_package_with_fonts(
 
             // Keep exactly one complete copy until every spread has been parsed.
             let owner = story.filter(|_| prev_frame_id.is_none());
-            let cols = tf
-                .attribute("TextColumnCount")
+            // InDesign keeps the columns in the frame's `TextFramePreference`.
+            let preference = tf
+                .children()
+                .find(|n| n.has_tag_name("TextFramePreference"));
+            let column_setting = |name| {
+                preference
+                    .and_then(|p| p.attribute(name))
+                    .or(tf.attribute(name))
+            };
+            let cols = column_setting("TextColumnCount")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(1)
                 .max(1);
-            let gutter_mm = tf
-                .attribute("TextColumnGutter")
+            let gutter_mm = column_setting("TextColumnGutter")
                 .and_then(|s| s.parse::<f64>().ok())
                 .map(|g| precise(g * PT_TO_MM))
                 .unwrap_or(4.0);

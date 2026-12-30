@@ -340,7 +340,18 @@ fn paint(node: Node<'_, '_>, s: &mut ObjectStyle, colors: &HashMap<String, Strin
                 .to_lowercase(),
         );
     }
-    if let Some(padding) = mm(node, "InsetSpacing") {
+    // InDesign lists the four insets of a text frame in its preference; Recto has one.
+    let inset = node
+        .children()
+        .find(|n| n.has_tag_name("TextFramePreference"))
+        .and_then(|p| {
+            p.descendants()
+                .find(|n| n.has_tag_name("InsetSpacing"))
+                .and_then(|n| n.children().find(|c| c.has_tag_name("ListItem")))
+        })
+        .and_then(|item| item.text()?.trim().parse::<f64>().ok())
+        .map(|pt| pt * PT_TO_MM);
+    if let Some(padding) = mm(node, "InsetSpacing").or(inset) {
         s.padding_mm = Some(padding.max(0.));
     }
 }

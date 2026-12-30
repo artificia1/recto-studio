@@ -348,7 +348,7 @@ fn idml_thread_and_named_character_inheritance_survive_two_packages() {
             .unwrap();
         text
     };
-    let story = xml("Stories/Story_u1.xml");
+    let story = xml("Stories/uf00000.xml");
     assert_eq!(story.matches("Overset Épilogue").count(), 1);
     assert!(
         story.contains(r#"AppliedCharacterStyle="CharacterStyle/Child" Underline="false""#),

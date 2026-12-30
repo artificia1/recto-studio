@@ -418,9 +418,6 @@ fn story_xml(
         if direct("snapToBaseline") {
             let _ = write!(xml, r#" GridAlignment="{grid}""#);
         }
-        if direct("lineHeight") {
-            let _ = write!(xml, r#" Leading="{lead}""#);
-        }
         if direct("fontSizePt") {
             let _ = write!(xml, r#" PointSize="{pt}""#);
         }
@@ -428,6 +425,12 @@ fn story_xml(
             let _ = write!(xml, r#" Tracking="{tracking}""#);
         }
         xml.push('>');
+        if direct("lineHeight") {
+            let _ = write!(
+                xml,
+                r#"<Properties><Leading type="unit">{lead}</Leading></Properties>"#
+            );
+        }
         let runs = if para.runs.is_empty() {
             std::slice::from_ref(&empty)
         } else {
@@ -490,6 +493,46 @@ fn story_xml(
     xml
 }
 
+/// Story names as InDesign makes them: "u" and a hexadecimal number. It rejects other names,
+/// such as `Story_u1`, and the frames then open empty.
+struct StoryIds {
+    used: std::collections::HashSet<String>,
+    next: u32,
+}
+
+impl StoryIds {
+    fn new(state: &ProjectState) -> Self {
+        let pages = state
+            .spreads
+            .iter()
+            .flat_map(|s| &s.pages)
+            .chain(state.master_spreads.iter().flat_map(|m| &m.pages))
+            .map(|p| p.id.clone());
+        let elements = state
+            .spreads
+            .iter()
+            .flat_map(|s| &s.elements)
+            .chain(state.master_spreads.iter().flat_map(|m| &m.elements))
+            .map(|e| e.id().to_owned());
+        let parents = state.master_spreads.iter().map(|m| m.id.clone());
+        let layers = state.layers.iter().map(|l| l.id.clone());
+        Self {
+            used: pages.chain(elements).chain(parents).chain(layers).collect(),
+            next: 0xf0_0000,
+        }
+    }
+
+    fn next_id(&mut self) -> String {
+        loop {
+            let id = format!("u{:x}", self.next);
+            self.next += 1;
+            if !self.used.contains(&id) {
+                return id;
+            }
+        }
+    }
+}
+
 pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, String> {
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
     files.push((
@@ -516,11 +559,10 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     let prefs = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Preferences xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
-  <DocumentPreference PageWidth="{pw}" PageHeight="{ph}" PagesPerSpread="{}" FacingPages="{}" DocumentBleedTopOffset="{bleed}" DocumentBleedBottomOffset="{bleed}" DocumentBleedInsideOrLeftOffset="{bleed}" DocumentBleedOutsideOrRightOffset="{bleed}"/>
+  <DocumentPreference PageWidth="{pw}" PageHeight="{ph}" PagesPerDocument="1" AllowPageShuffle="false" FacingPages="{}" DocumentBleedTopOffset="{bleed}" DocumentBleedBottomOffset="{bleed}" DocumentBleedInsideOrLeftOffset="{bleed}" DocumentBleedOutsideOrRightOffset="{bleed}"/>
   <MarginPreference Top="{:.2}" Bottom="{:.2}" Left="{:.2}" Right="{:.2}" ColumnCount="{}" ColumnGutter="{:.2}"/>
-  <GridPreference BaselineStart="{}" BaselineDivision="{}" BaselineShown="{}" BaselineGridRelativeOption="TopOfPage"/>
+  <GridPreference BaselineStart="{}" BaselineDivision="{}" BaselineGridShown="{}" BaselineGridRelativeOption="TopOfPageOfBaselineGridRelativeOption"/>
 </idPkg:Preferences>"#,
-        if state.settings.facing_pages { 2 } else { 1 },
         state.settings.facing_pages,
         state.settings.margins.top_mm * MM_TO_PT,
         state.settings.margins.bottom_mm * MM_TO_PT,
@@ -560,7 +602,7 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
         let snap = grid_alignment(grid.enabled && st.snap_to_baseline);
         let _ = writeln!(
             style_xml,
-            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" Leading="{lead}" FillColor="{fc}" Tracking="{tracking}" FontStyle="{name}" Justification="{align}" GridAlignment="{snap}"{metrics}><Properties>{parent}<AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
+            r#"    <ParagraphStyle Self="{sid}" Name="{}" PointSize="{}" FillColor="{fc}" Tracking="{tracking}" FontStyle="{name}" Justification="{align}" GridAlignment="{snap}"{metrics}><Properties>{parent}<Leading type="unit">{lead}</Leading><AppliedFont type="string">{}</AppliedFont></Properties></ParagraphStyle>"#,
             escape_xml(&st.name),
             st.font_size_pt,
             escape_xml(&st.font_family)
@@ -582,18 +624,17 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     );
     files.push(("Resources/Styles.xml".into(), styles.into_bytes()));
 
-    let mut table_index = 0;
     let mut assets = assets::Assets::default();
     let mut story_refs = String::new();
     let mut spread_refs = String::new();
     let mut story_by_frame = HashMap::new();
+    let mut story_ids = StoryIds::new(state);
+    let mut story_list = Vec::new();
     // Independent namespaces keep a repeated parent from claiming a document story.
-    for (prefix, threads) in [
-        ("u", text_threads(&state.spreads)?),
-        ("parent", parent_threads(state)?),
-    ] {
-        for (idx, chain) in threads.into_iter().enumerate() {
-            let story_id = format!("Story_{prefix}{}", idx + 1);
+    for threads in [text_threads(&state.spreads)?, parent_threads(state)?] {
+        for chain in threads {
+            let story_id = story_ids.next_id();
+            story_list.push(story_id.clone());
             let story_path = format!("Stories/{story_id}.xml");
             let _ = writeln!(story_refs, r#"  <idPkg:Story src="{story_path}"/>"#);
             let xml = story_xml(chain[0], &story_id, state, &style_ids, &mut swatches);
@@ -649,14 +690,16 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
             ("Spread", id, path, String::new())
         };
         let applied = escape_xml(parent.as_deref().unwrap_or("n"));
+        // InDesign's spread coordinates start at the spine.
+        let left_of_spine = pages.len() > 1 || pages.first().is_some_and(|p| p.side == "left");
+        let spine = if left_of_spine { pw } else { 0. };
         let mut page_xml = String::new();
         for (p_idx, page) in pages.iter().enumerate() {
-            let x_off = p_idx as f64 * pw;
+            let x_off = p_idx as f64 * pw - spine;
             let _ = writeln!(
                 page_xml,
-                r#"    <Page Self="{}" AppliedMaster="{applied}" GeometricBounds="0 {x_off:.8} {ph:.8} {:.8}" ItemTransform="1 0 0 1 0 0"/>"#,
-                escape_xml(&page.id),
-                x_off + pw
+                r#"    <Page Self="{}" AppliedMaster="{applied}" GeometricBounds="0 0 {ph:.8} {pw:.8}" ItemTransform="1 0 0 1 {x_off:.8} 0"/>"#,
+                escape_xml(&page.id)
             );
         }
 
@@ -666,8 +709,8 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                 .iter()
                 .position(|page| page.id == el.page_id())
                 .unwrap_or(0);
-            let x = el.x() * MM_TO_PT + page as f64 * pw;
-            let mut appearance = styles::item(el, state, &mut swatches);
+            let x = el.x() * MM_TO_PT + page as f64 * pw - spine;
+            let (mut appearance, effects) = styles::item(el, state, &mut swatches);
             let (layer, locked, nonprinting) = match el {
                 CanvasElement::Text(t) => (&t.layer_id, t.locked, t.nonprinting),
                 CanvasElement::Shape(t) => (&t.layer_id, t.locked, t.nonprinting),
@@ -693,8 +736,10 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let h = t.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <TextFrame Self="{}" ParentStory="{story_id}"{appearance} TextColumnCount="{cols}" TextColumnGutter="{gutter}" PreviousTextFrame="{previous}" NextTextFrame="{next}" ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#,
-                        escape_xml(&t.id)
+                        r#"    <TextFrame Self="{}" ParentStory="{story_id}"{appearance} PreviousTextFrame="{previous}" NextTextFrame="{next}" ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{}{}</TextFrame>"#,
+                        escape_xml(&t.id),
+                        effects.transparency(),
+                        effects.text_frame_preference(Some((cols, gutter)))
                     );
                 }
                 CanvasElement::Shape(s) => {
@@ -709,15 +754,17 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     if s.shape_kind == "line" {
                         let _ = writeln!(
                             items_xml,
-                            r#"    <GraphicLine Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><?recto-line?><Properties><PathGeometry><GeometryPathType PathOpen="true"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></GraphicLine>"#,
-                            escape_xml(&s.id)
+                            r#"    <GraphicLine Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><?recto-line?><Properties><PathGeometry><GeometryPathType PathOpen="true"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{}</GraphicLine>"#,
+                            escape_xml(&s.id),
+                            effects.transparency()
                         );
                         continue;
                     }
                     let _ = writeln!(
                         items_xml,
-                        r#"    <{tag} Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></{tag}>"#,
-                        escape_xml(&s.id)
+                        r#"    <{tag} Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.8} 0" LeftDirection="{w:.8} 0" RightDirection="{w:.8} 0"/><PathPointType Anchor="{w:.8} {h:.8}" LeftDirection="{w:.8} {h:.8}" RightDirection="{w:.8} {h:.8}"/><PathPointType Anchor="0 {h:.8}" LeftDirection="0 {h:.8}" RightDirection="0 {h:.8}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{}</{tag}>"#,
+                        escape_xml(&s.id),
+                        effects.transparency()
                     );
                 }
                 CanvasElement::Path(p) => {
@@ -733,9 +780,10 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     }
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Polygon Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="{}"><PathPointArray>{pts}</PathPointArray></GeometryPathType></PathGeometry></Properties></Polygon>"#,
+                        r#"    <Polygon Self="{}"{appearance} ItemTransform="1 0 0 1 {x:.8} {y:.8}"><Properties><PathGeometry><GeometryPathType PathOpen="{}"><PathPointArray>{pts}</PathPointArray></GeometryPathType></PathGeometry></Properties>{}</Polygon>"#,
                         escape_xml(&p.id),
-                        !p.closed
+                        !p.closed,
+                        effects.transparency()
                     );
                 }
                 CanvasElement::Image(img) => {
@@ -746,16 +794,17 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let h = img.height * MM_TO_PT;
                     let _ = writeln!(
                         items_xml,
-                        r#"    <Rectangle Self="{}" ContentType="GraphicType" Name="{name}"{appearance} ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.6} 0" LeftDirection="{w:.6} 0" RightDirection="{w:.6} 0"/><PathPointType Anchor="{w:.6} {h:.6}" LeftDirection="{w:.6} {h:.6}" RightDirection="{w:.6} {h:.6}"/><PathPointType Anchor="0 {h:.6}" LeftDirection="0 {h:.6}" RightDirection="0 {h:.6}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{image}</Rectangle>"#,
-                        escape_xml(&img.id)
+                        r#"    <Rectangle Self="{}" ContentType="GraphicType" Name="{name}"{appearance} ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w:.6} 0" LeftDirection="{w:.6} 0" RightDirection="{w:.6} 0"/><PathPointType Anchor="{w:.6} {h:.6}" LeftDirection="{w:.6} {h:.6}" RightDirection="{w:.6} {h:.6}"/><PathPointType Anchor="0 {h:.6}" LeftDirection="0 {h:.6}" RightDirection="0 {h:.6}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{image}{}</Rectangle>"#,
+                        escape_xml(&img.id),
+                        effects.transparency()
                     );
                 }
                 CanvasElement::Table(t) => {
                     if table_issue(t).is_some() {
                         continue;
                     }
-                    table_index += 1;
-                    let id = format!("Story_table{table_index}");
+                    let id = story_ids.next_id();
+                    story_list.push(id.clone());
                     let path = format!("Stories/{id}.xml");
                     let _ = writeln!(story_refs, r#"  <idPkg:Story src="{path}"/>"#);
                     files.push((path, tables::xml(t, &id, &mut swatches).into_bytes()));
@@ -763,16 +812,29 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
                     let (y, w, h) = (t.y * MM_TO_PT, t.width * MM_TO_PT, t.height * MM_TO_PT);
                     let _ = writeln!(
                         items_xml,
-                        r#"    <TextFrame Self="{frame}" ParentStory="{id}"{appearance} PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0"/><PathPointType Anchor="{w} 0"/><PathPointType Anchor="{w} {h}"/><PathPointType Anchor="0 {h}"/></PathPointArray></GeometryPathType></PathGeometry></Properties></TextFrame>"#
+                        r#"    <TextFrame Self="{frame}" ParentStory="{id}"{appearance} PreviousTextFrame="n" NextTextFrame="n" ItemTransform="1 0 0 1 {x:.6} {y:.6}"><Properties><PathGeometry><GeometryPathType PathOpen="false"><PathPointArray><PathPointType Anchor="0 0" LeftDirection="0 0" RightDirection="0 0"/><PathPointType Anchor="{w} 0" LeftDirection="{w} 0" RightDirection="{w} 0"/><PathPointType Anchor="{w} {h}" LeftDirection="{w} {h}" RightDirection="{w} {h}"/><PathPointType Anchor="0 {h}" LeftDirection="0 {h}" RightDirection="0 {h}"/></PathPointArray></GeometryPathType></PathGeometry></Properties>{}{}</TextFrame>"#,
+                        effects.transparency(),
+                        effects.text_frame_preference(None)
                     );
                 }
             }
         }
 
+        // Parents are applied on each page. Spreads are stacked down the pasteboard.
+        let placement = if master.is_some() {
+            String::from(r#" ItemTransform="1 0 0 1 0 0""#)
+        } else {
+            format!(
+                r#" BindingLocation="{}" AllowPageShuffle="false" ItemTransform="1 0 0 1 0 {:.8}""#,
+                u8::from(left_of_spine),
+                s_idx as f64 * (ph + 144.)
+            )
+        };
+        let page_count = pages.len();
         let spread_xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:{kind} xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
-  <{kind} Self="{spread_id}"{meta} AppliedMaster="{applied}">
+  <{kind} Self="{spread_id}"{meta} PageCount="{page_count}"{placement}>
 {page_xml}{items_xml}  </{kind}>
 </idPkg:{kind}>"#
         );
@@ -782,12 +844,14 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     let mut definitions: Vec<_> = swatches.into_values().collect();
     definitions.sort_unstable();
     let swatch_defs = definitions.join("\n  ");
+    let stroke_styles = styles::stroke_styles(state);
     let graphic = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <idPkg:Graphic xmlns:idPkg="{IDML_NS}" DOMVersion="8.0">
   <Color Self="Color/Black" Name="Black" Model="Process" Space="CMYK" ColorValue="0 0 0 100"/>
   <Swatch Self="Swatch/None" Name="None"/>
   {swatch_defs}
+  {stroke_styles}
 </idPkg:Graphic>"#
     );
     files.push(("Resources/Graphic.xml".into(), graphic.into_bytes()));
@@ -806,13 +870,17 @@ pub fn export_document_to_idml_bytes(state: &ProjectState) -> Result<Vec<u8>, St
     }
 
     let sections = styles::sections(state);
+    // InDesign refuses a package without the `aid` instruction. It reads stories after the
+    // spreads that refer to them, as it writes them.
+    let story_list = story_list.join(" ");
     let designmap = format!(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Document xmlns:idPkg="{IDML_NS}" DOMVersion="8.0" Name="{}" ActiveLayer="{}">
+<?aid style="50" type="document" readerVersion="6.0" featureSet="257" product="8.0(370)" ?>
+<Document xmlns:idPkg="{IDML_NS}" DOMVersion="8.0" Name="{}" ActiveLayer="{}" StoryList="{story_list}">
   <idPkg:Graphic src="Resources/Graphic.xml"/>
   <idPkg:Styles src="Resources/Styles.xml"/>
   <idPkg:Preferences src="Resources/Preferences.xml"/>
-{layer_xml}{sections}{story_refs}{master_refs}{spread_refs}</Document>"#,
+{layer_xml}{sections}{master_refs}{spread_refs}{story_refs}</Document>"#,
         escape_xml(&state.settings.title),
         escape_xml(&state.active_layer_id)
     );
