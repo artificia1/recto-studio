@@ -66,14 +66,11 @@ impl<'a> Paint<'a> {
                 let _ = write!(xml, r#" {key}="{id}""#);
             }
         }
-        for (key, value, base, factor) in [
-            ("StrokeWeight", self.width, parent.width, MM_TO_PT),
-            ("Opacity", self.opacity, parent.opacity, 100.),
-            ("InsetSpacing", self.padding, parent.padding, MM_TO_PT),
-        ] {
-            if let Some(v) = value.filter(|v| base.is_none_or(|b| (v - b).abs() > 1e-8)) {
-                let _ = write!(xml, r#" {key}="{}""#, v * factor);
-            }
+        let width = self
+            .width
+            .filter(|v| parent.width.is_none_or(|b| (v - b).abs() > 1e-8));
+        if let Some(v) = width {
+            let _ = write!(xml, r#" StrokeWeight="{}""#, v * MM_TO_PT);
         }
         if let Some(dash) = self
             .dash
@@ -95,7 +92,12 @@ pub(super) fn objects(
         if s.id.is_empty() || !ids.insert(&s.id) {
             return Err(format!("Missing or duplicate object style ID: {}", s.id));
         }
-        let attrs = Paint::style(s).attributes(Paint::default(), colors);
+        let paint = Paint::style(s);
+        let effects = Effects {
+            opacity: paint.opacity,
+            padding_mm: paint.padding,
+        };
+        let attrs = paint.attributes(Paint::default(), colors);
         let _ = write!(
             xml,
             r#"<ObjectStyle Self="ObjectStyle/{}" Name="{}"{attrs}>"#,
@@ -109,6 +111,8 @@ pub(super) fn objects(
                 escape_xml(parent)
             );
         }
+        xml.push_str(&effects.transparency());
+        xml.push_str(&effects.text_frame_preference(None));
         xml.push_str("</ObjectStyle>");
     }
     Ok(xml)

@@ -91,3 +91,28 @@ fn columns_insets_and_position_survive_the_round_trip() {
     assert!((frame.opacity - 0.5).abs() < 1e-6);
     assert!((frame.x - 20.0).abs() < 0.01, "{}", frame.x);
 }
+
+#[test]
+fn object_styles_keep_insets_and_opacity_in_child_elements() {
+    let mut state = book();
+    state.object_styles = Some(vec![recto_core::model::types::ObjectStyle {
+        id: "boxed".into(),
+        name: "Boxed".into(),
+        padding_mm: Some(3.0),
+        opacity: Some(0.8),
+        ..Default::default()
+    }]);
+    let bytes = export_document_to_idml_bytes(&state).unwrap();
+    let styles = part(&bytes, "Resources/Styles.xml");
+    assert!(!styles.contains(r#" InsetSpacing=""#));
+    assert!(!styles.contains(r#"<ObjectStyle Self="ObjectStyle/boxed" Name="Boxed" Opacity"#));
+    let restored = parse_idml_package(&bytes).unwrap();
+    let style = restored
+        .object_styles
+        .iter()
+        .flatten()
+        .find(|s| s.id == "boxed")
+        .expect("the style");
+    assert!((style.padding_mm.unwrap() - 3.0).abs() < 0.01);
+    assert!((style.opacity.unwrap() - 0.8).abs() < 1e-6);
+}
